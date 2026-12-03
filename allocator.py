@@ -1,0 +1,110 @@
+"""
+Room-allotment rules for the Techfest hospi desk.
+
+Pure logic, no database code, so it can be tested on its own.
+Boys and girls of a group are planned separately, each with the same rules.
+
+For a group needing n beds of one gender:
+  1. EXACT ROOM   - an empty room whose capacity is exactly n.
+  2. WHOLE ROOMS  - split across empty rooms whose capacities add up exactly to n
+                    (no strangers in their rooms). Fewest rooms, then fewest
+                    hostels, then earliest hostel in the fill order, then
+                    lowest room numbers.
+  3. FILL GAPS    - put as many as possible into empty rooms (same preferences),
+                    then place the rest:
+                      a. a room whose free beds == remaining people
+                      b. else one room with enough free beds (smallest such room)
+                      c. else spread over rooms, biggest free space first
+Rooms are always considered in fill order: hostel order, then room number.
+"""
+
+from itertools import product
+
+
+def _sort_key(room):
+    return (room["horder"], room["room"])
+
+
+def _combo_candidates(empty_rooms, n, exact):
+    """
+    Choose empty rooms whose capacities add up to n (exact=True) or to as much
+    as possible without going over n (exact=False).
+    Rooms are grouped by (hostel, capacity); from each group we always take the
+    lowest-numbered rooms, so rooms of a group stay next to each other.
+    Returns a list of rooms, or None.
+    """
+    groups = {}
+    for r in sorted(empty_rooms, key=_sort_key):
+        groups.setdefault((r["horder"], r["hostel"], r["cap"]), []).append(r)
+    keys = sorted(groups)
+    ranges = [range(0, min(len(groups[k]), n // k[2]) + 1) for k in keys]
+
+    best, best_score = None, None
+    for counts in product(*ranges):
+        total = sum(c * k[2] for c, k in zip(counts, keys))
+        if total == 0 or total > n or (exact and total != n):
+            continue
+        used = [(c, k) for c, k in zip(counts, keys) if c]
+        hostels = sorted({k[0] for _, k in used})
+        score = (
+            -total,                    # fill as many as possible (matters when not exact)
+            sum(c for c, _ in used),   # fewest rooms
+            len(hostels),              # fewest hostels -> group stays together
+            hostels,                   # earliest hostels in fill order
+            [groups[k][0]["room"] for _, k in used],  # lowest room numbers
+        )
+        if best_score is None or score < best_score:
+            best_score = score
+            best = [r for c, k in used for r in groups[k][:c]]
+    return best
+
+
+def plan_gender(rooms, n):
+    """
+    rooms: list of dicts with keys hostel, horder, room, cap, free
+           (only rooms of the right gender, with their CURRENT free beds).
+    n: number of people of this gender in the group.
+    Returns a list of (room_dict, people_count), or None if there aren't enough beds.
+    """
+    if n <= 0:
+        return []
+    rooms = [r for r in rooms if r["free"] > 0]
+    if sum(r["free"] for r in rooms) < n:
+        return None
+    rooms.sort(key=_sort_key)
+    empty = [r for r in rooms if r["free"] == r["cap"]]
+
+    # 1. exact single empty room
+    for r in empty:
+        if r["cap"] == n:
+            return [(r, n)]
+
+    # 2. whole empty rooms that add up exactly to n
+    combo = _combo_candidates(empty, n, exact=True)
+    if combo:
+        return [(r, r["cap"]) for r in combo]
+
+    # 3. fill empty rooms as much as possible, then place the rest
+    combo = _combo_candidates(empty, n, exact=False) or []
+    plan = [(r, r["cap"]) for r in combo]
+    left = n - sum(c for _, c in plan)
+    chosen = {id(r) for r, _ in plan}
+    others = [r for r in rooms if id(r) not in chosen]
+
+    # 3a. a room with exactly the free beds needed
+    for r in others:
+        if r["free"] == left:
+            return plan + [(r, left)]
+    # 3b. one room that fits them all (smallest free space that still fits)
+    fits = [r for r in others if r["free"] > left]
+    if fits:
+        r = min(fits, key=lambda x: (x["free"], _sort_key(x)))
+        return plan + [(r, left)]
+    # 3c. spread out, biggest free space first
+    for r in sorted(others, key=lambda x: (-x["free"], _sort_key(x))):
+        if left == 0:
+            break
+        take = min(r["free"], left)
+        plan.append((r, take))
+        left -= take
+    return plan if left == 0 else None
