@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hospi Desk – Techfest</title>
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, Arial, sans-serif; margin: 0; background: #f4f5f7; color: #1d1d1f; }
+  header { background: #12263f; color: #fff; padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; }
+  header h1 { font-size: 18px; margin: 0; }
+  #stats { font-size: 13px; opacity: .85; }
+  main { max-width: 720px; margin: 0 auto; padding: 16px; }
+  .card { background: #fff; border-radius: 10px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  #reader { width: 100%; }
+  .row { display: flex; gap: 8px; }
+  input { flex: 1; padding: 10px; font-size: 16px; border: 1px solid #ccc; border-radius: 6px; }
+  button { padding: 10px 16px; font-size: 16px; border: 0; border-radius: 6px; background: #12263f; color: #fff; cursor: pointer; }
+  button.secondary { background: #e3e6ea; color: #1d1d1f; }
+  .banner { padding: 12px 14px; border-radius: 8px; font-weight: 600; margin-bottom: 12px; }
+  .ok   { background: #e3f6e8; color: #116329; }
+  .err  { background: #fde8e8; color: #a11b1b; }
+  .warn { background: #fff4d6; color: #7a5200; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #eee; }
+  th { font-size: 12px; text-transform: uppercase; color: #666; }
+  .big { font-size: 18px; font-weight: 700; }
+  .muted { color: #666; font-size: 13px; }
+  h3 { margin: 16px 0 6px; font-size: 15px; }
+  .me { background: #eef4ff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Hospi Desk</h1>
+  <div id="stats">loading…</div>
+</header>
+<main>
+  <div class="card" id="scanCard">
+    <div id="reader"></div>
+    <p class="muted">Point the camera at the QR, or type / USB-scan the Payment ID:</p>
+    <div class="row">
+      <input id="pid" placeholder="pay_test_0001" autocomplete="off">
+      <button onclick="submitId(document.getElementById('pid').value)">Allot</button>
+    </div>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none">
+    <div id="result"></div>
+    <button class="secondary" onclick="next()">Next person</button>
+  </div>
+</main>
+
+<script>
+let scanner, busy = false;
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+function startScanner() {
+  scanner = new Html5Qrcode("reader");
+  scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: 240 },
+    text => submitId(text), () => {}
+  ).catch(() => {
+    document.getElementById("reader").innerHTML =
+      '<p class="muted">Camera not available here – use the box below.</p>';
+  });
+}
+
+async function submitId(id) {
+  id = (id || "").trim();
+  if (!id || busy) return;
+  busy = true;
+  try { if (scanner && scanner.isScanning) await scanner.pause(true); } catch (e) {}
+  let data;
+  try {
+    const res = await fetch("/api/scan", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ payment_id: id }) });
+    data = await res.json();
+  } catch (e) {
+    data = { ok: false, error: "Cannot reach server: " + e };
+  }
+  show(id, data);
+  loadStats();
+}
+
+function show(id, d) {
+  const b = d.booking;
+  let html = "";
+  if (d.ok)           html += `<div class="banner ok">✅ Rooms allotted</div>`;
+  else if (d.already) html += `<div class="banner warn">⚠️ ${esc(d.error)}</div>`;
+  else                html += `<div class="banner err">❌ ${esc(d.error)}</div>`;
+
+  if (b) {
+    html += `<div class="big">${esc(b.payment_id)}</div>
+             <div class="muted">${esc(b.name)}${b.team ? " · " + esc(b.team) : ""} ·
+             ${b.males} male, ${b.females} female</div>`;
+  }
+  if (d.members && d.members.length) {
+    html += `<h3>Where each member stays</h3><table>
+             <tr><th>Member</th><th>Hostel</th><th>Room</th><th>Password</th></tr>`;
+    for (const m of d.members)
+      html += `<tr><td>${esc(m.member)}</td><td>${esc(m.hostel)}</td>
+               <td class="big">${esc(m.room)}</td><td>${esc(m.password)}</td></tr>`;
+    html += `</table>`;
+  }
+  if (d.rooms && d.rooms.length) {
+    html += `<h3>Who is in these rooms</h3><table>
+             <tr><th>Room</th><th>Beds used</th><th>Occupants</th></tr>`;
+    for (const r of d.rooms) {
+      const occ = (r.occupants || []).map(o =>
+        `<div class="${o.payment_id === b.payment_id ? 'me' : ''}">${esc(o.payment_id)} × ${o.beds}
+         <span class="muted">${esc(o.name || "")}${o.team ? " · " + esc(o.team) : ""}</span></div>`).join("");
+      html += `<tr><td>${esc(r.hostel)} – ${esc(r.room)}</td><td>${r.members.length}/${r.cap}</td><td>${occ}</td></tr>`;
+    }
+    html += `</table>`;
+  }
+  document.getElementById("result").innerHTML = html;
+  document.getElementById("resultCard").style.display = "block";
+}
+
+function next() {
+  document.getElementById("resultCard").style.display = "none";
+  document.getElementById("pid").value = "";
+  busy = false;
+  try { if (scanner) scanner.resume(); } catch (e) {}
+  document.getElementById("pid").focus();
+}
+
+async function loadStats() {
+  try {
+    const s = await (await fetch("/api/stats")).json();
+    document.getElementById("stats").textContent =
+      `Free beds – Boys: ${s.Boys.free_beds}/${s.Boys.total_beds} · Girls: ${s.Girls.free_beds}/${s.Girls.total_beds}`;
+  } catch (e) {}
+}
+
+document.getElementById("pid").addEventListener("keydown", e => {
+  if (e.key === "Enter") submitId(e.target.value);
+});
+startScanner();
+loadStats();
+</script>
+</body>
+</html>
