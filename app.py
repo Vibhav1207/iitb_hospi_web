@@ -5,8 +5,11 @@ Run:   python app.py
 Open:  https://<this-laptop-ip>:5000   (on any phone/laptop on the same Wi-Fi)
 """
 
+import re
+
 import pyodbc
 from flask import Flask, jsonify, render_template, request
+from werkzeug.exceptions import HTTPException
 
 from allocator import plan_gender
 
@@ -33,6 +36,28 @@ MEM_COLS = ["Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5"]
 # ------------------------------------------------------------------------
 
 app = Flask(__name__)
+
+PAY_ID_RE = re.compile(r"pay_[A-Za-z0-9_.-]+", re.IGNORECASE)
+
+
+def normalize_pid(raw):
+    """The QR may hold the bare Payment ID, or a URL / JSON pass that contains it."""
+    text = str(raw or "").strip()
+    match = PAY_ID_RE.search(text)
+    return match.group(0) if match else text
+
+
+@app.errorhandler(Exception)
+def json_errors(e):
+    """Always answer /api/ calls with JSON, so the desk page never gets an
+    empty or HTML body it cannot parse."""
+    is_http = isinstance(e, HTTPException)
+    code = (e.code if is_http else 500) or 500
+    if not is_http:
+        app.logger.exception("Unhandled error")
+    if request.path.startswith("/api/"):
+        return jsonify(ok=False, error=e.description if is_http else str(e)), code
+    return e if is_http else ("Server error - see the terminal running app.py.", 500)
 
 
 def get_conn():
@@ -169,12 +194,13 @@ def index():
 
 @app.post("/api/scan")
 def scan():
-    pid = (request.get_json(silent=True) or {}).get("payment_id", "").strip()
+    pid = normalize_pid((request.get_json(silent=True) or {}).get("payment_id", ""))
     if not pid:
         return jsonify(ok=False, error="No Payment ID in QR."), 400
 
-    conn = get_conn()
+    conn = None
     try:
+        conn = get_conn()
         cur = conn.cursor()
         lock_for_allotment(cur)
 
@@ -219,16 +245,26 @@ def scan():
         return jsonify(ok=True, booking=booking, rooms=given,
                        members=member_list(given, pid, booking["males"], booking["females"]))
     except Exception as e:
-        conn.rollback()
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        app.logger.exception("scan failed for %s", pid)
         return jsonify(ok=False, error=f"Server error: {e}"), 500
     finally:
-        conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 @app.get("/api/stats")
 def stats():
-    conn = get_conn()
+    conn = None
     try:
+        conn = get_conn()
         cur = conn.cursor()
         out = {}
         for gender in ("Boys", "Girls"):
@@ -236,8 +272,15 @@ def stats():
             out[gender] = {"total_beds": sum(r["cap"] for r in rooms),
                            "free_beds": sum(r["free"] for r in rooms)}
         return jsonify(out)
+    except Exception as e:
+        app.logger.exception("stats failed")
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
     finally:
-        conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

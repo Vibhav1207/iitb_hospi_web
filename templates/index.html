@@ -76,7 +76,17 @@ async function submitId(id) {
   try {
     const res = await fetch("/api/scan", { method: "POST",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify({ payment_id: id }) });
-    data = await res.json();
+    // Read as text first: a static host or a crashed server can answer with an
+    // empty body, and res.json() then fails with a confusing SyntaxError.
+    const text = await res.text();
+    try {
+      data = JSON.parse(text);
+    } catch (e) {
+      data = { ok: false, error: text.trim()
+        ? `Server answered HTTP ${res.status} with a non-JSON reply.`
+        : `Server answered HTTP ${res.status} with an empty reply - the /api/scan ` +
+          `backend is not running at this address. Open the page from python app.py.` };
+    }
   } catch (e) {
     data = { ok: false, error: "Cannot reach server: " + e };
   }
