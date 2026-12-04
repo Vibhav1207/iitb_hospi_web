@@ -47,7 +47,7 @@ ALLOTTED_HEADERS = [
 _sheet_lock = threading.Lock()
 _pull_lock = threading.Lock()
 _last_pull_ts = 0.0
-PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "20"))
+PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "10"))
 
 
 def is_configured():
@@ -178,6 +178,11 @@ def push_allocations_updates(get_conn, touched_rooms):
 def _build_allotted_rows(cur):
     """Build rows for the 'Allotted Rooms' summary sheet from live Allocations + Registrations."""
     cur.execute(
+        'SELECT "Payment ID", "Merged Into" FROM Registrations WHERE "Merged Into" IS NOT NULL'
+    )
+    parent_map = {r[0]: r[1] for r in cur.fetchall() if r[1]}
+
+    cur.execute(
         'SELECT a."Hostel Name", a."Room Number", r."Hostel Type", r."Password", '
         'a."Mem 1", a."Mem 2", a."Mem 3", a."Mem 4", a."Mem 5" '
         'FROM Allocations a '
@@ -189,7 +194,8 @@ def _build_allotted_rows(cur):
         counts = {}
         for m in mems:
             if m:
-                counts[m] = counts.get(m, 0) + 1
+                root_pid = parent_map.get(m, m)
+                counts[root_pid] = counts.get(root_pid, 0) + 1
         for pid, beds in counts.items():
             by_pid.setdefault(pid, []).append({
                 "hostel": hostel,
@@ -274,35 +280,60 @@ def _build_allotted_rows(cur):
     return rows
 
 
+_allotted_state_lock = threading.Lock()
+_allotted_running = False
+_allotted_dirty = False
+
+
 def push_allotted_rooms(get_conn):
-    """Push the full 'Allotted Rooms' summary tab to Google Sheets in a background thread."""
+    """Push the full 'Allotted Rooms' summary tab to Google Sheets (coalescing concurrent calls)."""
+    global _allotted_running, _allotted_dirty
     if not is_configured():
         return
 
-    def _run():
-        conn = None
-        try:
-            conn = get_conn()
-            cur = conn.cursor()
-            rows = _build_allotted_rows(cur)
-        except Exception:
-            log.exception("Failed to build Allotted Rooms rows for Sheets push")
+    with _allotted_state_lock:
+        _allotted_dirty = True
+        if _allotted_running:
             return
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+        _allotted_running = True
 
-        with _sheet_lock:
-            try:
-                ss = _get_spreadsheet()
-                ws = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
-                ws.clear()
-                ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
-            except Exception:
-                log.exception("Failed to push Allotted Rooms tab to Google Sheets")
+    def _run():
+        global _allotted_running, _allotted_dirty
+        try:
+            while True:
+                with _allotted_state_lock:
+                    if not _allotted_dirty:
+                        _allotted_running = False
+                        return
+                    _allotted_dirty = False
+
+                conn = None
+                rows = None
+                try:
+                    conn = get_conn()
+                    cur = conn.cursor()
+                    rows = _build_allotted_rows(cur)
+                except Exception:
+                    log.exception("Failed to build Allotted Rooms rows for Sheets push")
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+                if rows is not None:
+                    with _sheet_lock:
+                        try:
+                            ss = _get_spreadsheet()
+                            ws = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
+                            ws.clear()
+                            ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
+                        except Exception:
+                            log.exception("Failed to push Allotted Rooms tab to Google Sheets")
+        finally:
+            with _allotted_state_lock:
+                _allotted_running = False
 
     threading.Thread(target=_run, daemon=True).start()
 

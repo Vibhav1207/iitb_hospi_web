@@ -67,7 +67,7 @@ def get_conn():
             "DATABASE_URL still contains a placeholder (<region> or [YOUR-PASSWORD]). "
             "Copy the exact Session/Transaction Pooler URI from Supabase -> Connect -> Connection string."
         )
-    return psycopg.connect(DATABASE_URL, autocommit=False)
+    return psycopg.connect(DATABASE_URL, autocommit=False, connect_timeout=10)
 
 
 def lock_for_allotment(cur):
@@ -260,28 +260,61 @@ def find_booking_by_email(cur, email):
     return _build_booking(cur, row) if row else None
 
 
+def group_pids_of(cur, pid):
+    """Return [pid, ...merged_member_pids] for a leader Payment ID."""
+    cur.execute('SELECT "Payment ID" FROM Registrations WHERE "Merged Into" = %s ORDER BY "Payment ID"', (pid,))
+    return [pid] + [r[0] for r in cur.fetchall()]
+
+
 def rooms_of(cur, pid):
-    """Rooms where this Payment ID already has beds."""
-    cond = " OR ".join(f'a."{c}" = %s' for c in MEM_COLS)
+    """Rooms where this Payment ID (or any merged member under it) already has beds."""
+    pids = group_pids_of(cur, pid)
+    cond = " OR ".join(f'a."{c}" = ANY(%s)' for c in MEM_COLS)
     cur.execute(
         'SELECT a."Hostel Name", a."Room Number", r."Hostel Type", r."Capacity", r."Password", '
         + ", ".join(f'a."{c}"' for c in MEM_COLS) +
         ' FROM Allocations a JOIN Rooms r '
         'ON r."Hostel Name" = a."Hostel Name" AND r."Room Number" = a."Room Number" '
         f'WHERE {cond} ORDER BY a."Hostel Name", a."Room Number"',
-        tuple([pid] * len(MEM_COLS)))
+        tuple([pids] * len(MEM_COLS)))
+    pid_set = set(pids)
     out = []
     for row in cur.fetchall():
         members = [m for m in row[5:] if m]
         out.append({"hostel": row[0], "room": row[1], "type": row[2], "cap": row[3],
                     "password": row[4], "members": members,
-                    "mine": sum(1 for m in members if m == pid)})
+                    "mine": sum(1 for m in members if m in pid_set)})
     return out
 
 
+def write_group_plan(cur, plan, booking, gender):
+    """Distribute planned beds across the leader and each merged group using each group's own Payment ID."""
+    key = "males" if gender == "Boys" else "females"
+    own_key = "own_males" if gender == "Boys" else "own_females"
+    shares = []
+    if booking.get(own_key, 0) > 0:
+        shares.append([booking["payment_id"], booking[own_key]])
+    for m in booking.get("merged_members") or []:
+        if m.get(key, 0) > 0:
+            shares.append([m["payment_id"], m[key]])
+
+    share_idx = 0
+    for room, count in plan:
+        remaining = count
+        while remaining > 0 and share_idx < len(shares):
+            spid, srem = shares[share_idx]
+            take = min(remaining, srem)
+            write_room(cur, room, spid, take)
+            remaining -= take
+            shares[share_idx][1] -= take
+            if shares[share_idx][1] == 0:
+                share_idx += 1
+        if remaining > 0:
+            write_room(cur, room, booking["payment_id"], remaining)
+
+
 def load_rooms(cur, gender):
-    """All rooms of one gender with their current occupants."""
-    settings = get_app_settings(cur)
+    """All rooms of one gender with their current occupants (no custom fill-order override)."""
     sql = (
         'SELECT r."Hostel Name", r."Room Number", r."Capacity", r."Password", '
         + ", ".join(f'a."{c}"' for c in MEM_COLS) +
@@ -291,10 +324,9 @@ def load_rooms(cur, gender):
         'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
         'WHERE r."Hostel Type" = %s'
     )
-    if settings["only_ready_rooms"]:
+    if ONLY_READY_ROOMS:
         sql += ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE'
     cur.execute(sql, (gender,))
-    order = settings["fill_order"].get(gender, [])
     rooms = []
     for row in cur.fetchall():
         members = list(row[4:9])
@@ -304,7 +336,7 @@ def load_rooms(cur, gender):
             "hostel": row[0], "room": int(row[1]), "cap": cap, "password": row[3],
             "members": members, "free": max(cap - used, 0), "has_row": bool(row[9]),
             "cleaning": bool(row[10]), "lock_put": bool(row[11]),
-            "horder": order.index(row[0]) if row[0] in order else len(order),
+            "horder": 0,
         })
     return rooms
 
@@ -375,7 +407,6 @@ def scan():
 
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         lock_for_allotment(cur)
@@ -421,8 +452,7 @@ def scan():
             plans.append((gender, p))
 
         for gender, p in plans:
-            for room, count in p:
-                write_room(cur, room, pid, count)
+            write_group_plan(cur, p, booking, gender)
         given = rooms_of(cur, pid)
         upsert_allotment_log(cur, booking, given)
         conn.commit()
@@ -454,7 +484,6 @@ def scan():
 def stats():
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         out = {}
@@ -674,7 +703,6 @@ def app_lookup():
     body = request.get_json(silent=True) or {}
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         booking, ident = _resolve_booking_by_input(cur, body)
@@ -710,7 +738,6 @@ def app_allot():
 
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         lock_for_allotment(cur)
@@ -723,11 +750,15 @@ def app_allot():
             conn.rollback()
             return jsonify(ok=False, error=f"Leader '{leader_ident}' not found in Registrations."), 404
         if leader["locked"]:
+            l_info = leader["merged_into"]
+            l_rooms = rooms_of(cur, l_info["payment_id"])
             conn.rollback()
-            return jsonify(
-                ok=False, locked=True, booking=leader,
-                error=f"Leader QR is LOCKED (merged into {leader['merged_into']['payment_id']}).",
-            ), 400
+            msg = (
+                f"Already booked & allotted with leader {l_info['payment_id']} ({l_info['name']})."
+                if l_rooms
+                else f"Already merged with leader {l_info['payment_id']} ({l_info['name']}). Scan the leader QR instead."
+            )
+            return jsonify(ok=False, locked=True, booking=leader, rooms=l_rooms, error=msg), 400
 
         leader_pid = leader["payment_id"]
         existing = rooms_of(cur, leader_pid)
@@ -795,9 +826,8 @@ def app_allot():
                 ), 400
             plans.append((gender, p))
 
-        for _, p in plans:
-            for room, count in p:
-                write_room(cur, room, leader_pid, count)
+        for gender, p in plans:
+            write_group_plan(cur, p, booking, gender)
 
         given = rooms_of(cur, leader_pid)
         upsert_allotment_log(cur, booking, given, note=note)
@@ -837,11 +867,15 @@ def list_allotments():
     """Return all currently allotted groups with group name, email, rooms, and timestamps."""
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         ensure_allotment_logs_table(cur)
         conn.commit()
+
+        cur.execute(
+            'SELECT "Payment ID", "Merged Into" FROM Registrations WHERE "Merged Into" IS NOT NULL'
+        )
+        parent_map = {r[0]: r[1] for r in cur.fetchall() if r[1]}
 
         cur.execute(
             'SELECT a."Hostel Name", a."Room Number", r."Hostel Type", r."Capacity", r."Password", '
@@ -855,7 +889,8 @@ def list_allotments():
             members = [m for m in row[5:] if m]
             counts = {}
             for m in members:
-                counts[m] = counts.get(m, 0) + 1
+                root_pid = parent_map.get(m, m)
+                counts[root_pid] = counts.get(root_pid, 0) + 1
             for pid, beds in counts.items():
                 rooms_by_pid.setdefault(pid, []).append({
                     "hostel": row[0],
@@ -1053,8 +1088,9 @@ def update_allotment_rooms(raw_pid):
                       f"(got {req_boys} Boys, {req_girls} Girls).",
             ), 400
 
-        # Remove pid's existing beds from Allocations
+        # Remove existing beds for pid and all merged members from Allocations
         touched_rooms = set()
+        group_pid_set = set(group_pids_of(cur, pid))
         old_rooms = rooms_of(cur, pid)
         for old_r in old_rooms:
             touched_rooms.add((old_r["hostel"], old_r["room"]))
@@ -1065,7 +1101,7 @@ def update_allotment_rooms(raw_pid):
             )
             row = cur.fetchone()
             if row:
-                new_mems = [None if m == pid else m for m in row]
+                new_mems = [None if m in group_pid_set else m for m in row]
                 if any(new_mems):
                     cur.execute(
                         'UPDATE Allocations SET ' + ", ".join(f'"{c}" = %s' for c in MEM_COLS) +
@@ -1078,12 +1114,14 @@ def update_allotment_rooms(raw_pid):
                         (old_r["hostel"], old_r["room"]),
                     )
 
-        # Reload fresh room availability after clearing old beds, then write new beds
+        # Reload fresh room availability after clearing old beds, then write new beds per member ID
         fresh_lookup = {}
         for gender in ("Boys", "Girls"):
             for r in load_rooms(cur, gender):
+                r["type"] = gender
                 fresh_lookup[(r["hostel"], r["room"])] = r
 
+        boys_plan, girls_plan = [], []
         for key, beds in req_map.items():
             rm = fresh_lookup[key]
             if rm["free"] < beds:
@@ -1092,8 +1130,16 @@ def update_allotment_rooms(raw_pid):
                     ok=False,
                     error=f"Room {key[0]} {key[1]} only has {rm['free']} free beds (requested {beds}).",
                 ), 400
-            write_room(cur, rm, pid, beds)
+            if rm["type"] == "Boys":
+                boys_plan.append((rm, beds))
+            else:
+                girls_plan.append((rm, beds))
             touched_rooms.add(key)
+
+        if boys_plan:
+            write_group_plan(cur, boys_plan, booking, "Boys")
+        if girls_plan:
+            write_group_plan(cur, girls_plan, booking, "Girls")
 
         given = rooms_of(cur, pid)
         upsert_allotment_log(cur, booking, given, note=note)

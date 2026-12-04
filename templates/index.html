@@ -51,7 +51,7 @@
     <button class="tab-btn active" id="tabLogsBtn" onclick="switchTab('logs')">Allotted Rooms / Logs</button>
     <button class="tab-btn" id="tabSheetBtn" onclick="switchTab('sheet')">Live Google Sheet</button>
     <button class="tab-btn" id="tabScanBtn" onclick="switchTab('scan')">Desk Scanner</button>
-    <button class="tab-btn" id="tabSettingsBtn" onclick="switchTab('settings')">Fill Order &amp; Rooms</button>
+    <button class="tab-btn" id="tabSettingsBtn" onclick="switchTab('settings')" style="display:none">Fill Order &amp; Rooms</button>
   </div>
 
   <div id="logsView">
@@ -370,19 +370,19 @@ async function syncSheet(dir) {
   }
 }
 
-async function loadAllotments() {
+async function loadAllotments(silent = false) {
   const box = document.getElementById("logsBody");
-  box.innerHTML = '<span class="muted">Loading allotted groups…</span>';
+  if (!silent) box.innerHTML = '<span class="muted">Loading allotted groups…</span>';
   try {
     const d = await fetchJson("/api/allotments");
     if (!d.ok) {
-      box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load logs.")}</div>`;
+      if (!silent) box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load logs.")}</div>`;
       return;
     }
     allotmentsCache = d.allotments || [];
     renderLogs();
   } catch (e) {
-    box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
+    if (!silent) box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
   }
 }
 
@@ -669,19 +669,19 @@ async function saveFillOrder() {
   }
 }
 
-async function loadRoomsDirectory() {
+async function loadRoomsDirectory(silent = false) {
   const box = document.getElementById("roomsDirBody");
-  box.innerHTML = '<span class="muted">Loading rooms…</span>';
+  if (!silent) box.innerHTML = '<span class="muted">Loading rooms…</span>';
   try {
     const d = await fetchJson("/api/rooms/available");
     if (!d.ok) {
-      box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load rooms.")}</div>`;
+      if (!silent) box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load rooms.")}</div>`;
       return;
     }
     roomsDirCache = d.rooms || [];
     renderRoomsDirectory();
   } catch (e) {
-    box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
+    if (!silent) box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
   }
 }
 
@@ -718,6 +718,17 @@ document.getElementById("pid").addEventListener("keydown", e => {
 });
 loadAllotments();
 loadStats();
+
+// Auto-refresh DB & UI every 12s without reloading the page
+setInterval(() => {
+  if (document.hidden || editingAllotment || busy) return;
+  loadStats();
+  if (document.getElementById("logsView").style.display !== "none") {
+    loadAllotments(true);
+  } else if (document.getElementById("settingsView").style.display !== "none") {
+    loadRoomsDirectory(true);
+  }
+}, 12000);
 </script>
 </body>
 </html>
