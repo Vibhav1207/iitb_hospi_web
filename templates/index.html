@@ -186,6 +186,19 @@ let scanner, busy = false;
 
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
+async function fetchJson(url, opts) {
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    return {
+      ok: false,
+      error: `Server returned HTTP ${res.status} (redeploying or busy). Please click Refresh in a few seconds.`,
+    };
+  }
+}
+
 function startScanner() {
   scanner = new Html5Qrcode("reader");
   scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: 240 },
@@ -340,8 +353,7 @@ async function syncSheet(dir) {
   msg.textContent = dir === "pull" ? "Pulling from Google Sheet..." : "Pushing DB to Google Sheet...";
   try {
     const url = dir === "pull" ? "/api/sync" : "/api/sync/push";
-    const res = await fetch(url, { method: "POST" });
-    const d = await res.json();
+    const d = await fetchJson(url, { method: "POST" });
     if (!d.ok) {
       msg.className = "banner err";
       msg.textContent = d.error || d.reason || "Sync failed.";
@@ -362,8 +374,7 @@ async function loadAllotments() {
   const box = document.getElementById("logsBody");
   box.innerHTML = '<span class="muted">Loading allotted groups…</span>';
   try {
-    const res = await fetch("/api/allotments");
-    const d = await res.json();
+    const d = await fetchJson("/api/allotments");
     if (!d.ok) {
       box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load logs.")}</div>`;
       return;
@@ -441,8 +452,7 @@ async function openEditModal(pid) {
   document.getElementById("editModal").classList.add("open");
 
   try {
-    const res = await fetch("/api/rooms/available");
-    const d = await res.json();
+    const d = await fetchJson("/api/rooms/available");
     if (!d.ok) {
       document.getElementById("editError").textContent = d.error || "Failed to load rooms.";
       document.getElementById("editError").style.display = "block";
@@ -574,8 +584,7 @@ async function loadFillOrder() {
   const msg = document.getElementById("fillOrderMsg");
   msg.style.display = "none";
   try {
-    const res = await fetch("/api/settings/fill-order");
-    const d = await res.json();
+    const d = await fetchJson("/api/settings/fill-order");
     if (!d.ok) return;
     fillOrderState = d.fill_order || { Boys: [], Girls: [] };
     document.getElementById("onlyReadyChk").checked = !!d.only_ready_rooms;
@@ -664,8 +673,7 @@ async function loadRoomsDirectory() {
   const box = document.getElementById("roomsDirBody");
   box.innerHTML = '<span class="muted">Loading rooms…</span>';
   try {
-    const res = await fetch("/api/rooms/available");
-    const d = await res.json();
+    const d = await fetchJson("/api/rooms/available");
     if (!d.ok) {
       box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load rooms.")}</div>`;
       return;

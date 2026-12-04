@@ -46,7 +46,7 @@ ALLOTTED_HEADERS = [
 _sheet_lock = threading.Lock()
 _pull_lock = threading.Lock()
 _last_pull_ts = 0.0
-PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "60"))
+PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "20"))
 
 
 def is_configured():
@@ -578,7 +578,8 @@ def sync_all_from_sheet(conn):
         )
 
     # 3. Upsert Allocations
-    alloc_count = 0
+    alloc_deletes = []
+    alloc_upserts = []
     for al in alloc_records:
         hostel = str(al.get("Hostel Name", "")).strip()
         room_no = _to_int(al.get("Room Number"), default=-1)
@@ -586,19 +587,24 @@ def sync_all_from_sheet(conn):
             continue
         mems = [str(al.get(f"Mem {i}", "")).strip() or None for i in range(1, 6)]
         if not any(mems):
-            cur.execute(
-                'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                (hostel, room_no),
-            )
-            continue
-        alloc_count += 1
-        cur.execute(
+            alloc_deletes.append((hostel, room_no))
+        else:
+            alloc_upserts.append((hostel, room_no, *mems))
+
+    if alloc_deletes:
+        cur.executemany(
+            'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
+            alloc_deletes,
+        )
+    alloc_count = len(alloc_upserts)
+    if alloc_upserts:
+        cur.executemany(
             'INSERT INTO Allocations ("Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5") '
             'VALUES (%s, %s, %s, %s, %s, %s, %s) '
             'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
             '"Mem 1" = EXCLUDED."Mem 1", "Mem 2" = EXCLUDED."Mem 2", "Mem 3" = EXCLUDED."Mem 3", '
             '"Mem 4" = EXCLUDED."Mem 4", "Mem 5" = EXCLUDED."Mem 5"',
-            (hostel, room_no, *mems),
+            alloc_upserts,
         )
 
     conn.commit()

@@ -453,6 +453,7 @@ def scan():
 def stats():
     conn = None
     try:
+        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         out = {}
@@ -829,6 +830,7 @@ def list_allotments():
     """Return all currently allotted groups with group name, email, rooms, and timestamps."""
     conn = None
     try:
+        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         ensure_allotment_logs_table(cur)
@@ -941,6 +943,7 @@ def list_available_rooms():
     """Return all rooms with capacity, free beds, and current occupants for room reassignment."""
     conn = None
     try:
+        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         out = []
@@ -1119,6 +1122,7 @@ def update_allotment_rooms(raw_pid):
 def get_fill_order_api():
     conn = None
     try:
+        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         settings = get_app_settings(cur)
