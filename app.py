@@ -328,6 +328,7 @@ def scan():
 def stats():
     conn = None
     try:
+        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         out = {}
@@ -519,6 +520,25 @@ def manual_sync():
     result = sheets_sync.pull_sheet_to_db(get_conn, force=True)
     status_code = 200 if result.get("synced") or result.get("reason") else 500
     return jsonify(ok=bool(result.get("synced")), **result), status_code
+
+
+@app.route("/api/sync/push", methods=["POST"])
+def manual_push():
+    """Force a full DB -> Google Sheet overwrite (useful for initial Sheet population)."""
+    conn = None
+    try:
+        conn = get_conn()
+        counts = sheets_sync.sync_all_to_sheet(conn)
+        return jsonify(ok=True, **counts)
+    except Exception as e:
+        app.logger.exception("manual_push failed")
+        return jsonify(ok=False, error=str(e)), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
