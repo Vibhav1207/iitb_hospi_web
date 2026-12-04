@@ -42,7 +42,15 @@ app.secret_key = os.environ.get("SECRET_KEY") or hashlib.sha256(
 ).hexdigest()
 DESK_PASSWORD = os.environ.get("DESK_PASSWORD", "techfest2026")
 
-PUBLIC_PREFIXES = ("/desk/login", "/desk/logout", "/api/app/", "/api/public/", "/static/")
+PUBLIC_PREFIXES = (
+    "/desk/login",
+    "/desk/logout",
+    "/api/app/",
+    "/api/public/",
+    "/api/allotments",
+    "/api/rooms/available",
+    "/static/",
+)
 
 
 @app.before_request
