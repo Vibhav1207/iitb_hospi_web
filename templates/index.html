@@ -69,7 +69,7 @@
       <div class="row" style="justify-content:space-between;margin-bottom:12px;flex-wrap:wrap">
         <div>
           <b>Live Google Sheet</b>
-          <div class="muted">Registrations, Rooms, Allocations &amp; Allotted Rooms tabs</div>
+          <div class="muted">Registrations, Rooms, Allocations &amp; Sheet4 tabs</div>
         </div>
         <div class="row">
           <button class="secondary sm" onclick="syncSheet('pull')">Pull Sheet → DB</button>
@@ -119,8 +119,10 @@
           <h3 style="margin-top:0">Boys Fill Order</h3>
           <div id="boysOrderList"></div>
           <div class="row" style="margin-top:8px">
-            <input id="boysAddInput" list="boysHostelsList" placeholder="Add hostel (e.g. Hostel 16A)" />
-            <datalist id="boysHostelsList"></datalist>
+            <select id="boysHostelSelect" onchange="if(this.value){document.getElementById('boysAddInput').value=this.value;}">
+              <option value="">-- Select Boys Hostel --</option>
+            </select>
+            <input id="boysAddInput" placeholder="Or type hostel name" />
             <button class="secondary sm" onclick="addFillHostel('Boys')">Add</button>
           </div>
         </div>
@@ -128,8 +130,10 @@
           <h3 style="margin-top:0">Girls Fill Order</h3>
           <div id="girlsOrderList"></div>
           <div class="row" style="margin-top:8px">
-            <input id="girlsAddInput" list="girlsHostelsList" placeholder="Add hostel (e.g. Hostel 16C)" />
-            <datalist id="girlsHostelsList"></datalist>
+            <select id="girlsHostelSelect" onchange="if(this.value){document.getElementById('girlsAddInput').value=this.value;}">
+              <option value="">-- Select Girls Hostel --</option>
+            </select>
+            <input id="girlsAddInput" placeholder="Or type hostel name" />
             <button class="secondary sm" onclick="addFillHostel('Girls')">Add</button>
           </div>
         </div>
@@ -433,11 +437,24 @@ async function openEditModal(pid) {
   document.getElementById("editError").style.display = "none";
   document.getElementById("editSummary").innerHTML =
     `<b>${esc(item.group_name)}</b> (${esc(item.email || item.payment_id)}) · Need <b>${item.males} Boys</b>, <b>${item.females} Girls</b>`;
+  document.getElementById("editRoomSelect").innerHTML = '<option value="">Loading rooms...</option>';
   document.getElementById("editModal").classList.add("open");
 
-  const res = await fetch("/api/rooms/available");
-  const d = await res.json();
-  roomsCache = d.rooms || [];
+  try {
+    const res = await fetch("/api/rooms/available");
+    const d = await res.json();
+    if (!d.ok) {
+      document.getElementById("editError").textContent = d.error || "Failed to load rooms.";
+      document.getElementById("editError").style.display = "block";
+      roomsCache = [];
+    } else {
+      roomsCache = d.rooms || [];
+    }
+  } catch (e) {
+    document.getElementById("editError").textContent = "Cannot reach server: " + e;
+    document.getElementById("editError").style.display = "block";
+    roomsCache = [];
+  }
   renderEditState();
 }
 
@@ -550,6 +567,7 @@ async function saveRoomChanges() {
 }
 
 let fillOrderState = { Boys: [], Girls: [] };
+let knownHostelsState = { Boys: [], Girls: [] };
 let roomsDirCache = [];
 
 async function loadFillOrder() {
@@ -561,11 +579,7 @@ async function loadFillOrder() {
     if (!d.ok) return;
     fillOrderState = d.fill_order || { Boys: [], Girls: [] };
     document.getElementById("onlyReadyChk").checked = !!d.only_ready_rooms;
-    const known = d.known_hostels || { Boys: [], Girls: [] };
-    document.getElementById("boysHostelsList").innerHTML =
-      (known.Boys || []).map(h => `<option value="${esc(h)}">`).join("");
-    document.getElementById("girlsHostelsList").innerHTML =
-      (known.Girls || []).map(h => `<option value="${esc(h)}">`).join("");
+    knownHostelsState = d.known_hostels || { Boys: [], Girls: [] };
     renderFillOrder();
   } catch (e) {}
 }
@@ -576,17 +590,25 @@ function renderFillOrder() {
     const el = document.getElementById(gender === "Boys" ? "boysOrderList" : "girlsOrderList");
     if (!list.length) {
       el.innerHTML = '<div class="muted">No hostels in fill order.</div>';
-      continue;
+    } else {
+      el.innerHTML = list.map((h, i) => `
+        <div class="row" style="margin-bottom:6px;padding:6px 8px;background:#f4f5f7;border-radius:6px">
+          <span style="min-width:22px;font-weight:700">${i + 1}.</span>
+          <span style="flex:1">${esc(h)}</span>
+          <button class="secondary sm" onclick="moveFillHostel('${gender}',${i},-1)" ${i === 0 ? "disabled" : ""}>↑</button>
+          <button class="secondary sm" onclick="moveFillHostel('${gender}',${i},1)" ${i === list.length - 1 ? "disabled" : ""}>↓</button>
+          <button class="danger sm" onclick="removeFillHostel('${gender}',${i})">×</button>
+        </div>
+      `).join("");
     }
-    el.innerHTML = list.map((h, i) => `
-      <div class="row" style="margin-bottom:6px;padding:6px 8px;background:#f4f5f7;border-radius:6px">
-        <span style="min-width:22px;font-weight:700">${i + 1}.</span>
-        <span style="flex:1">${esc(h)}</span>
-        <button class="secondary sm" onclick="moveFillHostel('${gender}',${i},-1)" ${i === 0 ? "disabled" : ""}>↑</button>
-        <button class="secondary sm" onclick="moveFillHostel('${gender}',${i},1)" ${i === list.length - 1 ? "disabled" : ""}>↓</button>
-        <button class="danger sm" onclick="removeFillHostel('${gender}',${i})">×</button>
-      </div>
-    `).join("");
+
+    const sel = document.getElementById(gender === "Boys" ? "boysHostelSelect" : "girlsHostelSelect");
+    const allHostels = Array.from(new Set([...(knownHostelsState[gender] || []), ...list]));
+    sel.innerHTML = `<option value="">-- Select ${gender} Hostel --</option>` +
+      allHostels.map(h => {
+        const added = list.includes(h);
+        return `<option value="${esc(h)}" ${added ? "disabled" : ""}>${esc(h)}${added ? " (added)" : ""}</option>`;
+      }).join("");
   }
 }
 
@@ -604,11 +626,13 @@ function removeFillHostel(gender, idx) {
 }
 
 function addFillHostel(gender) {
+  const sel = document.getElementById(gender === "Boys" ? "boysHostelSelect" : "girlsHostelSelect");
   const inp = document.getElementById(gender === "Boys" ? "boysAddInput" : "girlsAddInput");
-  const val = inp.value.trim();
+  const val = (inp.value || sel.value || "").trim();
   if (!val) return;
   if (!fillOrderState[gender].includes(val)) fillOrderState[gender].push(val);
   inp.value = "";
+  sel.value = "";
   renderFillOrder();
 }
 

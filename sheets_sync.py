@@ -33,6 +33,8 @@ ROOM_HEADERS = [
 ALLOC_HEADERS = [
     "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5",
 ]
+ALLOTTED_TAB = os.environ.get("ALLOTTED_SHEET_TAB", "Sheet4").strip() or "Sheet4"
+
 ALLOTTED_HEADERS = [
     "Payment ID", "Group Name", "Leader Name", "Email",
     "Total Males", "Total Females", "Total People",
@@ -290,7 +292,7 @@ def push_allotted_rooms(get_conn):
         with _sheet_lock:
             try:
                 ss = _get_spreadsheet()
-                ws = _get_or_create_tab(ss, "Allotted Rooms", ALLOTTED_HEADERS)
+                ws = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
                 ws.clear()
                 ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
             except Exception:
@@ -464,9 +466,9 @@ def sync_all_to_sheet(conn):
         ws_alloc.clear()
         ws_alloc.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
 
-        # 4. Allotted Rooms summary tab
+        # 4. Allotted summary tab (Sheet4 by default)
         allotted_rows = _build_allotted_rows(cur)
-        ws_allotted = _get_or_create_tab(ss, "Allotted Rooms", ALLOTTED_HEADERS)
+        ws_allotted = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
         ws_allotted.clear()
         ws_allotted.update("A1", [ALLOTTED_HEADERS] + allotted_rows, value_input_option="USER_ENTERED")
 
