@@ -98,13 +98,25 @@ function show(id, d) {
   const b = d.booking;
   let html = "";
   if (d.ok)           html += `<div class="banner ok">✅ Rooms allotted</div>`;
+  else if (d.locked)  html += `<div class="banner warn">🔒 ${esc(d.error)}</div>`;
   else if (d.already) html += `<div class="banner warn">⚠️ ${esc(d.error)}</div>`;
   else                html += `<div class="banner err">❌ ${esc(d.error)}</div>`;
 
   if (b) {
+    const mergedCount = (b.merged_members || []).length;
+    const totalPeople = (b.males || 0) + (b.females || 0);
+    const groupNote = mergedCount
+      ? ` · Group of ${totalPeople} (${1 + mergedCount} bookings merged)`
+      : "";
     html += `<div class="big">${esc(b.payment_id)}</div>
              <div class="muted">${esc(b.name)}${b.team ? " · " + esc(b.team) : ""} ·
-             ${b.males} male, ${b.females} female</div>`;
+             ${b.males} male, ${b.females} female${groupNote}</div>`;
+    if (mergedCount) {
+      const mList = b.merged_members
+        .map(m => `${esc(m.payment_id)} (${esc(m.name)}: ${m.males}M/${m.females}F)`)
+        .join(", ");
+      html += `<div class="muted" style="margin-top:4px">Merged QRs: ${mList}</div>`;
+    }
   }
   if (d.members && d.members.length) {
     html += `<h3>Where each member stays</h3><table>

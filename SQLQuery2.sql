@@ -33,7 +33,9 @@ CREATE TABLE Registrations (
     [Amount]         DECIMAL(10,2)  NULL,
     [Status]         VARCHAR(30)    NULL,
     [Registered At]  DATETIME2(6)   NULL,
-    [QR Generated]   VARCHAR(3)     NULL
+    [QR Generated]   VARCHAR(3)     NULL,
+    [Merged Into]    VARCHAR(50)    NULL,
+    FOREIGN KEY ([Merged Into]) REFERENCES Registrations([Payment ID])
 );
 
 CREATE TABLE Rooms (

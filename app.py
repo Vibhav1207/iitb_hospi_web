@@ -1,27 +1,24 @@
 """
 Techfest hospi desk - scan a QR (Payment ID) and allot hostel rooms.
 
-Run:   python app.py
-Open:  https://<this-laptop-ip>:5000   (on any phone/laptop on the same Wi-Fi)
+Run locally:   DATABASE_URL=postgresql://... python app.py
+Run on Render: gunicorn app:app
 """
 
+import os
 import re
 
-import pyodbc
+import psycopg
 from flask import Flask, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
 from allocator import plan_gender
 
 # ------------------------------------------------------------------ CONFIG
-# Windows login to SQL Server on this laptop (same as SSMS "localhost").
-CONN_STR = (
-    "DRIVER={ODBC Driver 18 for SQL Server};"
-    "SERVER=localhost;"
-    "DATABASE=hospi;"
-    "Trusted_Connection=yes;"
-    "TrustServerCertificate=yes;"
-)
+# PostgreSQL connection string (set automatically by Render via DATABASE_URL).
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 # Hostels are filled in this order. Hostels not listed here are used last.
 FILL_ORDER = {
@@ -61,44 +58,97 @@ def json_errors(e):
 
 
 def get_conn():
-    return pyodbc.connect(CONN_STR, autocommit=False)
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL environment variable is not set.")
+    return psycopg.connect(DATABASE_URL, autocommit=False)
 
 
 def lock_for_allotment(cur):
-    """Only one desk can allot at a time, so two desks never get the same bed.
-    The lock is released automatically on commit/rollback."""
+    """Only one desk/request can allot or merge at a time, so two desks never
+    get the same bed. The advisory lock is released automatically on commit/rollback."""
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+
+
+def _build_booking(cur, row):
+    pid = row[0]
+    own_m = int(row[4] or 0)
+    own_f = int(row[5] or 0)
+    merged_into_pid = row[6]
+
+    merged_into = None
+    if merged_into_pid:
+        cur.execute(
+            'SELECT "Payment ID", "Name", "Team Name" FROM Registrations WHERE "Payment ID" = %s',
+            (merged_into_pid,),
+        )
+        lrow = cur.fetchone()
+        merged_into = {
+            "payment_id": merged_into_pid,
+            "name": lrow[1] if lrow else "",
+            "team": lrow[2] if lrow else None,
+        }
+
     cur.execute(
-        "SET NOCOUNT ON; DECLARE @r INT; "
-        "EXEC @r = sp_getapplock @Resource = 'hospi_allot', @LockMode = 'Exclusive', "
-        "@LockOwner = 'Transaction', @LockTimeout = 15000; "
-        "SELECT @r;"
+        'SELECT "Payment ID", "Name", "Team Name", "Total Males", "Total Females" '
+        'FROM Registrations WHERE "Merged Into" = %s ORDER BY "Payment ID"',
+        (pid,),
     )
-    result = cur.fetchone()[0]
-    if result < 0:
-        raise RuntimeError("Another desk is busy, please scan again.")
+    merged_members = []
+    extra_m, extra_f = 0, 0
+    for mrow in cur.fetchall():
+        mm = int(mrow[3] or 0)
+        mf = int(mrow[4] or 0)
+        extra_m += mm
+        extra_f += mf
+        merged_members.append({
+            "payment_id": mrow[0],
+            "name": mrow[1],
+            "team": mrow[2],
+            "males": mm,
+            "females": mf,
+        })
+
+    return {
+        "payment_id": pid,
+        "name": row[1],
+        "team": row[2],
+        "email": row[3],
+        "own_males": own_m,
+        "own_females": own_f,
+        "males": own_m + extra_m,
+        "females": own_f + extra_f,
+        "locked": bool(merged_into_pid),
+        "merged_into": merged_into,
+        "merged_members": merged_members,
+    }
 
 
 def find_booking(cur, pid):
     cur.execute(
-        "SELECT [Payment ID], [Name], [Team Name], [Total Males], [Total Females] "
-        "FROM Registrations WHERE [Payment ID] = ?", pid)
+        'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females", "Merged Into" '
+        'FROM Registrations WHERE "Payment ID" = %s', (pid,))
     row = cur.fetchone()
-    if not row:
-        return None
-    return {"payment_id": row[0], "name": row[1], "team": row[2],
-            "males": int(row[3] or 0), "females": int(row[4] or 0)}
+    return _build_booking(cur, row) if row else None
+
+
+def find_booking_by_email(cur, email):
+    cur.execute(
+        'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females", "Merged Into" '
+        'FROM Registrations WHERE LOWER(BTRIM("Email")) = LOWER(%s)', (email.strip(),))
+    row = cur.fetchone()
+    return _build_booking(cur, row) if row else None
 
 
 def rooms_of(cur, pid):
     """Rooms where this Payment ID already has beds."""
-    cond = " OR ".join(f"a.[{c}] = ?" for c in MEM_COLS)
+    cond = " OR ".join(f'a."{c}" = %s' for c in MEM_COLS)
     cur.execute(
-        "SELECT a.[Hostel Name], a.[Room Number], r.[Hostel Type], r.[Capacity], r.[Password], "
-        + ", ".join(f"a.[{c}]" for c in MEM_COLS) +
-        " FROM Allocations a JOIN Rooms r "
-        "ON r.[Hostel Name] = a.[Hostel Name] AND r.[Room Number] = a.[Room Number] "
-        f"WHERE {cond} ORDER BY a.[Hostel Name], a.[Room Number]",
-        *([pid] * len(MEM_COLS)))
+        'SELECT a."Hostel Name", a."Room Number", r."Hostel Type", r."Capacity", r."Password", '
+        + ", ".join(f'a."{c}"' for c in MEM_COLS) +
+        ' FROM Allocations a JOIN Rooms r '
+        'ON r."Hostel Name" = a."Hostel Name" AND r."Room Number" = a."Room Number" '
+        f'WHERE {cond} ORDER BY a."Hostel Name", a."Room Number"',
+        tuple([pid] * len(MEM_COLS)))
     out = []
     for row in cur.fetchall():
         members = [m for m in row[5:] if m]
@@ -111,16 +161,16 @@ def rooms_of(cur, pid):
 def load_rooms(cur, gender):
     """All rooms of one gender with their current occupants."""
     sql = (
-        "SELECT r.[Hostel Name], r.[Room Number], r.[Capacity], r.[Password], "
-        + ", ".join(f"a.[{c}]" for c in MEM_COLS) +
-        ", CASE WHEN a.[Hostel Name] IS NULL THEN 0 ELSE 1 END "
-        "FROM Rooms r LEFT JOIN Allocations a "
-        "ON a.[Hostel Name] = r.[Hostel Name] AND a.[Room Number] = r.[Room Number] "
-        "WHERE r.[Hostel Type] = ?"
+        'SELECT r."Hostel Name", r."Room Number", r."Capacity", r."Password", '
+        + ", ".join(f'a."{c}"' for c in MEM_COLS) +
+        ', CASE WHEN a."Hostel Name" IS NULL THEN 0 ELSE 1 END '
+        'FROM Rooms r LEFT JOIN Allocations a '
+        'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
+        'WHERE r."Hostel Type" = %s'
     )
     if ONLY_READY_ROOMS:
-        sql += " AND r.[Cleaning] = 1 AND r.[Lock Put] = 1"
-    cur.execute(sql, gender)
+        sql += ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE'
+    cur.execute(sql, (gender,))
     order = FILL_ORDER.get(gender, [])
     rooms = []
     for row in cur.fetchall():
@@ -146,14 +196,14 @@ def write_room(cur, room, pid, count):
         raise RuntimeError(f"Room {room['hostel']} {room['room']} has no space left.")
     if room["has_row"]:
         cur.execute(
-            "UPDATE Allocations SET " + ", ".join(f"[{c}] = ?" for c in MEM_COLS) +
-            " WHERE [Hostel Name] = ? AND [Room Number] = ?",
-            *members, room["hostel"], room["room"])
+            'UPDATE Allocations SET ' + ", ".join(f'"{c}" = %s' for c in MEM_COLS) +
+            ' WHERE "Hostel Name" = %s AND "Room Number" = %s',
+            (*members, room["hostel"], room["room"]))
     else:
         cur.execute(
-            "INSERT INTO Allocations ([Hostel Name], [Room Number], "
-            + ", ".join(f"[{c}]" for c in MEM_COLS) + ") VALUES (?, ?, ?, ?, ?, ?, ?)",
-            room["hostel"], room["room"], *members)
+            'INSERT INTO Allocations ("Hostel Name", "Room Number", '
+            + ", ".join(f'"{c}"' for c in MEM_COLS) + ") VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (room["hostel"], room["room"], *members))
     room["members"] = members
 
 
@@ -163,8 +213,8 @@ def occupant_details(cur, room_list):
     info = {}
     if ids:
         cur.execute(
-            "SELECT [Payment ID], [Name], [Team Name] FROM Registrations WHERE [Payment ID] IN ("
-            + ",".join("?" * len(ids)) + ")", *ids)
+            'SELECT "Payment ID", "Name", "Team Name" FROM Registrations WHERE "Payment ID" = ANY(%s)',
+            (ids,))
         info = {r[0]: {"name": r[1], "team": r[2]} for r in cur.fetchall()}
     for r in room_list:
         counts = {}
@@ -208,6 +258,15 @@ def scan():
         if not booking:
             conn.rollback()
             return jsonify(ok=False, error=f"Payment ID '{pid}' not found in Registrations.")
+
+        if booking["locked"]:
+            leader = booking["merged_into"]
+            conn.rollback()
+            return jsonify(
+                ok=False, locked=True, booking=booking,
+                error=f"This QR is LOCKED (merged into {leader['payment_id']} - {leader['name']}). "
+                      f"Scan {leader['payment_id']} instead.",
+            )
 
         # Already allotted? -> error + room details + who is in them
         existing = rooms_of(cur, pid)
@@ -283,7 +342,159 @@ def stats():
                 pass
 
 
+@app.after_request
+def add_app_cors(resp):
+    """Allow mobile app / WebView builds to call /api/app/* endpoints."""
+    if request.path.startswith("/api/app/"):
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return resp
+
+
+def _app_booking_payload(cur, booking):
+    """Return full app status for a booking (QR payload, group info, and allotment if done)."""
+    pid = booking["payment_id"]
+    # If this user was merged into a leader, check if the leader's group has been allotted.
+    check_pid = booking["merged_into"]["payment_id"] if booking["locked"] else pid
+    given = rooms_of(cur, check_pid)
+    allotted = bool(given)
+    members = []
+    if allotted:
+        occupant_details(cur, given)
+        leader_booking = find_booking(cur, check_pid) if check_pid != pid else booking
+        members = member_list(given, check_pid, leader_booking["males"], leader_booking["females"])
+    return jsonify(ok=True, booking=booking, allotted=allotted, rooms=given, members=members)
+
+
+@app.route("/api/app/login", methods=["POST", "OPTIONS"])
+def app_login():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    email = str((request.get_json(silent=True) or {}).get("email", "")).strip()
+    if not email:
+        return jsonify(ok=False, error="Email is required."), 400
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        booking = find_booking_by_email(cur, email)
+        if not booking:
+            return jsonify(ok=False, error=f"No registration found for '{email}'."), 404
+        return _app_booking_payload(cur, booking)
+    except Exception as e:
+        app.logger.exception("app_login failed for %s", email)
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.route("/api/app/status/<raw_pid>", methods=["GET", "OPTIONS"])
+def app_status(raw_pid):
+    if request.method == "OPTIONS":
+        return ("", 204)
+    pid = normalize_pid(raw_pid)
+    if not pid:
+        return jsonify(ok=False, error="Payment ID is required."), 400
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        booking = find_booking(cur, pid)
+        if not booking:
+            return jsonify(ok=False, error=f"Payment ID '{pid}' not found."), 404
+        return _app_booking_payload(cur, booking)
+    except Exception as e:
+        app.logger.exception("app_status failed for %s", pid)
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.route("/api/app/merge", methods=["POST", "OPTIONS"])
+def app_merge():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    body = request.get_json(silent=True) or {}
+    leader_pid = normalize_pid(body.get("leader_payment_id", ""))
+    member_pid = normalize_pid(body.get("member_payment_id", ""))
+    if not leader_pid or not member_pid:
+        return jsonify(ok=False, error="Both leader_payment_id and member_payment_id are required."), 400
+    if leader_pid == member_pid:
+        return jsonify(ok=False, error="You cannot scan your own QR to merge."), 400
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        lock_for_allotment(cur)
+
+        leader = find_booking(cur, leader_pid)
+        if not leader:
+            conn.rollback()
+            return jsonify(ok=False, error=f"Your Payment ID '{leader_pid}' was not found."), 404
+        if leader["locked"]:
+            conn.rollback()
+            return jsonify(
+                ok=False,
+                error=f"Your QR is already locked (merged into {leader['merged_into']['payment_id']}). "
+                      "Only an unlocked group leader can add friends.",
+            ), 400
+        if rooms_of(cur, leader_pid):
+            conn.rollback()
+            return jsonify(ok=False, error="Your group is already allotted rooms; cannot add more members."), 400
+
+        member = find_booking(cur, member_pid)
+        if not member:
+            conn.rollback()
+            return jsonify(ok=False, error=f"Scanned QR '{member_pid}' not found in Registrations."), 404
+        if member["locked"]:
+            conn.rollback()
+            return jsonify(
+                ok=False,
+                error=f"QR '{member_pid}' is already locked (merged into {member['merged_into']['payment_id']}).",
+            ), 400
+        if rooms_of(cur, member_pid):
+            conn.rollback()
+            return jsonify(ok=False, error=f"QR '{member_pid}' is already allotted rooms and cannot be merged."), 400
+
+        # Lock the friend's QR (and any sub-members they previously absorbed) under leader_pid.
+        cur.execute(
+            'UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s OR "Merged Into" = %s',
+            (leader_pid, member_pid, member_pid),
+        )
+        conn.commit()
+
+        updated_leader = find_booking(cur, leader_pid)
+        return jsonify(ok=True, booking=updated_leader,
+                       message=f"{member['name']} ({member_pid}) joined your group.")
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        app.logger.exception("app_merge failed %s <- %s", leader_pid, member_pid)
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
-    # HTTPS is needed so phone cameras are allowed to scan.
-    # Browsers will warn "not secure" the first time: tap Advanced -> Proceed.
-    app.run(host="0.0.0.0", port=5000, ssl_context="adhoc", threaded=True)
+    port = int(os.environ.get("PORT", 5000))
+    ssl = "adhoc" if os.environ.get("LOCAL_HTTPS") == "1" else None
+    app.run(host="0.0.0.0", port=port, ssl_context=ssl, threaded=True)
