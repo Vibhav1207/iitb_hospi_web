@@ -1,14 +1,16 @@
 -- =====================================================
--- hospi : Techfest Hospitality database (PostgreSQL / Render)
+-- hospi : Techfest Hospitality database (PostgreSQL / Supabase / Render)
 -- Creates 3 tables and loads Registrations (450) & Rooms (1000).
 -- =====================================================
 
-DROP TABLE IF EXISTS Allocations CASCADE;
-DROP TABLE IF EXISTS Rooms CASCADE;
-DROP TABLE IF EXISTS Registrations CASCADE;
+SET search_path TO public;
+
+DROP TABLE IF EXISTS public.allocations CASCADE;
+DROP TABLE IF EXISTS public.rooms CASCADE;
+DROP TABLE IF EXISTS public.registrations CASCADE;
 
 /* ---------- 1. TABLES ---------- */
-CREATE TABLE Registrations (
+CREATE TABLE public.registrations (
     "Payment ID"     VARCHAR(50)    NOT NULL PRIMARY KEY,
     "Name"           VARCHAR(100)   NOT NULL,
     "Email"          VARCHAR(150)   NULL,
@@ -21,10 +23,14 @@ CREATE TABLE Registrations (
     "Status"         VARCHAR(30)    NULL,
     "Registered At"  TIMESTAMP(6)   NULL,
     "QR Generated"   VARCHAR(3)     NULL,
-    "Merged Into"    VARCHAR(50)    NULL REFERENCES Registrations("Payment ID")
+    "Merged Into"    VARCHAR(50)    NULL
 );
 
-CREATE TABLE Rooms (
+ALTER TABLE public.registrations
+    ADD CONSTRAINT fk_registrations_merged_into
+    FOREIGN KEY ("Merged Into") REFERENCES public.registrations("Payment ID");
+
+CREATE TABLE public.rooms (
     "Hostel Name"  VARCHAR(50)  NOT NULL,
     "Room Number"  INT          NOT NULL,
     "Hostel Type"  VARCHAR(10)  NOT NULL,
@@ -36,16 +42,16 @@ CREATE TABLE Rooms (
     PRIMARY KEY ("Hostel Name", "Room Number")
 );
 
-CREATE TABLE Allocations (
+CREATE TABLE public.allocations (
     "Hostel Name"  VARCHAR(50)  NOT NULL,
     "Room Number"  INT          NOT NULL,
-    "Mem 1"        VARCHAR(50)  NULL REFERENCES Registrations("Payment ID"),
-    "Mem 2"        VARCHAR(50)  NULL REFERENCES Registrations("Payment ID"),
-    "Mem 3"        VARCHAR(50)  NULL REFERENCES Registrations("Payment ID"),
-    "Mem 4"        VARCHAR(50)  NULL REFERENCES Registrations("Payment ID"),
-    "Mem 5"        VARCHAR(50)  NULL REFERENCES Registrations("Payment ID"),
+    "Mem 1"        VARCHAR(50)  NULL REFERENCES public.registrations("Payment ID"),
+    "Mem 2"        VARCHAR(50)  NULL REFERENCES public.registrations("Payment ID"),
+    "Mem 3"        VARCHAR(50)  NULL REFERENCES public.registrations("Payment ID"),
+    "Mem 4"        VARCHAR(50)  NULL REFERENCES public.registrations("Payment ID"),
+    "Mem 5"        VARCHAR(50)  NULL REFERENCES public.registrations("Payment ID"),
     PRIMARY KEY ("Hostel Name", "Room Number"),
-    FOREIGN KEY ("Hostel Name", "Room Number") REFERENCES Rooms("Hostel Name", "Room Number")
+    FOREIGN KEY ("Hostel Name", "Room Number") REFERENCES public.rooms("Hostel Name", "Room Number")
 );
 
 /* ---------- 2. REGISTRATIONS (450) ---------- */
@@ -162,3 +168,8 @@ FROM (VALUES
     (5, 'H10',        'Girls', 3, 150)
 ) AS h(ord, hname, htype, cap, nrooms)
 JOIN generate_series(0, 249) AS num(i) ON num.i < h.nrooms;
+
+/* ---------- 4. CHECK ---------- */
+SELECT 'registrations' AS table_name, COUNT(*) AS rows FROM registrations
+UNION ALL SELECT 'rooms',       COUNT(*) FROM rooms
+UNION ALL SELECT 'allocations', COUNT(*) FROM allocations;
