@@ -76,8 +76,15 @@ def lock_for_allotment(cur):
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
 
 
+_logs_table_ensured = False
+_settings_table_ensured = False
+
+
 def ensure_allotment_logs_table(cur):
     """Create allotment_logs table on demand so existing databases need no manual migration."""
+    global _logs_table_ensured
+    if _logs_table_ensured:
+        return
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS public.allotment_logs (
@@ -96,10 +103,14 @@ def ensure_allotment_logs_table(cur):
         )
         """
     )
+    _logs_table_ensured = True
 
 
 def ensure_settings_table(cur):
     """Create app_settings table on demand for persisted Fill Order & flags."""
+    global _settings_table_ensured
+    if _settings_table_ensured:
+        return
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS public.app_settings (
@@ -109,6 +120,7 @@ def ensure_settings_table(cur):
         )
         """
     )
+    _settings_table_ensured = True
 
 
 def get_app_settings(cur):
@@ -441,7 +453,6 @@ def scan():
 def stats():
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         out = {}
@@ -865,22 +876,47 @@ def list_allotments():
             for r in cur.fetchall()
         }
 
+        cur.execute(
+            'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females" '
+            'FROM Registrations WHERE "Payment ID" = ANY(%s)',
+            (pids,),
+        )
+        reg_map = {r[0]: r for r in cur.fetchall()}
+
+        cur.execute(
+            'SELECT "Merged Into", "Payment ID", "Name", "Team Name", "Total Males", "Total Females" '
+            'FROM Registrations WHERE "Merged Into" = ANY(%s) ORDER BY "Payment ID"',
+            (pids,),
+        )
+        merged_map = {}
+        for mrow in cur.fetchall():
+            merged_map.setdefault(mrow[0], []).append({
+                "payment_id": mrow[1],
+                "name": mrow[2],
+                "team": mrow[3],
+                "males": int(mrow[4] or 0),
+                "females": int(mrow[5] or 0),
+            })
+
         out = []
         for pid in pids:
-            booking = find_booking(cur, pid)
-            if not booking:
+            r = reg_map.get(pid)
+            if not r:
                 continue
+            mm_list = merged_map.get(pid, [])
+            males = int(r[4] or 0) + sum(m["males"] for m in mm_list)
+            females = int(r[5] or 0) + sum(m["females"] for m in mm_list)
             rlist = rooms_by_pid[pid]
             linfo = logs_map.get(pid, {})
             out.append({
                 "payment_id": pid,
-                "group_name": booking.get("team") or booking.get("name") or pid,
-                "leader_name": booking.get("name") or "",
-                "email": booking.get("email") or "",
-                "males": booking["males"],
-                "females": booking["females"],
-                "total_people": booking["males"] + booking["females"],
-                "merged_members": booking.get("merged_members") or [],
+                "group_name": r[2] or r[1] or pid,
+                "leader_name": r[1] or "",
+                "email": r[3] or "",
+                "males": males,
+                "females": females,
+                "total_people": males + females,
+                "merged_members": mm_list,
                 "rooms": rlist,
                 "note": linfo.get("note", ""),
                 "allotted_at": linfo.get("allotted_at"),

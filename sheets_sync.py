@@ -46,7 +46,7 @@ ALLOTTED_HEADERS = [
 _sheet_lock = threading.Lock()
 _pull_lock = threading.Lock()
 _last_pull_ts = 0.0
-PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "10"))
+PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "60"))
 
 
 def is_configured():
@@ -378,21 +378,9 @@ def push_registration_updates(get_conn, pids):
     threading.Thread(target=_run, daemon=True).start()
 
 
-def pull_sheet_to_db(get_conn, force=False):
-    """Pull Google Sheet -> PostgreSQL (throttled unless force=True)."""
+def _run_pull_once(get_conn):
     global _last_pull_ts
-    if not is_configured():
-        return {"synced": False, "reason": "Google Sheets not configured."}
-
-    now = time.monotonic()
-    if not force and (now - _last_pull_ts) < PULL_INTERVAL_SEC:
-        return {"synced": False, "reason": "Recently synced."}
-
     with _pull_lock:
-        now = time.monotonic()
-        if not force and (now - _last_pull_ts) < PULL_INTERVAL_SEC:
-            return {"synced": False, "reason": "Recently synced."}
-
         conn = None
         try:
             conn = get_conn()
@@ -413,6 +401,21 @@ def pull_sheet_to_db(get_conn, force=False):
                     conn.close()
                 except Exception:
                     pass
+
+
+def pull_sheet_to_db(get_conn, force=False):
+    """Pull Google Sheet -> PostgreSQL (non-blocking background refresh unless force=True)."""
+    if not is_configured():
+        return {"synced": False, "reason": "Google Sheets not configured."}
+
+    now = time.monotonic()
+    if not force:
+        if (now - _last_pull_ts) < PULL_INTERVAL_SEC or _pull_lock.locked():
+            return {"synced": False, "reason": "Recently synced."}
+        threading.Thread(target=_run_pull_once, args=(get_conn,), daemon=True).start()
+        return {"synced": False, "reason": "Background sync started."}
+
+    return _run_pull_once(get_conn)
 
 
 def sync_all_to_sheet(conn):
@@ -495,21 +498,35 @@ def sync_all_from_sheet(conn):
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
 
     # 1. Upsert Registrations (first pass without Merged Into to satisfy FK order)
-    reg_count = 0
+    reg_params = []
     merges = []
     for r in reg_records:
         pid = str(r.get("Payment ID", "")).strip()
         if not pid:
             continue
-        reg_count += 1
         amt_raw = str(r.get("Amount", "")).strip()
         amt = float(amt_raw) if amt_raw else None
         reg_at = str(r.get("Registered At", "")).strip() or None
         merged_into = str(r.get("Merged Into", "")).strip() or None
-        if merged_into:
+        if merged_into and merged_into != pid:
             merges.append((merged_into, pid))
-
-        cur.execute(
+        reg_params.append((
+            pid,
+            str(r.get("Name", "")).strip() or pid,
+            str(r.get("Email", "")).strip() or None,
+            str(r.get("Team Name", "")).strip() or None,
+            str(r.get("Phone", "")).strip() or None,
+            _to_int(r.get("Total Males")),
+            _to_int(r.get("Total Females")),
+            str(r.get("Ticket Type", "")).strip() or None,
+            amt,
+            str(r.get("Status", "")).strip() or None,
+            reg_at,
+            str(r.get("QR Generated", "")).strip() or None,
+        ))
+    reg_count = len(reg_params)
+    if reg_params:
+        cur.executemany(
             'INSERT INTO Registrations ("Payment ID", "Name", "Email", "Team Name", "Phone", '
             '"Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated") '
             'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) '
@@ -519,46 +536,37 @@ def sync_all_from_sheet(conn):
             '"Total Females" = EXCLUDED."Total Females", "Ticket Type" = EXCLUDED."Ticket Type", '
             '"Amount" = EXCLUDED."Amount", "Status" = EXCLUDED."Status", '
             '"Registered At" = EXCLUDED."Registered At", "QR Generated" = EXCLUDED."QR Generated"',
-            (
-                pid,
-                str(r.get("Name", "")).strip() or pid,
-                str(r.get("Email", "")).strip() or None,
-                str(r.get("Team Name", "")).strip() or None,
-                str(r.get("Phone", "")).strip() or None,
-                _to_int(r.get("Total Males")),
-                _to_int(r.get("Total Females")),
-                str(r.get("Ticket Type", "")).strip() or None,
-                amt,
-                str(r.get("Status", "")).strip() or None,
-                reg_at,
-                str(r.get("QR Generated", "")).strip() or None,
-            ),
+            reg_params,
         )
 
     # Second pass: apply Merged Into
     cur.execute('UPDATE Registrations SET "Merged Into" = NULL')
-    for leader_pid, member_pid in merges:
-        if leader_pid != member_pid:
-            cur.execute(
-                'UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s',
-                (leader_pid, member_pid),
-            )
+    if merges:
+        cur.executemany(
+            'UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s',
+            merges,
+        )
 
     # 2. Upsert Rooms
-    room_count = 0
+    room_params = []
     for rm in room_records:
         hostel = str(rm.get("Hostel Name", "")).strip()
         room_no = _to_int(rm.get("Room Number"), default=-1)
         if not hostel or room_no < 0:
             continue
-        room_count += 1
         cap = _to_int(rm.get("Capacity"), default=1)
         bed = _to_int(rm.get("Bed"), default=cap)
         raw_type = str(rm.get("Hostel Type", "")).strip().lower()
         htype = "Girls" if raw_type in ("girls", "girl", "female", "f") else "Boys"
         pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
         cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
-        cur.execute(
+        room_params.append((
+            hostel, room_no, htype, cap, bed,
+            _to_bool(rm.get("Lock Put")), pwd, cleaning,
+        ))
+    room_count = len(room_params)
+    if room_params:
+        cur.executemany(
             'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
             '"Bed", "Lock Put", "Password", "Cleaning") '
             'VALUES (%s, %s, %s, %s, %s, %s, %s, %s) '
@@ -566,14 +574,7 @@ def sync_all_from_sheet(conn):
             '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
             '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
             '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning"',
-            (
-                hostel, room_no,
-                htype,
-                cap, bed,
-                _to_bool(rm.get("Lock Put")),
-                pwd,
-                cleaning,
-            ),
+            room_params,
         )
 
     # 3. Upsert Allocations
