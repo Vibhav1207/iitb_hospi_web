@@ -59,19 +59,9 @@ def _combo_candidates(empty_rooms, n, exact):
     return best
 
 
-def plan_gender(rooms, n):
-    """
-    rooms: list of dicts with keys hostel, horder, room, cap, free
-           (only rooms of the right gender, with their CURRENT free beds).
-    n: number of people of this gender in the group.
-    Returns a list of (room_dict, people_count), or None if there aren't enough beds.
-    """
-    if n <= 0:
-        return []
-    rooms = [r for r in rooms if r["free"] > 0]
-    if sum(r["free"] for r in rooms) < n:
-        return None
-    rooms.sort(key=_sort_key)
+def _plan_within_hostel(rooms, n):
+    """Allocate n beds within a single hostel's rooms."""
+    rooms = sorted(rooms, key=_sort_key)
     empty = [r for r in rooms if r["free"] == r["cap"]]
 
     # 1. exact single empty room
@@ -108,3 +98,42 @@ def plan_gender(rooms, n):
         plan.append((r, take))
         left -= take
     return plan if left == 0 else None
+
+
+def plan_gender(rooms, n):
+    """
+    rooms: list of dicts with keys hostel, horder, room, cap, free
+           (only rooms of the right gender, with their CURRENT free beds).
+    n: number of people of this gender in the group.
+    Finishes one hostel completely (in horder, hostel order) before starting the next.
+    Returns a list of (room_dict, people_count), or None if there aren't enough beds.
+    """
+    if n <= 0:
+        return []
+    rooms = [r for r in rooms if r["free"] > 0]
+    if sum(r["free"] for r in rooms) < n:
+        return None
+
+    by_hostel = {}
+    for r in rooms:
+        by_hostel.setdefault((r["horder"], r["hostel"]), []).append(r)
+
+    plan = []
+    remaining = n
+    for key in sorted(by_hostel):
+        if remaining == 0:
+            break
+        hrooms = sorted(by_hostel[key], key=_sort_key)
+        hfree = sum(r["free"] for r in hrooms)
+        if hfree <= remaining:
+            # Finish this entire hostel before moving to the next
+            for r in hrooms:
+                plan.append((r, r["free"]))
+            remaining -= hfree
+        else:
+            sub = _plan_within_hostel(hrooms, remaining)
+            if sub is None:
+                return None
+            plan.extend(sub)
+            remaining = 0
+    return plan if remaining == 0 else None

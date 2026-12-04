@@ -350,6 +350,7 @@ def load_rooms(cur, gender):
     if ONLY_READY_ROOMS:
         sql += ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE'
     cur.execute(sql, (gender,))
+    order = FILL_ORDER.get(gender, [])
     rooms = []
     for row in cur.fetchall():
         members = list(row[4:9])
@@ -359,7 +360,7 @@ def load_rooms(cur, gender):
             "hostel": row[0], "room": int(row[1]), "cap": cap, "password": row[3],
             "members": members, "free": max(cap - used, 0), "has_row": bool(row[9]),
             "cleaning": bool(row[10]), "lock_put": bool(row[11]),
-            "horder": 0,
+            "horder": order.index(row[0]) if row[0] in order else len(order),
         })
     return rooms
 
