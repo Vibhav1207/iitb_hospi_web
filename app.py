@@ -474,10 +474,16 @@ def stats():
                 pass
 
 
+@app.before_request
+def handle_api_preflight():
+    if request.method == "OPTIONS" and request.path.startswith("/api/"):
+        return ("", 204)
+
+
 @app.after_request
 def add_app_cors(resp):
-    """Allow mobile app / WebView builds to call /api/app/* endpoints."""
-    if request.path.startswith("/api/app/"):
+    """Allow mobile app / WebView builds to call /api/* endpoints."""
+    if request.path.startswith("/api/"):
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
