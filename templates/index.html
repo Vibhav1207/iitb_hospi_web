@@ -48,11 +48,42 @@
 </header>
 <main>
   <div class="tabs">
-    <button class="tab-btn active" id="tabScanBtn" onclick="switchTab('scan')">Desk Scanner</button>
-    <button class="tab-btn" id="tabLogsBtn" onclick="switchTab('logs')">Allotted Rooms / Logs</button>
+    <button class="tab-btn active" id="tabLogsBtn" onclick="switchTab('logs')">Allotted Rooms / Logs</button>
+    <button class="tab-btn" id="tabSheetBtn" onclick="switchTab('sheet')">Live Google Sheet</button>
+    <button class="tab-btn" id="tabScanBtn" onclick="switchTab('scan')">Desk Scanner</button>
   </div>
 
-  <div id="scanView">
+  <div id="logsView">
+    <div class="card">
+      <div class="row" style="margin-bottom:12px">
+        <input id="logSearch" placeholder="Search by group name, leader, email, Payment ID, or room..." oninput="renderLogs()" />
+        <button class="secondary" onclick="loadAllotments()">Refresh</button>
+      </div>
+      <div id="logsBody" class="muted">Loading allotted groups…</div>
+    </div>
+  </div>
+
+  <div id="sheetView" style="display:none">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px;flex-wrap:wrap">
+        <div>
+          <b>Live Google Sheet</b>
+          <div class="muted">Registrations, Rooms, Allocations &amp; Allotted Rooms tabs</div>
+        </div>
+        <div class="row">
+          <button class="secondary sm" onclick="syncSheet('pull')">Pull Sheet → DB</button>
+          <button class="secondary sm" onclick="syncSheet('push')">Push DB → Sheet</button>
+          <a id="openSheetLink" href="#" target="_blank" rel="noopener" style="display:none;text-decoration:none">
+            <button class="sm" type="button">Open in Google Sheets ↗</button>
+          </a>
+        </div>
+      </div>
+      <div id="sheetSyncMsg" class="muted" style="margin-bottom:8px"></div>
+      <div id="sheetEmbedWrap" class="muted">Loading Google Sheet…</div>
+    </div>
+  </div>
+
+  <div id="scanView" style="display:none">
     <div class="card" id="scanCard">
       <div id="reader"></div>
       <p class="muted">Point the camera at the QR, or type / USB-scan the Payment ID:</p>
@@ -65,16 +96,6 @@
     <div class="card" id="resultCard" style="display:none">
       <div id="result"></div>
       <button class="secondary" onclick="next()">Next person</button>
-    </div>
-  </div>
-
-  <div id="logsView" style="display:none">
-    <div class="card">
-      <div class="row" style="margin-bottom:12px">
-        <input id="logSearch" placeholder="Search by group name, leader, email, Payment ID, or room..." oninput="renderLogs()" />
-        <button class="secondary" onclick="loadAllotments()">Refresh</button>
-      </div>
-      <div id="logsBody" class="muted">Loading allotted groups…</div>
     </div>
   </div>
 </main>
@@ -215,16 +236,66 @@ let editingAllotment = null;
 let editingAssignments = [];
 
 function switchTab(tab) {
-  const isScan = tab === "scan";
-  document.getElementById("scanView").style.display = isScan ? "block" : "none";
-  document.getElementById("logsView").style.display = isScan ? "none" : "block";
-  document.getElementById("tabScanBtn").classList.toggle("active", isScan);
-  document.getElementById("tabLogsBtn").classList.toggle("active", !isScan);
-  if (isScan) {
-    try { if (scanner) scanner.resume(); } catch (e) {}
+  document.getElementById("logsView").style.display = tab === "logs" ? "block" : "none";
+  document.getElementById("sheetView").style.display = tab === "sheet" ? "block" : "none";
+  document.getElementById("scanView").style.display = tab === "scan" ? "block" : "none";
+  document.getElementById("tabLogsBtn").classList.toggle("active", tab === "logs");
+  document.getElementById("tabSheetBtn").classList.toggle("active", tab === "sheet");
+  document.getElementById("tabScanBtn").classList.toggle("active", tab === "scan");
+
+  if (tab === "scan") {
+    if (!scanner) startScanner();
+    else { try { scanner.resume(); } catch (e) {} }
   } else {
     try { if (scanner && scanner.isScanning) scanner.pause(true); } catch (e) {}
-    loadAllotments();
+    if (tab === "logs") loadAllotments();
+    if (tab === "sheet") loadSheetView();
+  }
+}
+
+let sheetLoaded = false;
+async function loadSheetView() {
+  if (sheetLoaded) return;
+  const wrap = document.getElementById("sheetEmbedWrap");
+  const link = document.getElementById("openSheetLink");
+  try {
+    const res = await fetch("/api/sheet-info");
+    const d = await res.json();
+    if (!d.sheet_id) {
+      wrap.innerHTML = '<div class="banner warn">GOOGLE_SHEET_ID is not configured on the server.</div>';
+      return;
+    }
+    sheetLoaded = true;
+    link.href = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(d.sheet_id)}/edit`;
+    link.style.display = "inline-block";
+    wrap.innerHTML = `<iframe src="https://docs.google.com/spreadsheets/d/${encodeURIComponent(d.sheet_id)}/preview"
+      style="width:100%;height:70vh;border:1px solid #ddd;border-radius:8px;background:#fff"></iframe>`;
+  } catch (e) {
+    wrap.innerHTML = `<div class="banner err">Failed to load sheet info: ${esc(e)}</div>`;
+  }
+}
+
+async function syncSheet(dir) {
+  const msg = document.getElementById("sheetSyncMsg");
+  msg.className = "muted";
+  msg.textContent = dir === "pull" ? "Pulling from Google Sheet..." : "Pushing DB to Google Sheet...";
+  try {
+    const url = dir === "pull" ? "/api/sync" : "/api/sync/push";
+    const res = await fetch(url, { method: "POST" });
+    const d = await res.json();
+    if (!d.ok) {
+      msg.className = "banner err";
+      msg.textContent = d.error || d.reason || "Sync failed.";
+      return;
+    }
+    msg.className = "banner ok";
+    msg.textContent = dir === "pull"
+      ? `Pulled: ${d.registrations || 0} registrations, ${d.rooms || 0} rooms, ${d.allocations || 0} allocations.`
+      : `Pushed: ${d.registrations || 0} registrations, ${d.rooms || 0} rooms, ${d.allocations || 0} allocations, ${d.allotted_rooms || 0} allotted groups.`;
+    loadStats();
+  } catch (e) {
+    msg.className = "banner err";
+    msg.textContent = "Sync error: " + e;
   }
 }
 
@@ -426,7 +497,7 @@ async function saveRoomChanges() {
 document.getElementById("pid").addEventListener("keydown", e => {
   if (e.key === "Enter") submitId(e.target.value);
 });
-startScanner();
+loadAllotments();
 loadStats();
 </script>
 </body>

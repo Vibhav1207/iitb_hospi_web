@@ -62,6 +62,11 @@ def json_errors(e):
 def get_conn():
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL environment variable is not set.")
+    if "<region>" in DATABASE_URL or "[YOUR-PASSWORD]" in DATABASE_URL:
+        raise RuntimeError(
+            "DATABASE_URL still contains a placeholder (<region> or [YOUR-PASSWORD]). "
+            "Copy the exact Session/Transaction Pooler URI from Supabase -> Connect -> Connection string."
+        )
     return psycopg.connect(DATABASE_URL, autocommit=False)
 
 
@@ -1027,6 +1032,12 @@ def update_allotment_rooms(raw_pid):
                 conn.close()
             except Exception:
                 pass
+
+
+@app.get("/api/sheet-info")
+def sheet_info():
+    sheet_id = os.environ.get("GOOGLE_SHEET_ID", "").strip()
+    return jsonify(ok=bool(sheet_id), sheet_id=sheet_id)
 
 
 @app.route("/api/sync", methods=["GET", "POST"])
