@@ -13,6 +13,7 @@ from flask import Flask, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
 from allocator import plan_gender
+import sheets_sync
 
 # ------------------------------------------------------------------ CONFIG
 # PostgreSQL connection string (set automatically by Render via DATABASE_URL).
@@ -250,6 +251,7 @@ def scan():
 
     conn = None
     try:
+        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         lock_for_allotment(cur)
@@ -298,6 +300,9 @@ def scan():
             for room, count in p:
                 write_room(cur, room, pid, count)
         conn.commit()
+
+        touched_rooms = [(room["hostel"], room["room"]) for _, p in plans for room, _ in p]
+        sheets_sync.push_allocations_updates(get_conn, touched_rooms)
 
         given = rooms_of(cur, pid)
         occupant_details(cur, given)
@@ -377,11 +382,20 @@ def app_login():
 
     conn = None
     try:
+        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         booking = find_booking_by_email(cur, email)
         if not booking:
             return jsonify(ok=False, error=f"No registration found for '{email}'."), 404
+        cur.execute(
+            'UPDATE Registrations SET "QR Generated" = \'Yes\' '
+            'WHERE "Payment ID" = %s AND COALESCE("QR Generated", \'\') <> \'Yes\'',
+            (booking["payment_id"],),
+        )
+        if cur.rowcount > 0:
+            conn.commit()
+            sheets_sync.push_registration_updates(get_conn, [booking["payment_id"]])
         return _app_booking_payload(cur, booking)
     except Exception as e:
         app.logger.exception("app_login failed for %s", email)
@@ -404,6 +418,7 @@ def app_status(raw_pid):
 
     conn = None
     try:
+        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         booking = find_booking(cur, pid)
@@ -470,10 +485,14 @@ def app_merge():
 
         # Lock the friend's QR (and any sub-members they previously absorbed) under leader_pid.
         cur.execute(
-            'UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s OR "Merged Into" = %s',
+            'UPDATE Registrations SET "Merged Into" = %s '
+            'WHERE "Payment ID" = %s OR "Merged Into" = %s '
+            'RETURNING "Payment ID"',
             (leader_pid, member_pid, member_pid),
         )
+        affected_pids = [r[0] for r in cur.fetchall()]
         conn.commit()
+        sheets_sync.push_registration_updates(get_conn, affected_pids)
 
         updated_leader = find_booking(cur, leader_pid)
         return jsonify(ok=True, booking=updated_leader,
@@ -492,6 +511,14 @@ def app_merge():
                 conn.close()
             except Exception:
                 pass
+
+
+@app.route("/api/sync", methods=["GET", "POST"])
+def manual_sync():
+    """Force an immediate Sheet -> DB pull (can be triggered by Google Apps Script onEdit)."""
+    result = sheets_sync.pull_sheet_to_db(get_conn, force=True)
+    status_code = 200 if result.get("synced") or result.get("reason") else 500
+    return jsonify(ok=bool(result.get("synced")), **result), status_code
 
 
 if __name__ == "__main__":

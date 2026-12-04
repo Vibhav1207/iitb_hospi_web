@@ -1,3 +1,5 @@
 flask
 psycopg[binary]
 gunicorn
+gspread
+google-auth
