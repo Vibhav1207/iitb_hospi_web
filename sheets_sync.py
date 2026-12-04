@@ -33,7 +33,8 @@ ROOM_HEADERS = [
 ALLOC_HEADERS = [
     "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5",
 ]
-ALLOTTED_TAB = os.environ.get("ALLOTTED_SHEET_TAB", "Sheet4").strip() or "Sheet4"
+ALLOC_TAB = os.environ.get("ALLOC_SHEET_TAB", "Sheet4").strip() or "Sheet4"
+ALLOTTED_TAB = os.environ.get("ALLOTTED_SHEET_TAB", "Allotted Rooms").strip() or "Allotted Rooms"
 
 ALLOTTED_HEADERS = [
     "Payment ID", "Group Name", "Leader Name", "Email",
@@ -138,7 +139,7 @@ def push_allocations_updates(get_conn, touched_rooms):
         with _sheet_lock:
             try:
                 ss = _get_spreadsheet()
-                ws = _get_or_create_tab(ss, "Allocations", ALLOC_HEADERS)
+                ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
                 all_vals = ws.get_all_values()
                 headers = all_vals[0] if all_vals else ALLOC_HEADERS
                 idx_map = {}
@@ -456,7 +457,7 @@ def sync_all_to_sheet(conn):
         ws_room.clear()
         ws_room.update("A1", [ROOM_HEADERS] + room_rows, value_input_option="USER_ENTERED")
 
-        # 3. Allocations
+        # 3. Allocations -> Sheet4 (leaves mock 'Allocations' tab untouched)
         cur.execute(
             'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
             'FROM Allocations ORDER BY "Hostel Name", "Room Number"'
@@ -465,11 +466,11 @@ def sync_all_to_sheet(conn):
             [("" if v is None else str(v)) for v in row]
             for row in cur.fetchall()
         ]
-        ws_alloc = _get_or_create_tab(ss, "Allocations", ALLOC_HEADERS)
+        ws_alloc = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
         ws_alloc.clear()
         ws_alloc.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
 
-        # 4. Allotted summary tab (Sheet4 by default)
+        # 4. Allotted summary tab (Allotted Rooms)
         allotted_rows = _build_allotted_rows(cur)
         ws_allotted = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
         ws_allotted.clear()
@@ -492,7 +493,7 @@ def sync_all_from_sheet(conn):
         ss = _get_spreadsheet()
         reg_records = _get_or_create_tab(ss, "Registrations", REG_HEADERS).get_all_records()
         room_records = _get_or_create_tab(ss, "Rooms", ROOM_HEADERS).get_all_records()
-        alloc_records = _get_or_create_tab(ss, "Allocations", ALLOC_HEADERS).get_all_records()
+        alloc_records = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS).get_all_records()
 
     cur = conn.cursor()
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
