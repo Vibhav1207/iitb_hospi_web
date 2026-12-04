@@ -118,6 +118,15 @@ def plan_gender(rooms, n):
     for r in rooms:
         by_hostel.setdefault((r["horder"], r["hostel"]), []).append(r)
 
+    # 1. Prefer keeping the entire group in ONE hostel (skip hostels with < n free beds)
+    for key in sorted(by_hostel):
+        hrooms = sorted(by_hostel[key], key=_sort_key)
+        if sum(r["free"] for r in hrooms) >= n:
+            sub = _plan_within_hostel(hrooms, n)
+            if sub is not None:
+                return sub
+
+    # 2. Fallback: only split across hostels if NO single hostel has >= n free beds
     plan = []
     remaining = n
     for key in sorted(by_hostel):
@@ -126,7 +135,6 @@ def plan_gender(rooms, n):
         hrooms = sorted(by_hostel[key], key=_sort_key)
         hfree = sum(r["free"] for r in hrooms)
         if hfree <= remaining:
-            # Finish this entire hostel before moving to the next
             for r in hrooms:
                 plan.append((r, r["free"]))
             remaining -= hfree

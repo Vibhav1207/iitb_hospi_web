@@ -350,7 +350,6 @@ def load_rooms(cur, gender):
     if ONLY_READY_ROOMS:
         sql += ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE'
     cur.execute(sql, (gender,))
-    order = FILL_ORDER.get(gender, [])
     rooms = []
     for row in cur.fetchall():
         members = list(row[4:9])
@@ -360,14 +359,13 @@ def load_rooms(cur, gender):
             "hostel": row[0], "room": int(row[1]), "cap": cap, "password": row[3],
             "members": members, "free": max(cap - used, 0), "has_row": bool(row[9]),
             "cleaning": bool(row[10]), "lock_put": bool(row[11]),
-            "horder": order.index(row[0]) if row[0] in order else len(order),
+            "horder": 0,
         })
     return rooms
 
 
 def write_room(cur, room, pid, count):
     """Put `count` beds for pid into the first empty Mem slots of the room."""
-    orig_count = count
     members = list(room["members"])
     for i in range(len(members)):
         if count and not members[i]:
@@ -385,10 +383,7 @@ def write_room(cur, room, pid, count):
             'INSERT INTO Allocations ("Hostel Name", "Room Number", '
             + ", ".join(f'"{c}"' for c in MEM_COLS) + ") VALUES (%s, %s, %s, %s, %s, %s, %s)",
             (room["hostel"], room["room"], *members))
-        room["has_row"] = True
     room["members"] = members
-    if "free" in room:
-        room["free"] = max(room["free"] - orig_count, 0)
 
 
 def occupant_details(cur, room_list):
@@ -1194,30 +1189,31 @@ def update_allotment_rooms(raw_pid):
             ), 400
 
         # Remove existing beds for pid and all merged members from Allocations
+        # so any vacated rooms become immediately available ("unlocked") for new allocations.
         touched_rooms = set()
-        group_pid_set = set(group_pids_of(cur, pid))
-        old_rooms = rooms_of(cur, pid)
-        for old_r in old_rooms:
-            touched_rooms.add((old_r["hostel"], old_r["room"]))
-            cur.execute(
-                'SELECT "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
-                'FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                (old_r["hostel"], old_r["room"]),
-            )
-            row = cur.fetchone()
-            if row:
-                new_mems = [None if m in group_pid_set else m for m in row]
-                if any(new_mems):
-                    cur.execute(
-                        'UPDATE Allocations SET ' + ", ".join(f'"{c}" = %s' for c in MEM_COLS) +
-                        ' WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                        (*new_mems, old_r["hostel"], old_r["room"]),
-                    )
-                else:
-                    cur.execute(
-                        'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                        (old_r["hostel"], old_r["room"]),
-                    )
+        group_pid_list = list(group_pids_of(cur, pid))
+        group_pid_set = set(group_pid_list)
+        cond = " OR ".join(f'"{c}" = ANY(%s)' for c in MEM_COLS)
+        cur.execute(
+            'SELECT "Hostel Name", "Room Number", ' + ", ".join(f'"{c}"' for c in MEM_COLS) +
+            f' FROM Allocations WHERE {cond}',
+            tuple([group_pid_list] * len(MEM_COLS)),
+        )
+        for row in cur.fetchall():
+            old_hostel, old_room = row[0], row[1]
+            touched_rooms.add((old_hostel, old_room))
+            new_mems = [None if m in group_pid_set else m for m in row[2:]]
+            if any(new_mems):
+                cur.execute(
+                    'UPDATE Allocations SET ' + ", ".join(f'"{c}" = %s' for c in MEM_COLS) +
+                    ' WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                    (*new_mems, old_hostel, old_room),
+                )
+            else:
+                cur.execute(
+                    'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                    (old_hostel, old_room),
+                )
 
         # Reload fresh room availability after clearing old beds, then write new beds per member ID
         fresh_lookup = {}
