@@ -33,6 +33,12 @@ ROOM_HEADERS = [
 ALLOC_HEADERS = [
     "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5",
 ]
+ALLOTTED_HEADERS = [
+    "Payment ID", "Group Name", "Leader Name", "Email",
+    "Total Males", "Total Females", "Total People",
+    "Merged Members", "Allotted Rooms", "Room Passwords",
+    "Note", "Allotted At", "Updated At",
+]
 
 # Prevent overlapping background pushes/pulls to the same sheet.
 _sheet_lock = threading.Lock()
@@ -157,6 +163,138 @@ def push_allocations_updates(get_conn, touched_rooms):
                     ws.append_rows(appends, value_input_option="USER_ENTERED")
             except Exception:
                 log.exception("Failed to push allocations to Google Sheets")
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _build_allotted_rows(cur):
+    """Build rows for the 'Allotted Rooms' summary sheet from live Allocations + Registrations."""
+    cur.execute(
+        'SELECT a."Hostel Name", a."Room Number", r."Hostel Type", r."Password", '
+        'a."Mem 1", a."Mem 2", a."Mem 3", a."Mem 4", a."Mem 5" '
+        'FROM Allocations a '
+        'JOIN Rooms r ON r."Hostel Name" = a."Hostel Name" AND r."Room Number" = a."Room Number" '
+        'ORDER BY a."Hostel Name", a."Room Number"'
+    )
+    by_pid = {}
+    for hostel, room_no, rtype, pwd, *mems in cur.fetchall():
+        counts = {}
+        for m in mems:
+            if m:
+                counts[m] = counts.get(m, 0) + 1
+        for pid, beds in counts.items():
+            by_pid.setdefault(pid, []).append({
+                "hostel": hostel,
+                "room": room_no,
+                "type": rtype,
+                "password": pwd or "",
+                "beds": beds,
+            })
+
+    if not by_pid:
+        return []
+
+    pids = sorted(by_pid.keys())
+    cur.execute(
+        'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females" '
+        'FROM Registrations WHERE "Payment ID" = ANY(%s)',
+        (pids,),
+    )
+    reg_map = {r[0]: r for r in cur.fetchall()}
+
+    cur.execute(
+        'SELECT "Merged Into", "Payment ID", "Name", "Total Males", "Total Females" '
+        'FROM Registrations WHERE "Merged Into" = ANY(%s) ORDER BY "Payment ID"',
+        (pids,),
+    )
+    merged_map = {}
+    for leader_pid, m_pid, m_name, mm, mf in cur.fetchall():
+        merged_map.setdefault(leader_pid, []).append({
+            "payment_id": m_pid,
+            "name": m_name,
+            "males": int(mm or 0),
+            "females": int(mf or 0),
+        })
+
+    log_map = {}
+    try:
+        cur.execute(
+            'SELECT payment_id, note, allotted_at, updated_at FROM allotment_logs WHERE payment_id = ANY(%s)',
+            (pids,),
+        )
+        for pid, note, allotted_at, updated_at in cur.fetchall():
+            log_map[pid] = {
+                "note": note or "",
+                "allotted_at": allotted_at.strftime("%Y-%m-%d %H:%M:%S") if allotted_at else "",
+                "updated_at": updated_at.strftime("%Y-%m-%d %H:%M:%S") if updated_at else "",
+            }
+    except Exception:
+        pass
+
+    rows = []
+    for pid in pids:
+        reg = reg_map.get(pid)
+        leader_name = reg[1] if reg else pid
+        team_name = (reg[2] if reg else None) or leader_name
+        email = (reg[3] if reg else None) or ""
+        own_m = int(reg[4] or 0) if reg else 0
+        own_f = int(reg[5] or 0) if reg else 0
+        merged = merged_map.get(pid, [])
+        tot_m = own_m + sum(m["males"] for m in merged)
+        tot_f = own_f + sum(m["females"] for m in merged)
+        merged_str = ", ".join(f"{m['name']} ({m['payment_id']})" for m in merged)
+        rooms_list = by_pid[pid]
+        rooms_str = ", ".join(f"{r['hostel']} - {r['room']} ({r['beds']} beds)" for r in rooms_list)
+        pwds_str = ", ".join(f"{r['hostel']} {r['room']}: {r['password']}" for r in rooms_list if r["password"])
+        linfo = log_map.get(pid, {})
+        rows.append([
+            pid,
+            team_name,
+            leader_name,
+            email,
+            tot_m,
+            tot_f,
+            tot_m + tot_f,
+            merged_str,
+            rooms_str,
+            pwds_str,
+            linfo.get("note", ""),
+            linfo.get("allotted_at", ""),
+            linfo.get("updated_at", ""),
+        ])
+    rows.sort(key=lambda r: (r[11] or "", r[0]), reverse=True)
+    return rows
+
+
+def push_allotted_rooms(get_conn):
+    """Push the full 'Allotted Rooms' summary tab to Google Sheets in a background thread."""
+    if not is_configured():
+        return
+
+    def _run():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            rows = _build_allotted_rows(cur)
+        except Exception:
+            log.exception("Failed to build Allotted Rooms rows for Sheets push")
+            return
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        with _sheet_lock:
+            try:
+                ss = _get_spreadsheet()
+                ws = _get_or_create_tab(ss, "Allotted Rooms", ALLOTTED_HEADERS)
+                ws.clear()
+                ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
+            except Exception:
+                log.exception("Failed to push Allotted Rooms tab to Google Sheets")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -326,10 +464,17 @@ def sync_all_to_sheet(conn):
         ws_alloc.clear()
         ws_alloc.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
 
+        # 4. Allotted Rooms summary tab
+        allotted_rows = _build_allotted_rows(cur)
+        ws_allotted = _get_or_create_tab(ss, "Allotted Rooms", ALLOTTED_HEADERS)
+        ws_allotted.clear()
+        ws_allotted.update("A1", [ALLOTTED_HEADERS] + allotted_rows, value_input_option="USER_ENTERED")
+
     return {
         "registrations": len(reg_rows),
         "rooms": len(room_rows),
         "allocations": len(alloc_rows),
+        "allotted_rooms": len(allotted_rows),
     }
 
 

@@ -5,6 +5,7 @@ Run locally:   DATABASE_URL=postgresql://... python app.py
 Run on Render: gunicorn app:app
 """
 
+import json
 import os
 import re
 
@@ -68,6 +69,68 @@ def lock_for_allotment(cur):
     """Only one desk/request can allot or merge at a time, so two desks never
     get the same bed. The advisory lock is released automatically on commit/rollback."""
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+
+
+def ensure_allotment_logs_table(cur):
+    """Create allotment_logs table on demand so existing databases need no manual migration."""
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS public.allotment_logs (
+            id SERIAL PRIMARY KEY,
+            payment_id VARCHAR(50) NOT NULL UNIQUE,
+            group_name VARCHAR(150),
+            leader_name VARCHAR(150),
+            email VARCHAR(150),
+            total_males INT NOT NULL DEFAULT 0,
+            total_females INT NOT NULL DEFAULT 0,
+            merged_members TEXT,
+            rooms_summary TEXT,
+            note TEXT,
+            allotted_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+
+
+def upsert_allotment_log(cur, booking, rooms, note=None):
+    """Insert or update the allotment log entry for a leader Payment ID."""
+    ensure_allotment_logs_table(cur)
+    group_name = booking.get("team") or booking.get("name") or booking["payment_id"]
+    rooms_summary = ", ".join(
+        f"{r['hostel']} - {r['room']} ({r['mine']} {'bed' if r['mine'] == 1 else 'beds'})"
+        for r in rooms
+    )
+    merged_json = json.dumps(booking.get("merged_members") or [])
+    cur.execute(
+        """
+        INSERT INTO public.allotment_logs (
+            payment_id, group_name, leader_name, email,
+            total_males, total_females, merged_members, rooms_summary, note
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (payment_id) DO UPDATE SET
+            group_name = EXCLUDED.group_name,
+            leader_name = EXCLUDED.leader_name,
+            email = EXCLUDED.email,
+            total_males = EXCLUDED.total_males,
+            total_females = EXCLUDED.total_females,
+            merged_members = EXCLUDED.merged_members,
+            rooms_summary = EXCLUDED.rooms_summary,
+            note = COALESCE(EXCLUDED.note, public.allotment_logs.note),
+            updated_at = NOW()
+        """,
+        (
+            booking["payment_id"],
+            group_name,
+            booking.get("name") or "",
+            booking.get("email") or "",
+            int(booking.get("males") or 0),
+            int(booking.get("females") or 0),
+            merged_json,
+            rooms_summary,
+            note,
+        ),
+    )
 
 
 def _build_booking(cur, row):
@@ -299,12 +362,14 @@ def scan():
         for gender, p in plans:
             for room, count in p:
                 write_room(cur, room, pid, count)
+        given = rooms_of(cur, pid)
+        upsert_allotment_log(cur, booking, given)
         conn.commit()
 
         touched_rooms = [(room["hostel"], room["room"]) for _, p in plans for room, _ in p]
         sheets_sync.push_allocations_updates(get_conn, touched_rooms)
+        sheets_sync.push_allotted_rooms(get_conn)
 
-        given = rooms_of(cur, pid)
         occupant_details(cur, given)
         return jsonify(ok=True, booking=booking, rooms=given,
                        members=member_list(given, pid, booking["males"], booking["females"]))
@@ -505,6 +570,456 @@ def app_merge():
             except Exception:
                 pass
         app.logger.exception("app_merge failed %s <- %s", leader_pid, member_pid)
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _resolve_booking_by_input(cur, item):
+    """Find a booking from a QR payload, payment_id, email, or {payment_id/code/email/query}."""
+    if isinstance(item, dict):
+        email = str(item.get("email") or "").strip()
+        raw_code = str(item.get("payment_id") or item.get("code") or "").strip()
+        query = str(item.get("query") or "").strip()
+        if raw_code:
+            pid = normalize_pid(raw_code)
+            return find_booking(cur, pid), pid
+        if email:
+            return find_booking_by_email(cur, email), email
+        item = query
+    text = str(item or "").strip()
+    if not text:
+        return None, ""
+    if "@" in text and not PAY_ID_RE.search(text):
+        return find_booking_by_email(cur, text), text
+    pid = normalize_pid(text)
+    return find_booking(cur, pid), pid
+
+
+@app.route("/api/app/lookup", methods=["POST", "OPTIONS"])
+def app_lookup():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    body = request.get_json(silent=True) or {}
+    conn = None
+    try:
+        sheets_sync.pull_sheet_to_db(get_conn)
+        conn = get_conn()
+        cur = conn.cursor()
+        booking, ident = _resolve_booking_by_input(cur, body)
+        if not ident:
+            return jsonify(ok=False, error="Provide a QR / Payment ID or email."), 400
+        if not booking:
+            return jsonify(ok=False, error=f"No registration found for '{ident}'."), 404
+        return _app_booking_payload(cur, booking)
+    except Exception as e:
+        app.logger.exception("app_lookup failed")
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.route("/api/app/allot", methods=["POST", "OPTIONS"])
+def app_allot():
+    """Allot rooms for a leader (by QR/Payment ID or email) + optional extra groups to merge."""
+    if request.method == "OPTIONS":
+        return ("", 204)
+    body = request.get_json(silent=True) or {}
+    leader_input = body.get("leader") or {
+        "payment_id": body.get("leader_payment_id") or body.get("code") or "",
+        "email": body.get("leader_email") or "",
+        "query": body.get("query") or "",
+    }
+    members_input = body.get("members") or []
+    note = str(body.get("note") or "").strip() or None
+
+    conn = None
+    try:
+        sheets_sync.pull_sheet_to_db(get_conn)
+        conn = get_conn()
+        cur = conn.cursor()
+        lock_for_allotment(cur)
+
+        leader, leader_ident = _resolve_booking_by_input(cur, leader_input)
+        if not leader_ident:
+            conn.rollback()
+            return jsonify(ok=False, error="Leader QR / Payment ID or email is required."), 400
+        if not leader:
+            conn.rollback()
+            return jsonify(ok=False, error=f"Leader '{leader_ident}' not found in Registrations."), 404
+        if leader["locked"]:
+            conn.rollback()
+            return jsonify(
+                ok=False, locked=True, booking=leader,
+                error=f"Leader QR is LOCKED (merged into {leader['merged_into']['payment_id']}).",
+            ), 400
+
+        leader_pid = leader["payment_id"]
+        existing = rooms_of(cur, leader_pid)
+        if existing:
+            occupant_details(cur, existing)
+            conn.rollback()
+            return jsonify(
+                ok=False, already=True, booking=leader, rooms=existing,
+                members=member_list(existing, leader_pid, leader["males"], leader["females"]),
+                error=f"Leader '{leader_pid}' is ALREADY allotted rooms.",
+            ), 409
+
+        # Merge any additional groups scanned/added by QR or email
+        affected_pids = []
+        seen_pids = {leader_pid}
+        for item in members_input:
+            member, m_ident = _resolve_booking_by_input(cur, item)
+            if not m_ident:
+                continue
+            if not member:
+                conn.rollback()
+                return jsonify(ok=False, error=f"Group member '{m_ident}' not found in Registrations."), 404
+            m_pid = member["payment_id"]
+            if m_pid in seen_pids:
+                continue
+            seen_pids.add(m_pid)
+            if member["locked"]:
+                if member["merged_into"]["payment_id"] == leader_pid:
+                    continue
+                conn.rollback()
+                return jsonify(
+                    ok=False,
+                    error=f"'{m_pid}' ({member['name']}) is already merged into {member['merged_into']['payment_id']}.",
+                ), 400
+            if rooms_of(cur, m_pid):
+                conn.rollback()
+                return jsonify(
+                    ok=False,
+                    error=f"'{m_pid}' ({member['name']}) is already allotted rooms and cannot be added.",
+                ), 400
+            cur.execute(
+                'UPDATE Registrations SET "Merged Into" = %s '
+                'WHERE "Payment ID" = %s OR "Merged Into" = %s '
+                'RETURNING "Payment ID"',
+                (leader_pid, m_pid, m_pid),
+            )
+            affected_pids.extend(r[0] for r in cur.fetchall())
+
+        # Reload leader booking so males/females include newly merged members
+        booking = find_booking(cur, leader_pid)
+        if booking["males"] + booking["females"] == 0:
+            conn.rollback()
+            return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking), 400
+
+        plans = []
+        for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
+            if n == 0:
+                continue
+            p = plan_gender(load_rooms(cur, gender), n)
+            if p is None:
+                conn.rollback()
+                return jsonify(
+                    ok=False, booking=booking,
+                    error=f"Not enough free {gender.lower()} beds for {n} people. Nothing was allotted.",
+                ), 400
+            plans.append((gender, p))
+
+        for _, p in plans:
+            for room, count in p:
+                write_room(cur, room, leader_pid, count)
+
+        given = rooms_of(cur, leader_pid)
+        upsert_allotment_log(cur, booking, given, note=note)
+        conn.commit()
+
+        touched_rooms = [(room["hostel"], room["room"]) for _, p in plans for room, _ in p]
+        if affected_pids:
+            sheets_sync.push_registration_updates(get_conn, affected_pids)
+        sheets_sync.push_allocations_updates(get_conn, touched_rooms)
+        sheets_sync.push_allotted_rooms(get_conn)
+
+        occupant_details(cur, given)
+        return jsonify(
+            ok=True,
+            booking=booking,
+            rooms=given,
+            members=member_list(given, leader_pid, booking["males"], booking["females"]),
+        )
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        app.logger.exception("app_allot failed")
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.get("/api/allotments")
+def list_allotments():
+    """Return all currently allotted groups with group name, email, rooms, and timestamps."""
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        ensure_allotment_logs_table(cur)
+        conn.commit()
+
+        cur.execute(
+            'SELECT a."Hostel Name", a."Room Number", r."Hostel Type", r."Capacity", r."Password", '
+            + ", ".join(f'a."{c}"' for c in MEM_COLS) +
+            ' FROM Allocations a JOIN Rooms r '
+            'ON r."Hostel Name" = a."Hostel Name" AND r."Room Number" = a."Room Number" '
+            'ORDER BY a."Hostel Name", a."Room Number"'
+        )
+        rooms_by_pid = {}
+        for row in cur.fetchall():
+            members = [m for m in row[5:] if m]
+            counts = {}
+            for m in members:
+                counts[m] = counts.get(m, 0) + 1
+            for pid, beds in counts.items():
+                rooms_by_pid.setdefault(pid, []).append({
+                    "hostel": row[0],
+                    "room": int(row[1]),
+                    "type": row[2],
+                    "cap": int(row[3]),
+                    "password": row[4],
+                    "members": members,
+                    "mine": beds,
+                })
+
+        if not rooms_by_pid:
+            return jsonify(ok=True, allotments=[])
+
+        pids = sorted(rooms_by_pid.keys())
+        cur.execute(
+            'SELECT payment_id, note, allotted_at, updated_at '
+            'FROM public.allotment_logs WHERE payment_id = ANY(%s)',
+            (pids,),
+        )
+        logs_map = {
+            r[0]: {
+                "note": r[1] or "",
+                "allotted_at": r[2].isoformat() if r[2] else None,
+                "updated_at": r[3].isoformat() if r[3] else None,
+            }
+            for r in cur.fetchall()
+        }
+
+        out = []
+        for pid in pids:
+            booking = find_booking(cur, pid)
+            if not booking:
+                continue
+            rlist = rooms_by_pid[pid]
+            linfo = logs_map.get(pid, {})
+            out.append({
+                "payment_id": pid,
+                "group_name": booking.get("team") or booking.get("name") or pid,
+                "leader_name": booking.get("name") or "",
+                "email": booking.get("email") or "",
+                "males": booking["males"],
+                "females": booking["females"],
+                "total_people": booking["males"] + booking["females"],
+                "merged_members": booking.get("merged_members") or [],
+                "rooms": rlist,
+                "note": linfo.get("note", ""),
+                "allotted_at": linfo.get("allotted_at"),
+                "updated_at": linfo.get("updated_at"),
+            })
+
+        out.sort(key=lambda x: (x["updated_at"] or x["allotted_at"] or "", x["payment_id"]), reverse=True)
+        return jsonify(ok=True, allotments=out)
+    except Exception as e:
+        app.logger.exception("list_allotments failed")
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.get("/api/rooms/available")
+def list_available_rooms():
+    """Return all rooms with capacity, free beds, and current occupants for room reassignment."""
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        out = []
+        for gender in ("Boys", "Girls"):
+            rooms = load_rooms(cur, gender)
+            occupant_details(cur, rooms)
+            for r in rooms:
+                used = sum(1 for m in r["members"] if m)
+                out.append({
+                    "hostel": r["hostel"],
+                    "room": r["room"],
+                    "type": gender,
+                    "cap": r["cap"],
+                    "used": used,
+                    "free": r["free"],
+                    "password": r["password"],
+                    "occupants": r.get("occupants", []),
+                })
+        out.sort(key=lambda x: (x["type"] != "Boys", x["hostel"], x["room"]))
+        return jsonify(ok=True, rooms=out)
+    except Exception as e:
+        app.logger.exception("list_available_rooms failed")
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.post("/api/allotments/<raw_pid>/rooms")
+def update_allotment_rooms(raw_pid):
+    """Reassign rooms for an already-allotted group via the website."""
+    pid = normalize_pid(raw_pid)
+    body = request.get_json(silent=True) or {}
+    assignments = body.get("assignments") or []
+    note = body.get("note")
+    if note is not None:
+        note = str(note).strip()
+
+    if not pid:
+        return jsonify(ok=False, error="Payment ID is required."), 400
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        lock_for_allotment(cur)
+
+        booking = find_booking(cur, pid)
+        if not booking:
+            conn.rollback()
+            return jsonify(ok=False, error=f"Booking '{pid}' not found."), 404
+        if booking["locked"]:
+            conn.rollback()
+            return jsonify(ok=False, error=f"Booking '{pid}' is merged into {booking['merged_into']['payment_id']}."), 400
+
+        # Normalize and aggregate requested assignments
+        req_map = {}
+        for item in assignments:
+            hostel = str(item.get("hostel") or "").strip()
+            try:
+                room_no = int(item.get("room"))
+                beds = int(item.get("beds") or 0)
+            except (TypeError, ValueError):
+                conn.rollback()
+                return jsonify(ok=False, error="Invalid room or bed count."), 400
+            if not hostel or beds <= 0:
+                continue
+            key = (hostel, room_no)
+            req_map[key] = req_map.get(key, 0) + beds
+
+        # Load room metadata for validation
+        room_lookup = {}
+        for gender in ("Boys", "Girls"):
+            for r in load_rooms(cur, gender):
+                r["type"] = gender
+                room_lookup[(r["hostel"], r["room"])] = r
+
+        req_boys = 0
+        req_girls = 0
+        for key, beds in req_map.items():
+            rm = room_lookup.get(key)
+            if not rm:
+                conn.rollback()
+                return jsonify(ok=False, error=f"Room {key[0]} {key[1]} not found."), 404
+            if rm["type"] == "Boys":
+                req_boys += beds
+            else:
+                req_girls += beds
+
+        if req_boys != booking["males"] or req_girls != booking["females"]:
+            conn.rollback()
+            return jsonify(
+                ok=False,
+                error=f"Assigned beds must match group size: need {booking['males']} Boys and {booking['females']} Girls "
+                      f"(got {req_boys} Boys, {req_girls} Girls).",
+            ), 400
+
+        # Remove pid's existing beds from Allocations
+        touched_rooms = set()
+        old_rooms = rooms_of(cur, pid)
+        for old_r in old_rooms:
+            touched_rooms.add((old_r["hostel"], old_r["room"]))
+            cur.execute(
+                'SELECT "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
+                'FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                (old_r["hostel"], old_r["room"]),
+            )
+            row = cur.fetchone()
+            if row:
+                new_mems = [None if m == pid else m for m in row]
+                if any(new_mems):
+                    cur.execute(
+                        'UPDATE Allocations SET ' + ", ".join(f'"{c}" = %s' for c in MEM_COLS) +
+                        ' WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                        (*new_mems, old_r["hostel"], old_r["room"]),
+                    )
+                else:
+                    cur.execute(
+                        'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                        (old_r["hostel"], old_r["room"]),
+                    )
+
+        # Reload fresh room availability after clearing old beds, then write new beds
+        fresh_lookup = {}
+        for gender in ("Boys", "Girls"):
+            for r in load_rooms(cur, gender):
+                fresh_lookup[(r["hostel"], r["room"])] = r
+
+        for key, beds in req_map.items():
+            rm = fresh_lookup[key]
+            if rm["free"] < beds:
+                conn.rollback()
+                return jsonify(
+                    ok=False,
+                    error=f"Room {key[0]} {key[1]} only has {rm['free']} free beds (requested {beds}).",
+                ), 400
+            write_room(cur, rm, pid, beds)
+            touched_rooms.add(key)
+
+        given = rooms_of(cur, pid)
+        upsert_allotment_log(cur, booking, given, note=note)
+        conn.commit()
+
+        sheets_sync.push_allocations_updates(get_conn, list(touched_rooms))
+        sheets_sync.push_allotted_rooms(get_conn)
+
+        occupant_details(cur, given)
+        return jsonify(
+            ok=True,
+            booking=booking,
+            rooms=given,
+            members=member_list(given, pid, booking["males"], booking["females"]),
+        )
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        app.logger.exception("update_allotment_rooms failed for %s", pid)
         return jsonify(ok=False, error=f"Server error: {e}"), 500
     finally:
         if conn is not None:
