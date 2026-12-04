@@ -141,7 +141,12 @@ def push_allocations_updates(get_conn, touched_rooms):
                 ss = _get_spreadsheet()
                 ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
                 all_vals = ws.get_all_values()
-                headers = all_vals[0] if all_vals else ALLOC_HEADERS
+                existing_hdr = all_vals[0] if all_vals else []
+                if [h.strip() for h in existing_hdr] != ALLOC_HEADERS:
+                    pad_len = max(len(existing_hdr), len(ALLOC_HEADERS))
+                    hdr_row = ALLOC_HEADERS + [""] * (pad_len - len(ALLOC_HEADERS))
+                    ws.update("A1", [hdr_row], value_input_option="USER_ENTERED")
+                headers = ALLOC_HEADERS
                 idx_map = {}
                 for r_i, row in enumerate(all_vals[1:], start=2):
                     if len(row) >= 2:
