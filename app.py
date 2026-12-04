@@ -5,12 +5,14 @@ Run locally:   DATABASE_URL=postgresql://... python app.py
 Run on Render: gunicorn app:app
 """
 
+import hashlib
 import json
 import os
 import re
+import secrets
 
 import psycopg
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.exceptions import HTTPException
 
 from allocator import plan_gender
@@ -35,6 +37,27 @@ MEM_COLS = ["Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5"]
 # ------------------------------------------------------------------------
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY") or hashlib.sha256(
+    (DATABASE_URL or "hospi-dev-secret-key").encode("utf-8")
+).hexdigest()
+DESK_PASSWORD = os.environ.get("DESK_PASSWORD", "techfest2026")
+
+PUBLIC_PREFIXES = ("/desk/login", "/desk/logout", "/api/app/", "/api/public/", "/static/")
+
+
+@app.before_request
+def protect_desk_routes():
+    """Require desk login for /desk and all admin/desk APIs; keep / and /api/public/* open."""
+    if request.method == "OPTIONS":
+        return None
+    path = request.path
+    if path == "/" or path.startswith(PUBLIC_PREFIXES):
+        return None
+    if not session.get("desk_auth"):
+        if path.startswith("/api/"):
+            return jsonify(ok=False, error="Unauthorized. Please log in at /desk/login."), 401
+        return redirect(url_for("desk_login"))
+    return None
 
 PAY_ID_RE = re.compile(r"pay_[A-Za-z0-9_.-]+", re.IGNORECASE)
 
@@ -395,8 +418,85 @@ def member_list(room_list, pid, males, females):
 
 
 @app.route("/")
+def public_home():
+    return render_template("public.html")
+
+
+@app.route("/desk")
 def index():
     return render_template("index.html")
+
+
+@app.route("/desk/login", methods=["GET", "POST"])
+def desk_login():
+    if session.get("desk_auth"):
+        return redirect(url_for("index"))
+    error = None
+    if request.method == "POST":
+        pwd = request.form.get("password", "")
+        if secrets.compare_digest(pwd, DESK_PASSWORD):
+            session["desk_auth"] = True
+            return redirect(url_for("index"))
+        error = "Incorrect desk password."
+    return render_template("login.html", error=error)
+
+
+@app.route("/desk/logout", methods=["GET", "POST"])
+def desk_logout():
+    session.pop("desk_auth", None)
+    return redirect(url_for("desk_login"))
+
+
+@app.post("/api/public/my-room")
+def public_my_room():
+    """Public lookup by Email or Payment ID: returns ONLY that user's hostel, room, and password."""
+    body = request.get_json(silent=True) or {}
+    query = str(body.get("query", "")).strip()
+    if not query:
+        return jsonify(ok=False, error="Please enter your registered Email or Payment ID."), 400
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        if "@" in query:
+            booking = find_booking_by_email(cur, query)
+        else:
+            booking = find_booking(cur, normalize_pid(query))
+        if not booking:
+            return jsonify(ok=False, error="No registration found for that Email / Payment ID."), 404
+
+        check_pid = booking["merged_into"]["payment_id"] if booking["locked"] else booking["payment_id"]
+        given = rooms_of(cur, check_pid)
+        allotted = bool(given)
+        members = []
+        if allotted:
+            leader_booking = find_booking(cur, check_pid) if check_pid != booking["payment_id"] else booking
+            members = member_list(given, check_pid, leader_booking["males"], leader_booking["females"])
+
+        return jsonify(
+            ok=True,
+            allotted=allotted,
+            booking={
+                "payment_id": booking["payment_id"],
+                "name": booking["name"],
+                "team": booking["team"],
+                "males": booking["males"],
+                "females": booking["females"],
+                "locked": booking["locked"],
+                "merged_into": booking["merged_into"],
+            },
+            members=members,
+        )
+    except Exception as e:
+        app.logger.exception("public_my_room failed for %s", query)
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 @app.post("/api/scan")

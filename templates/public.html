@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My Hostel Room – Techfest</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, Arial, sans-serif; margin: 0; background: #f4f5f7; color: #1d1d1f; }
+  header { background: #12263f; color: #fff; padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; }
+  header h1 { font-size: 18px; margin: 0; }
+  main { max-width: 640px; margin: 0 auto; padding: 16px; }
+  .card { background: #fff; border-radius: 10px; padding: 18px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .row { display: flex; gap: 8px; }
+  input { flex: 1; padding: 11px; font-size: 16px; border: 1px solid #ccc; border-radius: 6px; }
+  button { padding: 11px 18px; font-size: 16px; border: 0; border-radius: 6px; background: #12263f; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: wait; }
+  .banner { padding: 12px 14px; border-radius: 8px; font-weight: 600; margin-bottom: 12px; }
+  .ok   { background: #e3f6e8; color: #116329; }
+  .err  { background: #fde8e8; color: #a11b1b; }
+  .warn { background: #fff4d6; color: #7a5200; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; margin-top: 8px; }
+  th, td { text-align: left; padding: 9px 6px; border-bottom: 1px solid #eee; }
+  th { font-size: 12px; text-transform: uppercase; color: #666; }
+  .big { font-size: 18px; font-weight: 700; }
+  .muted { color: #666; font-size: 13px; }
+  footer { text-align: center; padding: 12px; font-size: 12px; color: #888; }
+  footer a { color: #666; text-decoration: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Techfest Hospitality – Check Your Room</h1>
+</header>
+<main>
+  <div class="card">
+    <p style="margin-top:0">Enter your registered <b>Email</b> or <b>Payment ID</b> to view your allotted hostel, room number, and room password:</p>
+    <div class="row">
+      <input id="queryInput" placeholder="e.g. name@email.com or pay_test_0001" autocomplete="off" />
+      <button id="checkBtn" onclick="lookupRoom()">Check Room</button>
+    </div>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none">
+    <div id="result"></div>
+  </div>
+</main>
+<footer>
+  <a href="/desk">Hospi Desk Staff Login →</a>
+</footer>
+
+<script>
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+async function lookupRoom() {
+  const q = document.getElementById("queryInput").value.trim();
+  if (!q) return;
+  const btn = document.getElementById("checkBtn");
+  btn.disabled = true;
+  btn.textContent = "Checking...";
+  let d;
+  try {
+    const res = await fetch("/api/public/my-room", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: q }),
+    });
+    const text = await res.text();
+    try { d = JSON.parse(text); }
+    catch (e) { d = { ok: false, error: `Server error (HTTP ${res.status}). Please try again.` }; }
+  } catch (e) {
+    d = { ok: false, error: "Cannot reach server: " + e };
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Check Room";
+  }
+
+  let html = "";
+  if (!d.ok) {
+    html = `<div class="banner err">${esc(d.error || "Lookup failed.")}</div>`;
+  } else {
+    const b = d.booking;
+    if (d.allotted) {
+      html += `<div class="banner ok">Your room has been allotted</div>`;
+    } else {
+      html += `<div class="banner warn">Rooms not allotted yet. Please check in at the Hospi Desk.</div>`;
+    }
+
+    html += `<div class="big">${esc(b.name)}${b.team ? " · " + esc(b.team) : ""}</div>
+             <div class="muted"><code>${esc(b.payment_id)}</code> · ${b.males} male, ${b.females} female</div>`;
+
+    if (b.locked && b.merged_into) {
+      html += `<div class="muted" style="margin-top:6px">Merged into group leader: <b>${esc(b.merged_into.name)}</b> (<code>${esc(b.merged_into.payment_id)}</code>)</div>`;
+    }
+
+    if (d.members && d.members.length) {
+      html += `<table>
+        <tr><th>Member</th><th>Hostel</th><th>Room</th><th>Room Password</th></tr>`;
+      for (const m of d.members) {
+        html += `<tr>
+          <td>${esc(m.member)}</td>
+          <td>${esc(m.hostel)}</td>
+          <td class="big">${esc(m.room)}</td>
+          <td><b>${esc(m.password || "—")}</b></td>
+        </tr>`;
+      }
+      html += `</table>`;
+    }
+  }
+
+  document.getElementById("result").innerHTML = html;
+  document.getElementById("resultCard").style.display = "block";
+}
+
+document.getElementById("queryInput").addEventListener("keydown", e => {
+  if (e.key === "Enter") lookupRoom();
+});
+</script>
+</body>
+</html>
