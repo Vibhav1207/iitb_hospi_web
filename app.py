@@ -333,7 +333,7 @@ def write_room(cur, room, pid, count):
 
 def occupant_details(cur, room_list):
     """Add leader name / team for every Payment ID living in these rooms."""
-    ids = sorted({m for r in room_list for m in r["members"]})
+    ids = sorted({m for r in room_list for m in r["members"] if m})
     info = {}
     if ids:
         cur.execute(
@@ -343,7 +343,8 @@ def occupant_details(cur, room_list):
     for r in room_list:
         counts = {}
         for m in r["members"]:
-            counts[m] = counts.get(m, 0) + 1
+            if m:
+                counts[m] = counts.get(m, 0) + 1
         r["occupants"] = [{"payment_id": m, "beds": c, **info.get(m, {})}
                           for m, c in counts.items()]
     return room_list
