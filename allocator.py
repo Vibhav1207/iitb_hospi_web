@@ -22,7 +22,7 @@ from itertools import product
 
 
 def _sort_key(room):
-    return (room["horder"], room["room"])
+    return (room["horder"], not room.get("cleaning", True), room["room"])
 
 
 def _combo_candidates(empty_rooms, n, exact):

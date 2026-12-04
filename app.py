@@ -98,6 +98,46 @@ def ensure_allotment_logs_table(cur):
     )
 
 
+def ensure_settings_table(cur):
+    """Create app_settings table on demand for persisted Fill Order & flags."""
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS public.app_settings (
+            key VARCHAR(64) PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+
+
+def get_app_settings(cur):
+    """Return {'fill_order': {'Boys': [...], 'Girls': [...]}, 'only_ready_rooms': bool}."""
+    ensure_settings_table(cur)
+    cur.execute("SELECT key, value FROM public.app_settings WHERE key IN ('fill_order', 'only_ready_rooms')")
+    rows = dict(cur.fetchall())
+
+    fill_order = {
+        "Boys": list(FILL_ORDER["Boys"]),
+        "Girls": list(FILL_ORDER["Girls"]),
+    }
+    if "fill_order" in rows:
+        try:
+            parsed = json.loads(rows["fill_order"])
+            if isinstance(parsed, dict):
+                for g in ("Boys", "Girls"):
+                    if isinstance(parsed.get(g), list):
+                        fill_order[g] = [str(h).strip() for h in parsed[g] if str(h).strip()]
+        except Exception:
+            pass
+
+    only_ready = ONLY_READY_ROOMS
+    if "only_ready_rooms" in rows:
+        only_ready = str(rows["only_ready_rooms"]).strip().lower() in ("1", "true", "yes")
+
+    return {"fill_order": fill_order, "only_ready_rooms": only_ready}
+
+
 def upsert_allotment_log(cur, booking, rooms, note=None):
     """Insert or update the allotment log entry for a leader Payment ID."""
     ensure_allotment_logs_table(cur)
@@ -229,18 +269,20 @@ def rooms_of(cur, pid):
 
 def load_rooms(cur, gender):
     """All rooms of one gender with their current occupants."""
+    settings = get_app_settings(cur)
     sql = (
         'SELECT r."Hostel Name", r."Room Number", r."Capacity", r."Password", '
         + ", ".join(f'a."{c}"' for c in MEM_COLS) +
-        ', CASE WHEN a."Hostel Name" IS NULL THEN 0 ELSE 1 END '
+        ', CASE WHEN a."Hostel Name" IS NULL THEN 0 ELSE 1 END, '
+        'r."Cleaning", r."Lock Put" '
         'FROM Rooms r LEFT JOIN Allocations a '
         'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
         'WHERE r."Hostel Type" = %s'
     )
-    if ONLY_READY_ROOMS:
+    if settings["only_ready_rooms"]:
         sql += ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE'
     cur.execute(sql, (gender,))
-    order = FILL_ORDER.get(gender, [])
+    order = settings["fill_order"].get(gender, [])
     rooms = []
     for row in cur.fetchall():
         members = list(row[4:9])
@@ -249,6 +291,7 @@ def load_rooms(cur, gender):
         rooms.append({
             "hostel": row[0], "room": int(row[1]), "cap": cap, "password": row[3],
             "members": members, "free": max(cap - used, 0), "has_row": bool(row[9]),
+            "cleaning": bool(row[10]), "lock_put": bool(row[11]),
             "horder": order.index(row[0]) if row[0] in order else len(order),
         })
     return rooms
@@ -878,6 +921,8 @@ def list_available_rooms():
                     "used": used,
                     "free": r["free"],
                     "password": r["password"],
+                    "cleaning": r.get("cleaning", True),
+                    "lock_put": r.get("lock_put", True),
                     "occupants": r.get("occupants", []),
                 })
         out.sort(key=lambda x: (x["type"] != "Boys", x["hostel"], x["room"]))
@@ -1025,6 +1070,76 @@ def update_allotment_rooms(raw_pid):
             except Exception:
                 pass
         app.logger.exception("update_allotment_rooms failed for %s", pid)
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.get("/api/settings/fill-order")
+def get_fill_order_api():
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        settings = get_app_settings(cur)
+        conn.commit()
+        cur.execute('SELECT DISTINCT "Hostel Type", "Hostel Name" FROM Rooms ORDER BY "Hostel Type", "Hostel Name"')
+        known_hostels = {"Boys": [], "Girls": []}
+        for htype, hname in cur.fetchall():
+            if htype in known_hostels and hname:
+                known_hostels[htype].append(hname)
+        return jsonify(
+            ok=True,
+            fill_order=settings["fill_order"],
+            only_ready_rooms=settings["only_ready_rooms"],
+            known_hostels=known_hostels,
+        )
+    except Exception as e:
+        app.logger.exception("get_fill_order_api failed")
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.post("/api/settings/fill-order")
+def save_fill_order_api():
+    body = request.get_json(silent=True) or {}
+    raw_order = body.get("fill_order") or {}
+    boys = [str(h).strip() for h in (raw_order.get("Boys") or []) if str(h).strip()]
+    girls = [str(h).strip() for h in (raw_order.get("Girls") or []) if str(h).strip()]
+    only_ready = bool(body.get("only_ready_rooms", False))
+    new_order = {"Boys": list(dict.fromkeys(boys)), "Girls": list(dict.fromkeys(girls))}
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        ensure_settings_table(cur)
+        cur.execute(
+            """
+            INSERT INTO public.app_settings (key, value, updated_at)
+            VALUES ('fill_order', %s, NOW()), ('only_ready_rooms', %s, NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            """,
+            (json.dumps(new_order), "true" if only_ready else "false"),
+        )
+        conn.commit()
+        return jsonify(ok=True, fill_order=new_order, only_ready_rooms=only_ready)
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        app.logger.exception("save_fill_order_api failed")
         return jsonify(ok=False, error=f"Server error: {e}"), 500
     finally:
         if conn is not None:

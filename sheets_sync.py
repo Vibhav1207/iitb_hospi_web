@@ -552,6 +552,10 @@ def sync_all_from_sheet(conn):
         room_count += 1
         cap = _to_int(rm.get("Capacity"), default=1)
         bed = _to_int(rm.get("Bed"), default=cap)
+        raw_type = str(rm.get("Hostel Type", "")).strip().lower()
+        htype = "Girls" if raw_type in ("girls", "girl", "female", "f") else "Boys"
+        pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
+        cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
         cur.execute(
             'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
             '"Bed", "Lock Put", "Password", "Cleaning") '
@@ -562,11 +566,11 @@ def sync_all_from_sheet(conn):
             '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning"',
             (
                 hostel, room_no,
-                str(rm.get("Hostel Type", "")).strip() or "Boys",
+                htype,
                 cap, bed,
                 _to_bool(rm.get("Lock Put")),
-                str(rm.get("Password", "")).strip() or None,
-                _to_bool(rm.get("Cleaning")),
+                pwd,
+                cleaning,
             ),
         )
 

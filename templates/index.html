@@ -51,6 +51,7 @@
     <button class="tab-btn active" id="tabLogsBtn" onclick="switchTab('logs')">Allotted Rooms / Logs</button>
     <button class="tab-btn" id="tabSheetBtn" onclick="switchTab('sheet')">Live Google Sheet</button>
     <button class="tab-btn" id="tabScanBtn" onclick="switchTab('scan')">Desk Scanner</button>
+    <button class="tab-btn" id="tabSettingsBtn" onclick="switchTab('settings')">Fill Order &amp; Rooms</button>
   </div>
 
   <div id="logsView">
@@ -96,6 +97,57 @@
     <div class="card" id="resultCard" style="display:none">
       <div id="result"></div>
       <button class="secondary" onclick="next()">Next person</button>
+    </div>
+  </div>
+
+  <div id="settingsView" style="display:none">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap">
+        <div>
+          <b>Hostel Fill Order</b>
+          <div class="muted">Cleaned rooms (<code>Cleaning = Yes</code>) are always filled first within each hostel.</div>
+        </div>
+        <button onclick="saveFillOrder()">Save Fill Order</button>
+      </div>
+      <label class="row" style="margin-bottom:14px;cursor:pointer;font-size:14px">
+        <input type="checkbox" id="onlyReadyChk" style="flex:0;width:18px;height:18px" />
+        <span>Only allot ready rooms (<code>Cleaning = Yes</code> AND <code>Lock Put = Yes</code>)</span>
+      </label>
+      <div id="fillOrderMsg" style="display:none"></div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px">
+        <div>
+          <h3 style="margin-top:0">Boys Fill Order</h3>
+          <div id="boysOrderList"></div>
+          <div class="row" style="margin-top:8px">
+            <input id="boysAddInput" list="boysHostelsList" placeholder="Add hostel (e.g. Hostel 16A)" />
+            <datalist id="boysHostelsList"></datalist>
+            <button class="secondary sm" onclick="addFillHostel('Boys')">Add</button>
+          </div>
+        </div>
+        <div>
+          <h3 style="margin-top:0">Girls Fill Order</h3>
+          <div id="girlsOrderList"></div>
+          <div class="row" style="margin-top:8px">
+            <input id="girlsAddInput" list="girlsHostelsList" placeholder="Add hostel (e.g. Hostel 16C)" />
+            <datalist id="girlsHostelsList"></datalist>
+            <button class="secondary sm" onclick="addFillHostel('Girls')">Add</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap">
+        <div>
+          <b>Rooms &amp; Passwords (from DB / Google Sheet)</b>
+          <div class="muted">Check room passwords, capacity, cleaning &amp; lock status before allotment.</div>
+        </div>
+        <button class="secondary sm" onclick="loadRoomsDirectory()">Refresh Rooms</button>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <input id="roomDirSearch" placeholder="Filter by hostel, room number, Boys/Girls, or password..." oninput="renderRoomsDirectory()" />
+      </div>
+      <div id="roomsDirBody" class="muted">Loading rooms…</div>
     </div>
   </div>
 </main>
@@ -201,12 +253,12 @@ function show(id, d) {
   }
   if (d.rooms && d.rooms.length) {
     html += `<h3>Who is in these rooms</h3><table>
-             <tr><th>Room</th><th>Beds used</th><th>Occupants</th></tr>`;
+             <tr><th>Room</th><th>Password</th><th>Beds used</th><th>Occupants</th></tr>`;
     for (const r of d.rooms) {
       const occ = (r.occupants || []).map(o =>
         `<div class="${o.payment_id === b.payment_id ? 'me' : ''}">${esc(o.payment_id)} × ${o.beds}
          <span class="muted">${esc(o.name || "")}${o.team ? " · " + esc(o.team) : ""}</span></div>`).join("");
-      html += `<tr><td>${esc(r.hostel)} – ${esc(r.room)}</td><td>${r.members.length}/${r.cap}</td><td>${occ}</td></tr>`;
+      html += `<tr><td>${esc(r.hostel)} – ${esc(r.room)}</td><td><b>${esc(r.password || "—")}</b></td><td>${r.members.length}/${r.cap}</td><td>${occ}</td></tr>`;
     }
     html += `</table>`;
   }
@@ -239,9 +291,11 @@ function switchTab(tab) {
   document.getElementById("logsView").style.display = tab === "logs" ? "block" : "none";
   document.getElementById("sheetView").style.display = tab === "sheet" ? "block" : "none";
   document.getElementById("scanView").style.display = tab === "scan" ? "block" : "none";
+  document.getElementById("settingsView").style.display = tab === "settings" ? "block" : "none";
   document.getElementById("tabLogsBtn").classList.toggle("active", tab === "logs");
   document.getElementById("tabSheetBtn").classList.toggle("active", tab === "sheet");
   document.getElementById("tabScanBtn").classList.toggle("active", tab === "scan");
+  document.getElementById("tabSettingsBtn").classList.toggle("active", tab === "settings");
 
   if (tab === "scan") {
     if (!scanner) startScanner();
@@ -250,6 +304,7 @@ function switchTab(tab) {
     try { if (scanner && scanner.isScanning) scanner.pause(true); } catch (e) {}
     if (tab === "logs") loadAllotments();
     if (tab === "sheet") loadSheetView();
+    if (tab === "settings") { loadFillOrder(); loadRoomsDirectory(); }
   }
 }
 
@@ -432,7 +487,7 @@ function renderEditState() {
     if (effFree <= 0) continue;
     if (r.type === "Boys" && editingAllotment.males === 0) continue;
     if (r.type === "Girls" && editingAllotment.females === 0) continue;
-    opts.push(`<option value="${esc(key)}">${esc(r.type)} · ${esc(r.hostel)} ${esc(r.room)} (${effFree} free)</option>`);
+    opts.push(`<option value="${esc(key)}">${esc(r.type)} · ${esc(r.hostel)} ${esc(r.room)} (${effFree} free${r.password ? ` · pw: ${esc(r.password)}` : ""})</option>`);
   }
   sel.innerHTML = opts.length ? opts.join("") : '<option value="">No free rooms available</option>';
 }
@@ -492,6 +547,138 @@ async function saveRoomChanges() {
     errEl.style.display = "block";
     btn.disabled = false;
   }
+}
+
+let fillOrderState = { Boys: [], Girls: [] };
+let roomsDirCache = [];
+
+async function loadFillOrder() {
+  const msg = document.getElementById("fillOrderMsg");
+  msg.style.display = "none";
+  try {
+    const res = await fetch("/api/settings/fill-order");
+    const d = await res.json();
+    if (!d.ok) return;
+    fillOrderState = d.fill_order || { Boys: [], Girls: [] };
+    document.getElementById("onlyReadyChk").checked = !!d.only_ready_rooms;
+    const known = d.known_hostels || { Boys: [], Girls: [] };
+    document.getElementById("boysHostelsList").innerHTML =
+      (known.Boys || []).map(h => `<option value="${esc(h)}">`).join("");
+    document.getElementById("girlsHostelsList").innerHTML =
+      (known.Girls || []).map(h => `<option value="${esc(h)}">`).join("");
+    renderFillOrder();
+  } catch (e) {}
+}
+
+function renderFillOrder() {
+  for (const gender of ["Boys", "Girls"]) {
+    const list = fillOrderState[gender] || [];
+    const el = document.getElementById(gender === "Boys" ? "boysOrderList" : "girlsOrderList");
+    if (!list.length) {
+      el.innerHTML = '<div class="muted">No hostels in fill order.</div>';
+      continue;
+    }
+    el.innerHTML = list.map((h, i) => `
+      <div class="row" style="margin-bottom:6px;padding:6px 8px;background:#f4f5f7;border-radius:6px">
+        <span style="min-width:22px;font-weight:700">${i + 1}.</span>
+        <span style="flex:1">${esc(h)}</span>
+        <button class="secondary sm" onclick="moveFillHostel('${gender}',${i},-1)" ${i === 0 ? "disabled" : ""}>↑</button>
+        <button class="secondary sm" onclick="moveFillHostel('${gender}',${i},1)" ${i === list.length - 1 ? "disabled" : ""}>↓</button>
+        <button class="danger sm" onclick="removeFillHostel('${gender}',${i})">×</button>
+      </div>
+    `).join("");
+  }
+}
+
+function moveFillHostel(gender, idx, delta) {
+  const list = fillOrderState[gender];
+  const j = idx + delta;
+  if (j < 0 || j >= list.length) return;
+  [list[idx], list[j]] = [list[j], list[idx]];
+  renderFillOrder();
+}
+
+function removeFillHostel(gender, idx) {
+  fillOrderState[gender].splice(idx, 1);
+  renderFillOrder();
+}
+
+function addFillHostel(gender) {
+  const inp = document.getElementById(gender === "Boys" ? "boysAddInput" : "girlsAddInput");
+  const val = inp.value.trim();
+  if (!val) return;
+  if (!fillOrderState[gender].includes(val)) fillOrderState[gender].push(val);
+  inp.value = "";
+  renderFillOrder();
+}
+
+async function saveFillOrder() {
+  const msg = document.getElementById("fillOrderMsg");
+  msg.style.display = "none";
+  try {
+    const res = await fetch("/api/settings/fill-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fill_order: fillOrderState,
+        only_ready_rooms: document.getElementById("onlyReadyChk").checked,
+      }),
+    });
+    const d = await res.json();
+    msg.className = `banner ${d.ok ? "ok" : "err"}`;
+    msg.textContent = d.ok ? "Fill order saved and active for all new allotments." : (d.error || "Failed to save.");
+    msg.style.display = "block";
+    loadStats();
+  } catch (e) {
+    msg.className = "banner err";
+    msg.textContent = "Cannot reach server: " + e;
+    msg.style.display = "block";
+  }
+}
+
+async function loadRoomsDirectory() {
+  const box = document.getElementById("roomsDirBody");
+  box.innerHTML = '<span class="muted">Loading rooms…</span>';
+  try {
+    const res = await fetch("/api/rooms/available");
+    const d = await res.json();
+    if (!d.ok) {
+      box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load rooms.")}</div>`;
+      return;
+    }
+    roomsDirCache = d.rooms || [];
+    renderRoomsDirectory();
+  } catch (e) {
+    box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
+  }
+}
+
+function renderRoomsDirectory() {
+  const box = document.getElementById("roomsDirBody");
+  const q = (document.getElementById("roomDirSearch").value || "").trim().toLowerCase();
+  const list = roomsDirCache.filter(r => {
+    if (!q) return true;
+    const hay = `${r.hostel} ${r.room} ${r.type} ${r.password || ""}`.toLowerCase();
+    return hay.includes(q);
+  });
+  if (!list.length) {
+    box.innerHTML = '<p class="muted">No matching rooms found.</p>';
+    return;
+  }
+  const rows = list.slice(0, 200).map(r => `<tr>
+    <td>${esc(r.hostel)}</td>
+    <td><b>${esc(r.room)}</b></td>
+    <td>${esc(r.type)}</td>
+    <td>${r.free}/${r.cap} free</td>
+    <td>${r.cleaning ? "Yes" : "No"}</td>
+    <td>${r.lock_put ? "Yes" : "No"}</td>
+    <td><b>${esc(r.password || "—")}</b></td>
+  </tr>`).join("");
+  const note = list.length > 200 ? `<div class="muted" style="margin-top:6px">Showing first 200 of ${list.length} rooms. Use search to filter.</div>` : "";
+  box.innerHTML = `<table>
+    <tr><th>Hostel</th><th>Room</th><th>Type</th><th>Beds</th><th>Cleaning</th><th>Lock Put</th><th>Password</th></tr>
+    ${rows}
+  </table>${note}`;
 }
 
 document.getElementById("pid").addEventListener("keydown", e => {
