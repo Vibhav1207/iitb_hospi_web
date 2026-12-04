@@ -366,6 +366,7 @@ def load_rooms(cur, gender):
 
 def write_room(cur, room, pid, count):
     """Put `count` beds for pid into the first empty Mem slots of the room."""
+    orig_count = count
     members = list(room["members"])
     for i in range(len(members)):
         if count and not members[i]:
@@ -383,7 +384,10 @@ def write_room(cur, room, pid, count):
             'INSERT INTO Allocations ("Hostel Name", "Room Number", '
             + ", ".join(f'"{c}"' for c in MEM_COLS) + ") VALUES (%s, %s, %s, %s, %s, %s, %s)",
             (room["hostel"], room["room"], *members))
+        room["has_row"] = True
     room["members"] = members
+    if "free" in room:
+        room["free"] = max(room["free"] - orig_count, 0)
 
 
 def occupant_details(cur, room_list):
