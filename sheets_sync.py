@@ -996,10 +996,15 @@ def pull_sheet_to_db(get_conn, force=False):
     if not force:
         if (now - _last_pull_ts) < PULL_INTERVAL_SEC or _pull_lock.locked():
             return {"synced": False, "reason": "Recently synced."}
+        with _alloc_state_lock:
+            alloc_push_pending = _alloc_dirty or _alloc_running
+        with _retry_lock:
+            alloc_retry_pending = any(j["kind"] == "allocations" for j in _retry_queue)
+        inc_alloc = not (alloc_push_pending or alloc_retry_pending)
         threading.Thread(
             target=_run_pull_once,
             args=(get_conn,),
-            kwargs={"include_allocations": False},
+            kwargs={"include_allocations": inc_alloc},
             daemon=True,
         ).start()
         return {"synced": False, "reason": "Background sync started."}
@@ -1408,15 +1413,50 @@ def sync_all_from_sheet(conn, include_allocations=True):
                     alloc_upserts,
                 )
             sheet_alloc_keys = {(a[0], a[1]) for a in alloc_upserts}
-            cur.execute('SELECT "Hostel Name", "Room Number" FROM Allocations')
+            recent_pids = set()
+            try:
+                cur.execute(
+                    "SELECT payment_id, updated_at FROM public.allotment_logs"
+                )
+                cutoff = time.time() - 30.0
+                for lpid, uat in cur.fetchall():
+                    if not lpid or not uat:
+                        continue
+                    try:
+                        if hasattr(uat, "timestamp"):
+                            ts = uat.timestamp() if uat.tzinfo else uat.replace(tzinfo=__import__("datetime").timezone.utc).timestamp()
+                        else:
+                            dt_mod = __import__("datetime")
+                            s_uat = str(uat).strip().replace(" ", "T")
+                            if not (s_uat.endswith("Z") or "+" in s_uat[10:]):
+                                s_uat += "Z"
+                            ts = dt_mod.datetime.fromisoformat(s_uat.replace("Z", "+00:00")).timestamp()
+                        if ts >= cutoff:
+                            recent_pids.add(str(lpid).strip())
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            cur.execute(
+                'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" FROM Allocations'
+            )
             stale_allocs = [
-                (h, r) for h, r in cur.fetchall()
-                if (str(h).strip(), int(r)) not in sheet_alloc_keys
+                (row[0], row[1]) for row in cur.fetchall()
+                if (str(row[0]).strip(), int(row[1])) not in sheet_alloc_keys
+                and not any(m and str(m).strip() in recent_pids for m in row[2:])
             ]
             if stale_allocs:
                 cur.executemany(
                     'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
                     stale_allocs,
+                )
+            if room_params and stale_rooms:
+                cur.executemany(
+                    'DELETE FROM Rooms r WHERE r."Hostel Name" = %s AND r."Room Number" = %s '
+                    'AND NOT EXISTS (SELECT 1 FROM Allocations a '
+                    'WHERE a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number")',
+                    stale_rooms,
                 )
 
     conn.commit()
