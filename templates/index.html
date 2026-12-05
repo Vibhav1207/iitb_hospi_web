@@ -1,392 +1,249 @@
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Hospi Desk – Techfest</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Techfest IIT Bombay · Hospitality Portal</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Rajdhani:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/techfest.css" />
   <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
-  <style>
-    * {
-      box-sizing: border-box;
-    }
-
-    body {
-      font-family: system-ui, Arial, sans-serif;
-      margin: 0;
-      background: #f4f5f7;
-      color: #1d1d1f;
-    }
-
-    header {
-      background: #12263f;
-      color: #fff;
-      padding: 14px 18px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    header h1 {
-      font-size: 18px;
-      margin: 0;
-    }
-
-    #stats {
-      font-size: 13px;
-      opacity: .85;
-    }
-
-    main {
-      max-width: 920px;
-      margin: 0 auto;
-      padding: 16px;
-    }
-
-    .card {
-      background: #fff;
-      border-radius: 10px;
-      padding: 16px;
-      margin-bottom: 14px;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, .08);
-    }
-
-    #reader {
-      width: 100%;
-    }
-
-    .row {
-      display: flex;
-      gap: 8px;
-      align-items: center;
-    }
-
-    input,
-    select {
-      flex: 1;
-      padding: 10px;
-      font-size: 15px;
-      border: 1px solid #ccc;
-      border-radius: 6px;
-      background: #fff;
-    }
-
-    button {
-      padding: 10px 16px;
-      font-size: 15px;
-      border: 0;
-      border-radius: 6px;
-      background: #12263f;
-      color: #fff;
-      cursor: pointer;
-    }
-
-    button.secondary {
-      background: #e3e6ea;
-      color: #1d1d1f;
-    }
-
-    button.sm {
-      padding: 6px 11px;
-      font-size: 13px;
-    }
-
-    button.danger {
-      background: #b91c1c;
-      color: #fff;
-    }
-
-    button:disabled {
-      opacity: .55;
-      cursor: not-allowed;
-    }
-
-    .tabs {
-      display: flex;
-      gap: 8px;
-      margin-bottom: 14px;
-    }
-
-    .tab-btn {
-      background: #e3e6ea;
-      color: #1d1d1f;
-      font-weight: 600;
-    }
-
-    .tab-btn.active {
-      background: #12263f;
-      color: #fff;
-    }
-
-    .room-pill {
-      display: inline-block;
-      background: #eef4ff;
-      color: #12263f;
-      border: 1px solid #c7d9ff;
-      border-radius: 6px;
-      padding: 3px 8px;
-      font-size: 12px;
-      font-weight: 600;
-      margin: 2px 4px 2px 0;
-    }
-
-    .modal-backdrop {
-      position: fixed;
-      inset: 0;
-      background: rgba(0, 0, 0, .5);
-      display: none;
-      align-items: center;
-      justify-content: center;
-      padding: 16px;
-      z-index: 50;
-    }
-
-    .modal-backdrop.open {
-      display: flex;
-    }
-
-    .modal-box {
-      background: #fff;
-      border-radius: 10px;
-      max-width: 640px;
-      width: 100%;
-      max-height: 90vh;
-      overflow-y: auto;
-      padding: 18px;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, .25);
-    }
-
-    .banner {
-      padding: 12px 14px;
-      border-radius: 8px;
-      font-weight: 600;
-      margin-bottom: 12px;
-    }
-
-    .ok {
-      background: #e3f6e8;
-      color: #116329;
-    }
-
-    .err {
-      background: #fde8e8;
-      color: #a11b1b;
-    }
-
-    .warn {
-      background: #fff4d6;
-      color: #7a5200;
-    }
-
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 15px;
-    }
-
-    th,
-    td {
-      text-align: left;
-      padding: 8px 6px;
-      border-bottom: 1px solid #eee;
-    }
-
-    th {
-      font-size: 12px;
-      text-transform: uppercase;
-      color: #666;
-    }
-
-    .big {
-      font-size: 18px;
-      font-weight: 700;
-    }
-
-    .muted {
-      color: #666;
-      font-size: 13px;
-    }
-
-    h3 {
-      margin: 16px 0 6px;
-      font-size: 15px;
-    }
-
-    .me {
-      background: #eef4ff;
-    }
-  </style>
 </head>
-
 <body>
-<header>
-  <h1>Hospi Desk</h1>
-  <div class="row" style="gap:12px">
-    <div id="stats">loading…</div>
-    <a href="/desk/logout" style="color:#fff;font-size:13px;text-decoration:none;border:1px solid rgba(255,255,255,.35);padding:4px 10px;border-radius:6px">Logout</a>
-  </div>
-</header>
-<main>
-  <div class="tabs">
-    <button class="tab-btn active" id="tabLogsBtn" onclick="switchTab('logs')">Allotted Rooms / Logs</button>
-    <button class="tab-btn" id="tabHostelsBtn" onclick="switchTab('hostels')">Hostel Rooms Left</button>
-    <button class="tab-btn" id="tabSheetBtn" onclick="switchTab('sheet')">Live Google Sheet</button>
-    <button class="tab-btn" id="tabScanBtn" onclick="switchTab('scan')">Desk Scanner</button>
-    <button class="tab-btn" id="tabSettingsBtn" onclick="switchTab('settings')">Fill Order &amp; Rooms</button>
-  </div>
-
-  <div id="hostelsView" style="display:none">
-    <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:12px">
-        <div>
-          <b>Per-Hostel Rooms &amp; Beds Left</b>
-          <div class="muted">Ordered by your current Boys / Girls fill priority (updates every 5s)</div>
-        </div>
-        <button class="secondary sm" onclick="loadHostelsSummary()">Refresh</button>
-      </div>
-      <div id="hostelsBody" class="muted">Loading hostel summary…</div>
-    </div>
+  <!-- Decorative futuristic architectural background -->
+  <div class="tf-bg-art" aria-hidden="true">
+    <svg class="tf-bg-lines" viewBox="0 0 1440 900" preserveAspectRatio="none">
+      <line x1="0" y1="780" x2="420" y2="540" stroke="#7C3AED" stroke-width="1" />
+      <line x1="1440" y1="760" x2="1040" y2="520" stroke="#719BFF" stroke-width="1" />
+      <line x1="0" y1="220" x2="260" y2="110" stroke="#49366E" stroke-width="1" />
+      <line x1="1440" y1="240" x2="1180" y2="120" stroke="#49366E" stroke-width="1" />
+    </svg>
+    <svg class="tf-bg-left" viewBox="0 0 320 420" fill="none">
+      <path d="M20 420V210L65 180V115L95 75L125 115V180L165 205V420" stroke="#719BFF" stroke-width="1.3" />
+      <path d="M165 420V260L245 235V420" stroke="#9B5DE5" stroke-width="1.2" />
+      <path d="M95 75V30M82 95H108M50 230H145M50 265H145M50 300H145M185 280H225M185 315H225" stroke="#719BFF" stroke-width="1" opacity="0.7" />
+    </svg>
+    <svg class="tf-bg-right" viewBox="0 0 340 420" fill="none">
+      <path d="M60 420V235L210 190L320 225V420" stroke="#719BFF" stroke-width="1.3" />
+      <path d="M105 265H185M105 295H185M105 325H185M220 250H295M220 280H295M220 310H295" stroke="#9B5DE5" stroke-width="1" opacity="0.75" />
+      <path d="M20 420V310L60 295" stroke="#9B5DE5" stroke-width="1.2" />
+    </svg>
   </div>
 
-    <div id="logsView">
-      <div class="card">
-        <div class="row" style="margin-bottom:12px">
-          <input id="logSearch" placeholder="Search by group name, leader, email, Payment ID, or room..."
-            oninput="renderLogs()" />
-          <button class="secondary" onclick="loadAllotments()">Refresh</button>
-        </div>
-        <div id="logsBody" class="muted">Loading allotted groups…</div>
-      </div>
-    </div>
-
-    <div id="sheetView" style="display:none">
-      <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:12px;flex-wrap:wrap">
-          <div>
-            <b>Live Google Sheet</b>
-            <div class="muted">Registrations, Rooms, Allocations &amp; Sheet4 tabs</div>
+  <div class="tf-app-shell">
+    <header class="tf-header">
+      <div class="tf-header-inner">
+        <a class="tf-brand" href="/desk">
+          <img src="/static/tf-logo.png" alt="Techfest IIT Bombay" class="tf-brand-logo" />
+          <div class="tf-brand-wordmark">
+            <span class="tf-brand-name">Techfest</span>
+            <span class="tf-brand-sub">IIT Bombay</span>
           </div>
-          <div class="row">
-            <button class="secondary sm" onclick="syncSheet('pull')">Pull Sheet → DB</button>
-            <button class="secondary sm" onclick="syncSheet('push')">Push DB → Sheet</button>
-            <button class="danger sm" onclick="resetAllotments()">Reset All (0)</button>
-            <a id="openSheetLink" href="#" target="_blank" rel="noopener" style="display:none;text-decoration:none">
-              <button class="sm" type="button">Open in Google Sheets ↗</button>
-            </a>
+        </a>
+        <div class="tf-header-right">
+          <div id="stats" class="tf-bed-stats">Loading beds…</div>
+          <a href="/desk/logout" class="tf-btn secondary sm">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            <span>Logout</span>
+          </a>
+        </div>
+      </div>
+      <svg class="tf-header-divider" viewBox="0 0 1440 14" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M0 1H390L412 12H1028L1050 1H1440" fill="none" stroke="#49366E" stroke-width="1.5" />
+        <path d="M412 12H1028" fill="none" stroke="#A855F7" stroke-width="1.2" opacity="0.75" />
+      </svg>
+    </header>
+
+    <nav class="tf-nav-wrap" aria-label="Hospitality Desk Sections">
+      <div class="tf-nav" role="tablist">
+        <button class="tf-tab active" id="tabLogsBtn" role="tab" aria-selected="true" onclick="switchTab('logs')">Allotted Rooms / Logs</button>
+        <button class="tf-tab" id="tabHostelsBtn" role="tab" aria-selected="false" onclick="switchTab('hostels')">Hostel Rooms Left</button>
+        <button class="tf-tab" id="tabSheetBtn" role="tab" aria-selected="false" onclick="switchTab('sheet')">Live Google Sheet</button>
+        <button class="tf-tab" id="tabScanBtn" role="tab" aria-selected="false" onclick="switchTab('scan')">Desk Scanner</button>
+        <button class="tf-tab" id="tabSettingsBtn" role="tab" aria-selected="false" onclick="switchTab('settings')">Fill Order &amp; Rooms</button>
+      </div>
+    </nav>
+
+    <main class="tf-main">
+      <div class="sci-fi-frame-wrap">
+        <svg class="sci-fi-ornament-top" viewBox="0 0 96 18" aria-hidden="true">
+          <polygon points="48,1 57,9 48,17 39,9" fill="#23194A" stroke="#C9C2E3" stroke-width="1.2" />
+          <path d="M4 9H34M62 9H92" stroke="#B68AFF" stroke-width="1.2" />
+        </svg>
+
+        <section class="sci-fi-frame">
+          <!-- 1. ALLOTTED ROOMS / LOGS -->
+          <div id="logsView">
+            <div class="row search-row" style="margin-bottom:14px">
+              <div class="search-box">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input id="logSearch" aria-label="Search allotted groups" placeholder="Search by group name, leader, email, Payment ID, or room..." oninput="renderLogs()" />
+              </div>
+              <button class="secondary" type="button" onclick="loadAllotments()">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                <span>Refresh</span>
+              </button>
+            </div>
+            <div id="logsBody" class="muted">Loading allotted groups…</div>
           </div>
-        </div>
-        <div id="sheetSyncMsg" class="muted" style="margin-bottom:8px"></div>
-        <div id="sheetEmbedWrap" class="muted">Loading Google Sheet…</div>
-      </div>
-    </div>
 
-    <div id="scanView" style="display:none">
-      <div class="card" id="scanCard">
-        <div id="reader"></div>
-        <p class="muted">Point the camera at the QR, or type / USB-scan the Payment ID:</p>
-        <div class="row">
-          <input id="pid" placeholder="pay_test_0001" autocomplete="off">
-          <button onclick="submitId(document.getElementById('pid').value)">Allot</button>
-        </div>
-      </div>
+          <!-- 2. HOSTEL ROOMS LEFT -->
+          <div id="hostelsView" style="display:none">
+            <div class="tf-section-head">
+              <div>
+                <h2 class="tf-heading">Hostel Rooms Left</h2>
+                <div class="muted">Ordered by Boys / Girls fill priority · Auto-updates every 5s</div>
+              </div>
+              <button class="secondary sm" type="button" onclick="loadHostelsSummary()">Refresh</button>
+            </div>
+            <div id="hostelsBody" class="muted">Loading hostel summary…</div>
+          </div>
 
-      <div class="card" id="resultCard" style="display:none">
-        <div id="result"></div>
-        <button class="secondary" onclick="next()">Next person</button>
-      </div>
-    </div>
+          <!-- 3. LIVE GOOGLE SHEET -->
+          <div id="sheetView" style="display:none">
+            <div class="tf-section-head">
+              <div>
+                <h2 class="tf-heading">Live Google Sheet</h2>
+                <div class="muted">Registrations, Hostel tabs, Allotments &amp; Allotted Rooms</div>
+              </div>
+              <div class="row" style="flex-wrap:wrap">
+                <button class="secondary sm" type="button" onclick="syncSheet('pull')">Pull Sheet → DB</button>
+                <button class="secondary sm" type="button" onclick="syncSheet('push')">Push DB → Sheet</button>
+                <button class="danger sm" type="button" onclick="resetAllotments()">Reset All (0)</button>
+                <a id="openSheetLink" href="#" target="_blank" rel="noopener" class="tf-btn sm" style="display:none">Open in Google Sheets ↗</a>
+              </div>
+            </div>
+            <div id="sheetSyncMsg" class="muted" style="margin-bottom:10px"></div>
+            <div id="sheetEmbedWrap" class="muted">Loading Google Sheet…</div>
+          </div>
 
-    <div id="settingsView" style="display:none">
-      <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap">
-          <div>
-            <b>Hostel Fill Order</b>
-            <div class="muted">Cleaned rooms (<code>Cleaning = Yes</code>) are always filled first within each hostel.
+          <!-- 4. DESK SCANNER -->
+          <div id="scanView" style="display:none">
+            <div class="tf-section-head">
+              <div>
+                <h2 class="tf-heading">Desk QR Scanner</h2>
+                <div class="muted">Scan a leader QR or enter a Payment ID to allot rooms directly</div>
+              </div>
+            </div>
+            <div class="tf-subpanel" id="scanCard">
+              <div class="scanner-wrap">
+                <span class="scanner-corner tl" aria-hidden="true"></span>
+                <span class="scanner-corner tr" aria-hidden="true"></span>
+                <span class="scanner-corner bl" aria-hidden="true"></span>
+                <span class="scanner-corner br" aria-hidden="true"></span>
+                <div id="reader"></div>
+              </div>
+              <p class="muted" style="text-align:center;margin-bottom:10px">Point camera at QR, or type / USB-scan Payment ID:</p>
+              <div class="row" style="max-width:520px;margin:0 auto">
+                <input id="pid" placeholder="pay_live_0001" autocomplete="off" />
+                <button type="button" onclick="submitId(document.getElementById('pid').value)">Allot</button>
+              </div>
+            </div>
+            <div class="tf-subpanel" id="resultCard" style="display:none">
+              <div id="result"></div>
+              <button class="secondary" type="button" style="margin-top:12px" onclick="next()">Next Person</button>
             </div>
           </div>
-          <button onclick="saveFillOrder()">Save Fill Order</button>
-        </div>
-        <label class="row" style="margin-bottom:14px;cursor:pointer;font-size:14px">
-          <input type="checkbox" id="onlyReadyChk" style="flex:0;width:18px;height:18px" />
-          <span>Only allot ready rooms (<code>Cleaning = Yes</code> AND <code>Lock Put = Yes</code>)</span>
-        </label>
-        <div id="fillOrderMsg" style="display:none"></div>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px">
-          <div>
-            <h3 style="margin-top:0">Boys Fill Order</h3>
-            <div id="boysOrderList"></div>
-            <div class="row" style="margin-top:8px">
-              <select id="boysHostelSelect"
-                onchange="if(this.value){document.getElementById('boysAddInput').value=this.value;}">
-                <option value="">-- Select Boys Hostel --</option>
-              </select>
-              <input id="boysAddInput" placeholder="Or type hostel name" />
-              <button class="secondary sm" onclick="addFillHostel('Boys')">Add</button>
+
+          <!-- 5. FILL ORDER & ROOMS -->
+          <div id="settingsView" style="display:none">
+            <div class="tf-subpanel">
+              <div class="tf-section-head">
+                <div>
+                  <h2 class="tf-heading">Hostel Fill Order</h2>
+                  <div class="muted">Cleaned rooms (<code>Cleaning = Yes</code>) are filled first within each hostel.</div>
+                </div>
+                <button type="button" onclick="saveFillOrder()">Save Fill Order</button>
+              </div>
+              <label class="row" style="margin-bottom:14px;cursor:pointer">
+                <input type="checkbox" id="onlyReadyChk" />
+                <span>Only allot ready rooms (<code>Cleaning = Yes</code> AND <code>Lock Put = Yes</code>)</span>
+              </label>
+              <div id="fillOrderMsg" style="display:none"></div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px">
+                <div>
+                  <h3 class="tf-subhead" style="margin-top:0">Boys Fill Order</h3>
+                  <div id="boysOrderList"></div>
+                  <div class="row" style="margin-top:8px;flex-wrap:wrap">
+                    <select id="boysHostelSelect" onchange="if(this.value){document.getElementById('boysAddInput').value=this.value;}">
+                      <option value="">-- Select Boys Hostel --</option>
+                    </select>
+                    <input id="boysAddInput" placeholder="Or type hostel name" />
+                    <button class="secondary sm" type="button" onclick="addFillHostel('Boys')">Add</button>
+                  </div>
+                </div>
+                <div>
+                  <h3 class="tf-subhead" style="margin-top:0">Girls Fill Order</h3>
+                  <div id="girlsOrderList"></div>
+                  <div class="row" style="margin-top:8px;flex-wrap:wrap">
+                    <select id="girlsHostelSelect" onchange="if(this.value){document.getElementById('girlsAddInput').value=this.value;}">
+                      <option value="">-- Select Girls Hostel --</option>
+                    </select>
+                    <input id="girlsAddInput" placeholder="Or type hostel name" />
+                    <button class="secondary sm" type="button" onclick="addFillHostel('Girls')">Add</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="tf-subpanel">
+              <div class="tf-section-head">
+                <div>
+                  <h2 class="tf-heading">Rooms &amp; Passwords</h2>
+                  <div class="muted">Check room passwords, capacity, cleaning &amp; lock status before allotment.</div>
+                </div>
+                <button class="secondary sm" type="button" onclick="loadRoomsDirectory()">Refresh Rooms</button>
+              </div>
+              <div class="search-box" style="margin-bottom:12px">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input id="roomDirSearch" placeholder="Filter by hostel, room number, Boys/Girls, or password..." oninput="renderRoomsDirectory()" />
+              </div>
+              <div id="roomsDirBody" class="muted">Loading rooms…</div>
             </div>
           </div>
-          <div>
-            <h3 style="margin-top:0">Girls Fill Order</h3>
-            <div id="girlsOrderList"></div>
-            <div class="row" style="margin-top:8px">
-              <select id="girlsHostelSelect"
-                onchange="if(this.value){document.getElementById('girlsAddInput').value=this.value;}">
-                <option value="">-- Select Girls Hostel --</option>
-              </select>
-              <input id="girlsAddInput" placeholder="Or type hostel name" />
-              <button class="secondary sm" onclick="addFillHostel('Girls')">Add</button>
-            </div>
-          </div>
+        </section>
+
+        <div class="sci-fi-hashes" aria-hidden="true">
+          <div class="sci-fi-hash-group left"><span></span><span></span><span></span><span></span><span></span></div>
+          <div class="sci-fi-hash-group right"><span></span><span></span><span></span><span></span><span></span></div>
         </div>
       </div>
+    </main>
+  </div>
 
-      <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap">
-          <div>
-            <b>Rooms &amp; Passwords (from DB / Google Sheet)</b>
-            <div class="muted">Check room passwords, capacity, cleaning &amp; lock status before allotment.</div>
-          </div>
-          <button class="secondary sm" onclick="loadRoomsDirectory()">Refresh Rooms</button>
-        </div>
-        <div class="row" style="margin-bottom:10px">
-          <input id="roomDirSearch" placeholder="Filter by hostel, room number, Boys/Girls, or password..."
-            oninput="renderRoomsDirectory()" />
-        </div>
-        <div id="roomsDirBody" class="muted">Loading rooms…</div>
-      </div>
-    </div>
-  </main>
-
-  <div id="editModal" class="modal-backdrop">
+  <!-- CHANGE ROOMS MODAL -->
+  <div id="editModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editModalTitle">
     <div class="modal-box">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <h2 style="margin:0;font-size:18px">Change Allotted Rooms</h2>
-        <button class="secondary sm" onclick="closeEditModal()">Close</button>
+      <div class="tf-section-head" style="margin-bottom:8px">
+        <h2 id="editModalTitle" class="tf-heading" style="font-size:20px">Change Allotted Rooms</h2>
+        <button class="secondary sm" type="button" onclick="closeEditModal()">Close</button>
       </div>
       <div id="editSummary" class="muted" style="margin-bottom:10px"></div>
-      <div id="editNeedBanner" class="banner warn" style="font-size:14px"></div>
+      <div id="editNeedBanner" class="banner warn"></div>
       <div class="row" style="justify-content:space-between;margin-bottom:6px">
-        <b style="font-size:13px">Selected Rooms</b>
+        <b style="font-size:13px;text-transform:uppercase;color:var(--text-secondary)">Selected Rooms</b>
         <button class="secondary sm" type="button" onclick="clearAllAssignments()">Clear All</button>
       </div>
       <div id="editAssignments" style="margin-bottom:12px"></div>
-      <div class="stack" style="gap:8px;margin-bottom:10px">
-        <div class="row">
-          <select id="editHostelSelect" onchange="renderEditRoomOptions()"></select>
-          <select id="editRoomSelect" onchange="syncEditDefaultBeds()"></select>
+      <div class="stack" style="gap:8px;margin-bottom:12px">
+        <div class="row" style="flex-wrap:wrap">
+          <select id="editHostelSelect" aria-label="Select Hostel" onchange="renderEditRoomOptions()"></select>
+          <select id="editRoomSelect" aria-label="Select Room" onchange="syncEditDefaultBeds()"></select>
         </div>
-        <div class="row">
-          <input id="editRoomBeds" type="number" min="1" max="5" value="1" style="max-width:85px" />
+        <div class="row" style="flex-wrap:wrap">
+          <input id="editRoomBeds" type="number" min="1" max="5" value="1" aria-label="Beds count" style="max-width:85px" />
           <button class="secondary sm" type="button" onclick="addRoomAssignment()">+ Add Room</button>
           <button class="secondary sm" type="button" onclick="replaceWithSelectedRoom()">Move Here (Replace)</button>
         </div>
       </div>
       <div style="margin-bottom:12px">
-        <input id="editNote" placeholder="Optional note (e.g. shifted on request)" style="width:100%" />
+        <input id="editNote" placeholder="Optional note (e.g. shifted on request)" />
       </div>
       <div id="editError" class="banner err" style="display:none"></div>
       <div class="row" style="justify-content:flex-end">
-        <button class="secondary" onclick="closeEditModal()">Cancel</button>
-        <button id="saveRoomsBtn" onclick="saveRoomChanges()">Save Changes</button>
+        <button class="secondary" type="button" onclick="closeEditModal()">Cancel</button>
+        <button id="saveRoomsBtn" type="button" onclick="saveRoomChanges()">Save Changes</button>
       </div>
     </div>
   </div>
@@ -394,28 +251,28 @@
   <script>
     let scanner, busy = false;
 
-    function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
 
     async function fetchJson(url, opts) {
       const res = await fetch(url, opts);
+      if (res.status === 401) { window.location.href = "/desk/login"; throw new Error("Unauthorized"); }
       const text = await res.text();
       try {
         return JSON.parse(text);
       } catch (e) {
-        return {
-          ok: false,
-          error: `Server returned HTTP ${res.status} (redeploying or busy). Please click Refresh in a few seconds.`,
-        };
+        return { ok: false, error: `Server answered HTTP ${res.status} with non-JSON reply.` };
       }
     }
 
     function startScanner() {
       scanner = new Html5Qrcode("reader");
       scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: 240 },
-        text => submitId(text), () => { }
+        text => submitId(text), () => {}
       ).catch(() => {
         document.getElementById("reader").innerHTML =
-          '<p class="muted">Camera not available here – use the box below.</p>';
+          '<p class="muted" style="text-align:center;padding:18px">Camera not available here – use the Payment ID box below.</p>';
       });
     }
 
@@ -423,26 +280,14 @@
       id = (id || "").trim();
       if (!id || busy) return;
       busy = true;
-      try { if (scanner && scanner.isScanning) await scanner.pause(true); } catch (e) { }
+      try { if (scanner && scanner.isScanning) await scanner.pause(true); } catch (e) {}
       let data;
       try {
-        const res = await fetch("/api/scan", {
+        data = await fetchJson("/api/scan", {
           method: "POST",
-          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ payment_id: id })
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ payment_id: id })
         });
-        // Read as text first: a static host or a crashed server can answer with an
-        // empty body, and res.json() then fails with a confusing SyntaxError.
-        const text = await res.text();
-        try {
-          data = JSON.parse(text);
-        } catch (e) {
-          data = {
-            ok: false, error: text.trim()
-              ? `Server answered HTTP ${res.status} with a non-JSON reply.`
-              : `Server answered HTTP ${res.status} with an empty reply - the /api/scan ` +
-              `backend is not running at this address. Open the page from python app.py.`
-          };
-        }
       } catch (e) {
         data = { ok: false, error: "Cannot reach server: " + e };
       }
@@ -453,45 +298,40 @@
     function show(id, d) {
       const b = d.booking;
       let html = "";
-      if (d.ok) html += `<div class="banner ok">✅ Rooms allotted</div>`;
-      else if (d.locked) html += `<div class="banner warn">🔒 ${esc(d.error)}</div>`;
-      else if (d.already) html += `<div class="banner warn">⚠️ ${esc(d.error)}</div>`;
-      else html += `<div class="banner err">❌ ${esc(d.error)}</div>`;
+      if (d.ok) html += `<div class="banner ok">Rooms allotted successfully</div>`;
+      else if (d.locked) html += `<div class="banner warn">${esc(d.error)}</div>`;
+      else if (d.already) html += `<div class="banner warn">${esc(d.error)}</div>`;
+      else html += `<div class="banner err">${esc(d.error)}</div>`;
 
       if (b) {
         const mergedCount = (b.merged_members || []).length;
         const totalPeople = (b.males || 0) + (b.females || 0);
-        const groupNote = mergedCount
-          ? ` · Group of ${totalPeople} (${1 + mergedCount} bookings merged)`
-          : "";
-        html += `<div class="big">${esc(b.payment_id)}</div>
-             <div class="muted">${esc(b.name)}${b.team ? " · " + esc(b.team) : ""} ·
-             ${b.males} male, ${b.females} female${groupNote}</div>`;
+        const groupNote = mergedCount ? ` · Group of ${totalPeople} (${1 + mergedCount} bookings merged)` : "";
+        html += `<div class="group-name mono">${esc(b.payment_id)}</div>
+                 <div class="muted">${esc(b.name)}${b.team ? " · " + esc(b.team) : ""} · ${b.males} male, ${b.females} female${groupNote}</div>`;
         if (mergedCount) {
-          const mList = b.merged_members
-            .map(m => `${esc(m.payment_id)} (${esc(m.name)}: ${m.males}M/${m.females}F)`)
-            .join(", ");
+          const mList = b.merged_members.map(m => `${esc(m.payment_id)} (${esc(m.name)}: ${m.males}M/${m.females}F)`).join(", ");
           html += `<div class="muted" style="margin-top:4px">Merged QRs: ${mList}</div>`;
         }
       }
       if (d.members && d.members.length) {
-        html += `<h3>Where each member stays</h3><table>
-             <tr><th>Member</th><th>Hostel</th><th>Room</th><th>Password</th></tr>`;
+        html += `<h3 class="tf-subhead">Where each member stays</h3><div class="table-scroll"><table>
+                 <thead><tr><th>Member</th><th>Hostel</th><th>Room</th><th>Password</th></tr></thead><tbody>`;
         for (const m of d.members)
           html += `<tr><td>${esc(m.member)}</td><td>${esc(m.hostel)}</td>
-               <td class="big">${esc(m.room)}</td><td>${esc(m.password)}</td></tr>`;
-        html += `</table>`;
+                   <td><b>${esc(m.room)}</b></td><td class="mono">${esc(m.password || "—")}</td></tr>`;
+        html += `</tbody></table></div>`;
       }
       if (d.rooms && d.rooms.length) {
-        html += `<h3>Who is in these rooms</h3><table>
-             <tr><th>Room</th><th>Password</th><th>Beds used</th><th>Occupants</th></tr>`;
+        html += `<h3 class="tf-subhead">Who is in these rooms</h3><div class="table-scroll"><table>
+                 <thead><tr><th>Room</th><th>Beds used</th><th>Occupants</th></tr></thead><tbody>`;
         for (const r of d.rooms) {
           const occ = (r.occupants || []).map(o =>
-            `<div class="${o.payment_id === b.payment_id ? 'me' : ''}">${esc(o.payment_id)} × ${o.beds}
-         <span class="muted">${esc(o.name || "")}${o.team ? " · " + esc(o.team) : ""}</span></div>`).join("");
-          html += `<tr><td>${esc(r.hostel)} – ${esc(r.room)}</td><td><b>${esc(r.password || "—")}</b></td><td>${r.members.length}/${r.cap}</td><td>${occ}</td></tr>`;
+            `<div class="${o.payment_id === b.payment_id ? 'me' : ''}"><span class="mono">${esc(o.payment_id)}</span> × ${o.beds}
+             <span class="muted">${esc(o.name || "")}${o.team ? " · " + esc(o.team) : ""}</span></div>`).join("");
+          html += `<tr><td>${esc(r.hostel)} – ${esc(r.room)}</td><td>${r.members.length}/${r.cap}</td><td>${occ}</td></tr>`;
         }
-        html += `</table>`;
+        html += `</tbody></table></div>`;
       }
       document.getElementById("result").innerHTML = html;
       document.getElementById("resultCard").style.display = "block";
@@ -501,7 +341,7 @@
       document.getElementById("resultCard").style.display = "none";
       document.getElementById("pid").value = "";
       busy = false;
-      try { if (scanner) scanner.resume(); } catch (e) { }
+      try { if (scanner) scanner.resume(); } catch (e) {}
       document.getElementById("pid").focus();
     }
 
@@ -511,107 +351,109 @@
         if (!res.ok) return;
         const s = await res.json();
         if (!s.Boys || !s.Girls) return;
-        document.getElementById("stats").textContent =
-          `Free beds – Boys: ${s.Boys.free_beds}/${s.Boys.total_beds} · Girls: ${s.Girls.free_beds}/${s.Girls.total_beds}`;
-      } catch (e) { }
+        document.getElementById("stats").innerHTML =
+          `<div>Free beds – <span class="boys-val">Boys: ${s.Boys.free_beds}/${s.Boys.total_beds}</span></div>` +
+          `<div><span class="girls-val">Girls: ${s.Girls.free_beds}/${s.Girls.total_beds}</span></div>`;
+      } catch (e) {}
     }
 
-setInterval(() => {
-  if (document.hidden) return;
-  loadStats();
-  const logsVisible = document.getElementById("logsView").style.display !== "none";
-  const modalOpen = document.getElementById("editModal").classList.contains("open");
-  if (logsVisible && !modalOpen) {
-    fetch("/api/allotments")
-      .then(r => r.ok ? r.json() : null)
-      .then(d => {
-        if (d && d.ok) {
-          allotmentsCache = d.allotments || [];
-          renderLogs();
-        }
-      })
-      .catch(() => {});
-  }
-  const hostelsVisible = document.getElementById("hostelsView").style.display !== "none";
-  if (hostelsVisible) {
-    loadHostelsSummary(true);
-  }
-}, 5000);
+    setInterval(() => {
+      if (document.hidden) return;
+      loadStats();
+      const logsVisible = document.getElementById("logsView").style.display !== "none";
+      const modalOpen = document.getElementById("editModal").classList.contains("open");
+      if (logsVisible && !modalOpen) {
+        fetch("/api/allotments")
+          .then(r => r.ok ? r.json() : null)
+          .then(d => {
+            if (d && d.ok) {
+              allotmentsCache = d.allotments || [];
+              renderLogs();
+            }
+          })
+          .catch(() => {});
+      }
+      if (document.getElementById("hostelsView").style.display !== "none") {
+        loadHostelsSummary(true);
+      }
+    }, 5000);
 
     let allotmentsCache = [];
     let roomsCache = [];
     let editingAllotment = null;
     let editingAssignments = [];
 
-async function loadHostelsSummary(silent = false) {
-  const box = document.getElementById("hostelsBody");
-  if (!silent) box.innerHTML = '<span class="muted">Loading hostel summary…</span>';
-  try {
-    const res = await fetch("/api/hostels/summary");
-    const d = await res.json();
-    if (!d.ok) {
-      if (!silent) box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load.")}</div>`;
-      return;
-    }
-    let html = "";
-    for (const gender of ["Boys", "Girls"]) {
-      const list = (d.hostels && d.hostels[gender]) || [];
-      html += `<h3 style="margin-top:${gender === "Girls" ? "18px" : "4px"}">${gender} Hostels</h3>`;
-      if (!list.length) {
-        html += `<p class="muted">No ${gender.toLowerCase()} rooms found.</p>`;
-        continue;
+    async function loadHostelsSummary(silent = false) {
+      const box = document.getElementById("hostelsBody");
+      if (!silent) box.innerHTML = '<span class="muted">Loading hostel summary…</span>';
+      try {
+        const d = await fetchJson("/api/hostels/summary");
+        if (!d.ok) {
+          if (!silent) box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load.")}</div>`;
+          return;
+        }
+        let html = "";
+        for (const gender of ["Boys", "Girls"]) {
+          const list = (d.hostels && d.hostels[gender]) || [];
+          html += `<h3 class="tf-subhead">${gender} Hostels</h3>`;
+          if (!list.length) {
+            html += `<p class="muted">No ${gender.toLowerCase()} rooms found.</p>`;
+            continue;
+          }
+          html += `<div class="table-scroll"><table>
+            <thead><tr>
+              <th>Fill #</th>
+              <th>Hostel</th>
+              <th>Status</th>
+              <th>Empty Rooms</th>
+              <th>Partial</th>
+              <th>Full</th>
+              <th>Free Beds</th>
+            </tr></thead><tbody>`;
+          for (const h of list) {
+            const pct = h.total_beds ? Math.round((h.free_beds / h.total_beds) * 100) : 0;
+            const st = h.free_beds === 0
+              ? '<span class="status-pill status-full">Full</span>'
+              : (h.empty_rooms > 0 ? '<span class="status-pill status-avail">Available</span>' : '<span class="status-pill status-partial">Partial</span>');
+            html += `<tr>
+              <td><b>#${h.fill_rank}</b></td>
+              <td><b>${esc(h.hostel)}</b><div class="muted">${h.total_rooms} rooms total</div></td>
+              <td>${st}</td>
+              <td><span class="room-pill">${h.empty_rooms} empty</span></td>
+              <td>${h.partial_rooms}</td>
+              <td class="muted">${h.full_rooms}</td>
+              <td><b>${h.free_beds}</b> / ${h.total_beds} <span class="muted">(${pct}%)</span></td>
+            </tr>`;
+          }
+          html += `</tbody></table></div>`;
+        }
+        box.innerHTML = html;
+      } catch (e) {
+        if (!silent) box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
       }
-      html += `<table>
-        <tr>
-          <th>Fill #</th>
-          <th>Hostel</th>
-          <th>Empty Rooms</th>
-          <th>Partial</th>
-          <th>Full</th>
-          <th>Free Beds</th>
-        </tr>`;
-      for (const h of list) {
-        const pct = h.total_beds ? Math.round((h.free_beds / h.total_beds) * 100) : 0;
-        html += `<tr>
-          <td><b>#${h.fill_rank}</b></td>
-          <td><b>${esc(h.hostel)}</b><div class="muted">${h.total_rooms} rooms total</div></td>
-          <td><span class="room-pill">${h.empty_rooms} empty</span></td>
-          <td>${h.partial_rooms}</td>
-          <td class="muted">${h.full_rooms}</td>
-          <td><b>${h.free_beds}</b> / ${h.total_beds} <span class="muted">(${pct}%)</span></td>
-        </tr>`;
-      }
-      html += `</table>`;
     }
-    box.innerHTML = html;
-  } catch (e) {
-    if (!silent) box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
-  }
-}
 
-function switchTab(tab) {
-  document.getElementById("logsView").style.display = tab === "logs" ? "block" : "none";
-  document.getElementById("hostelsView").style.display = tab === "hostels" ? "block" : "none";
-  document.getElementById("sheetView").style.display = tab === "sheet" ? "block" : "none";
-  document.getElementById("scanView").style.display = tab === "scan" ? "block" : "none";
-  document.getElementById("settingsView").style.display = tab === "settings" ? "block" : "none";
-  document.getElementById("tabLogsBtn").classList.toggle("active", tab === "logs");
-  document.getElementById("tabHostelsBtn").classList.toggle("active", tab === "hostels");
-  document.getElementById("tabSheetBtn").classList.toggle("active", tab === "sheet");
-  document.getElementById("tabScanBtn").classList.toggle("active", tab === "scan");
-  document.getElementById("tabSettingsBtn").classList.toggle("active", tab === "settings");
-
-  if (tab === "scan") {
-    if (!scanner) startScanner();
-    else { try { scanner.resume(); } catch (e) {} }
-  } else {
-    try { if (scanner && scanner.isScanning) scanner.pause(true); } catch (e) {}
-    if (tab === "logs") loadAllotments();
-    if (tab === "hostels") loadHostelsSummary();
-    if (tab === "sheet") loadSheetView();
-    if (tab === "settings") { loadFillOrder(); loadRoomsDirectory(); }
-  }
-}
+    function switchTab(tab) {
+      const tabs = ["logs", "hostels", "sheet", "scan", "settings"];
+      const map = { logs: ["logsView", "tabLogsBtn"], hostels: ["hostelsView", "tabHostelsBtn"], sheet: ["sheetView", "tabSheetBtn"], scan: ["scanView", "tabScanBtn"], settings: ["settingsView", "tabSettingsBtn"] };
+      for (const t of tabs) {
+        const [vid, bid] = map[t];
+        document.getElementById(vid).style.display = tab === t ? "block" : "none";
+        const btn = document.getElementById(bid);
+        btn.classList.toggle("active", tab === t);
+        btn.setAttribute("aria-selected", tab === t ? "true" : "false");
+      }
+      if (tab === "scan") {
+        if (!scanner) startScanner();
+        else { try { scanner.resume(); } catch (e) {} }
+      } else {
+        try { if (scanner && scanner.isScanning) scanner.pause(true); } catch (e) {}
+        if (tab === "logs") loadAllotments();
+        if (tab === "hostels") loadHostelsSummary();
+        if (tab === "sheet") loadSheetView();
+        if (tab === "settings") { loadFillOrder(); loadRoomsDirectory(); }
+      }
+    }
 
     let sheetLoaded = false;
     async function loadSheetView() {
@@ -619,17 +461,16 @@ function switchTab(tab) {
       const wrap = document.getElementById("sheetEmbedWrap");
       const link = document.getElementById("openSheetLink");
       try {
-        const res = await fetch("/api/sheet-info");
-        const d = await res.json();
+        const d = await fetchJson("/api/sheet-info");
         if (!d.sheet_id) {
           wrap.innerHTML = '<div class="banner warn">GOOGLE_SHEET_ID is not configured on the server.</div>';
           return;
         }
         sheetLoaded = true;
         link.href = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(d.sheet_id)}/edit`;
-        link.style.display = "inline-block";
+        link.style.display = "inline-flex";
         wrap.innerHTML = `<iframe src="https://docs.google.com/spreadsheets/d/${encodeURIComponent(d.sheet_id)}/preview"
-      style="width:100%;height:70vh;border:1px solid #ddd;border-radius:8px;background:#fff"></iframe>`;
+          style="width:100%;height:68vh;border:1px solid var(--border-default);border-radius:4px;background:#fff"></iframe>`;
       } catch (e) {
         wrap.innerHTML = `<div class="banner err">Failed to load sheet info: ${esc(e)}</div>`;
       }
@@ -641,8 +482,7 @@ function switchTab(tab) {
       msg.className = "muted";
       msg.textContent = "Resetting all allotments to 0...";
       try {
-        const res = await fetch("/api/reset", { method: "POST" });
-        const d = await res.json();
+        const d = await fetchJson("/api/reset", { method: "POST" });
         if (!d.ok) {
           msg.className = "banner err";
           msg.textContent = d.error || "Reset failed.";
@@ -681,20 +521,26 @@ function switchTab(tab) {
       }
     }
 
-    async function loadAllotments(silent = false) {
+    async function loadAllotments() {
       const box = document.getElementById("logsBody");
-      if (!silent) box.innerHTML = '<span class="muted">Loading allotted groups…</span>';
+      if (!allotmentsCache.length) box.innerHTML = '<span class="muted">Loading allotted groups…</span>';
       try {
         const d = await fetchJson("/api/allotments");
         if (!d.ok) {
-          if (!silent) box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load logs.")}</div>`;
+          box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load logs.")}</div>`;
           return;
         }
         allotmentsCache = d.allotments || [];
         renderLogs();
       } catch (e) {
-        if (!silent) box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
+        box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
       }
+    }
+
+    function formatTimeParts(ts) {
+      if (!ts) return { date: "—", time: "" };
+      const d = new Date(ts);
+      return { date: d.toLocaleDateString() + ",", time: d.toLocaleTimeString() };
     }
 
     function renderLogs() {
@@ -710,14 +556,18 @@ function switchTab(tab) {
         box.innerHTML = `<p class="muted">${allotmentsCache.length ? "No matching allotted groups." : "No rooms have been allotted yet."}</p>`;
         return;
       }
-      let html = `<table>
-    <tr>
-      <th>Group &amp; Email</th>
-      <th>People</th>
-      <th>Allotted Rooms</th>
-      <th>Time</th>
-      <th></th>
-    </tr>`;
+
+      let desktopHtml = `<div class="desktop-logs-table table-scroll"><table>
+        <thead><tr>
+          <th>Group &amp; Email</th>
+          <th>People</th>
+          <th>Allotted Rooms</th>
+          <th>Time</th>
+          <th></th>
+        </tr></thead><tbody>`;
+
+      let mobileHtml = `<div class="mobile-logs-list">`;
+
       for (const a of list) {
         const pills = (a.rooms || []).map(r =>
           `<span class="room-pill">${esc(r.hostel)} – ${esc(r.room)} (${r.mine} ${r.mine === 1 ? "bed" : "beds"}${r.password ? ` · pw: ${esc(r.password)}` : ""})</span>`
@@ -725,24 +575,43 @@ function switchTab(tab) {
         const mergedText = (a.merged_members || []).length
           ? `<div class="muted">+ ${a.merged_members.length} merged: ${a.merged_members.map(m => esc(m.name)).join(", ")}</div>`
           : "";
-        const ts = a.updated_at || a.allotted_at;
-        const timeStr = ts ? new Date(ts).toLocaleString() : "—";
-        html += `<tr>
-      <td>
-        <b>${esc(a.group_name)}</b>
-        <div class="muted">${esc(a.leader_name)} · ${esc(a.email || "no email")}</div>
-        <div class="muted"><code>${esc(a.payment_id)}</code></div>
-        ${mergedText}
-        ${a.note ? `<div class="muted">Note: ${esc(a.note)}</div>` : ""}
-      </td>
-      <td><b>${a.total_people}</b><div class="muted">${a.males}M / ${a.females}F</div></td>
-      <td>${pills}</td>
-      <td class="muted">${esc(timeStr)}</td>
-      <td><button class="secondary sm" onclick="openEditModal('${esc(a.payment_id)}')">Change Rooms</button></td>
-    </tr>`;
+        const tp = formatTimeParts(a.updated_at || a.allotted_at);
+
+        desktopHtml += `<tr>
+          <td>
+            <div class="group-name">${esc(a.group_name)}</div>
+            <div class="muted">${esc(a.leader_name)} · ${esc(a.email || "no email")}</div>
+            <div class="mono">${esc(a.payment_id)}</div>
+            ${mergedText}
+            ${a.note ? `<div class="muted">Note: ${esc(a.note)}</div>` : ""}
+          </td>
+          <td>
+            <div class="people-total">${a.total_people}</div>
+            <div class="people-split">${a.males}M /<br />${a.females}F</div>
+          </td>
+          <td><div class="room-stack">${pills}</div></td>
+          <td class="muted">${esc(tp.date)}<br />${esc(tp.time)}</td>
+          <td style="text-align:right"><button class="sm" type="button" onclick="openEditModal('${esc(a.payment_id)}')">Change<br />Rooms</button></td>
+        </tr>`;
+
+        mobileHtml += `<div class="mobile-log-card">
+          <div class="group-name">${esc(a.group_name)}</div>
+          <div class="muted">${esc(a.leader_name)} · ${esc(a.email || "no email")}</div>
+          <div class="mono" style="margin-bottom:6px">${esc(a.payment_id)}</div>
+          ${mergedText}
+          <div class="muted" style="margin-bottom:6px"><b>People: ${a.total_people}</b> · Boys: ${a.males} | Girls: ${a.females}</div>
+          <div class="room-stack">${pills}</div>
+          ${a.note ? `<div class="muted" style="margin-bottom:6px">Note: ${esc(a.note)}</div>` : ""}
+          <div class="row" style="justify-content:space-between;margin-top:8px">
+            <span class="muted">${esc(tp.date)} ${esc(tp.time)}</span>
+            <button class="sm" type="button" onclick="openEditModal('${esc(a.payment_id)}')">Change Rooms</button>
+          </div>
+        </div>`;
       }
-      html += `</table>`;
-      box.innerHTML = html;
+
+      desktopHtml += `</tbody></table></div>`;
+      mobileHtml += `</div>`;
+      box.innerHTML = desktopHtml + mobileHtml;
     }
 
     async function openEditModal(pid) {
@@ -750,15 +619,13 @@ function switchTab(tab) {
       if (!item) return;
       editingAllotment = item;
       editingAssignments = (item.rooms || []).map(r => ({
-        hostel: r.hostel,
-        room: r.room,
-        type: r.type,
-        beds: r.mine,
+        hostel: r.hostel, room: r.room, type: r.type, beds: r.mine,
       }));
       document.getElementById("editNote").value = item.note || "";
       document.getElementById("editError").style.display = "none";
       document.getElementById("editSummary").innerHTML =
         `<b>${esc(item.group_name)}</b> (${esc(item.email || item.payment_id)}) · Need <b>${item.males} Boys</b>, <b>${item.females} Girls</b>`;
+      document.getElementById("editHostelSelect").innerHTML = '<option value="">Loading...</option>';
       document.getElementById("editRoomSelect").innerHTML = '<option value="">Loading rooms...</option>';
       document.getElementById("editModal").classList.add("open");
 
@@ -786,30 +653,23 @@ function switchTab(tab) {
 
     function renderEditState() {
       if (!editingAllotment) return;
-      // Compute effective free beds per room (adding back beds currently held by this group)
       const heldMap = {};
-      for (const r of (editingAllotment.rooms || [])) {
-        heldMap[`${r.hostel}::${r.room}`] = r.mine;
-      }
+      for (const r of (editingAllotment.rooms || [])) heldMap[`${r.hostel}::${r.room}`] = r.mine;
       const assignedMap = {};
-      for (const a of editingAssignments) {
-        assignedMap[`${a.hostel}::${a.room}`] = (assignedMap[`${a.hostel}::${a.room}`] || 0) + a.beds;
-      }
+      for (const a of editingAssignments) assignedMap[`${a.hostel}::${a.room}`] = (assignedMap[`${a.hostel}::${a.room}`] || 0) + a.beds;
 
       let boys = 0, girls = 0;
       let listHtml = "";
       editingAssignments.forEach((a, idx) => {
         if (a.type === "Boys") boys += a.beds;
         else girls += a.beds;
-        listHtml += `<div class="row" style="margin-bottom:6px;padding:6px 8px;background:#f4f5f7;border-radius:6px">
-      <div style="flex:1"><b>${esc(a.hostel)} – Room ${esc(a.room)}</b> <span class="muted">(${esc(a.type)})</span></div>
-      <input type="number" min="1" max="5" value="${a.beds}" style="max-width:70px"
-             onchange="updateAssignmentBeds(${idx}, this.value)" />
-      <button class="danger sm" onclick="removeRoomAssignment(${idx})">Remove</button>
-    </div>`;
+        listHtml += `<div class="fill-item">
+          <div style="flex:1"><b>${esc(a.hostel)} – Room ${esc(a.room)}</b> <span class="muted">(${esc(a.type)})</span></div>
+          <input type="number" min="1" max="5" value="${a.beds}" style="max-width:72px" onchange="updateAssignmentBeds(${idx}, this.value)" />
+          <button class="danger sm" type="button" onclick="removeRoomAssignment(${idx})">Remove</button>
+        </div>`;
       });
-      document.getElementById("editAssignments").innerHTML =
-        listHtml || '<p class="muted">No rooms selected yet. Add rooms below.</p>';
+      document.getElementById("editAssignments").innerHTML = listHtml || '<p class="muted">No rooms selected yet. Add rooms below.</p>';
 
       const match = (boys === editingAllotment.males && girls === editingAllotment.females);
       const banner = document.getElementById("editNeedBanner");
@@ -881,10 +741,7 @@ function switchTab(tab) {
       document.getElementById("editRoomBeds").value = Math.min(effFree, rem);
     }
 
-    function clearAllAssignments() {
-      editingAssignments = [];
-      renderEditState();
-    }
+    function clearAllAssignments() { editingAssignments = []; renderEditState(); }
 
     function replaceWithSelectedRoom() {
       const key = document.getElementById("editRoomSelect").value;
@@ -895,23 +752,14 @@ function switchTab(tab) {
       if (!meta) return;
       const need = meta.type === "Boys" ? editingAllotment.males : editingAllotment.females;
       const held = ((editingAllotment.rooms || []).find(r => r.hostel === hostel && r.room === room)?.mine) || 0;
-      const effFree = meta.free + held;
-      const beds = Math.min(effFree, Math.max(1, need));
+      const beds = Math.min(meta.free + held, Math.max(1, need));
       editingAssignments = editingAssignments.filter(a => a.type !== meta.type);
       editingAssignments.push({ hostel, room, type: meta.type, beds });
       renderEditState();
     }
 
-    function updateAssignmentBeds(idx, val) {
-      const n = Math.max(1, parseInt(val, 10) || 1);
-      editingAssignments[idx].beds = n;
-      renderEditState();
-    }
-
-    function removeRoomAssignment(idx) {
-      editingAssignments.splice(idx, 1);
-      renderEditState();
-    }
+    function updateAssignmentBeds(idx, val) { editingAssignments[idx].beds = Math.max(1, parseInt(val, 10) || 1); renderEditState(); }
+    function removeRoomAssignment(idx) { editingAssignments.splice(idx, 1); renderEditState(); }
 
     function addRoomAssignment() {
       const key = document.getElementById("editRoomSelect").value;
@@ -934,7 +782,7 @@ function switchTab(tab) {
       const btn = document.getElementById("saveRoomsBtn");
       btn.disabled = true;
       try {
-        const res = await fetch(`/api/allotments/${encodeURIComponent(editingAllotment.payment_id)}/rooms`, {
+        const d = await fetchJson(`/api/allotments/${encodeURIComponent(editingAllotment.payment_id)}/rooms`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -942,7 +790,6 @@ function switchTab(tab) {
             note: document.getElementById("editNote").value.trim(),
           }),
         });
-        const d = await res.json();
         if (!d.ok) {
           errEl.textContent = d.error || "Failed to update rooms.";
           errEl.style.display = "block";
@@ -952,8 +799,7 @@ function switchTab(tab) {
         closeEditModal();
         await loadAllotments();
         await loadStats();
-        // Rooms freed by the move show as available straight away.
-        if (typeof loadRoomsDirectory === "function") await loadRoomsDirectory(true);
+        await loadRoomsDirectory(true);
       } catch (e) {
         errEl.textContent = "Cannot reach server: " + e;
         errEl.style.display = "block";
@@ -975,7 +821,7 @@ function switchTab(tab) {
         document.getElementById("onlyReadyChk").checked = !!d.only_ready_rooms;
         knownHostelsState = d.known_hostels || { Boys: [], Girls: [] };
         renderFillOrder();
-      } catch (e) { }
+      } catch (e) {}
     }
 
     function renderFillOrder() {
@@ -986,16 +832,15 @@ function switchTab(tab) {
           el.innerHTML = '<div class="muted">No hostels in fill order.</div>';
         } else {
           el.innerHTML = list.map((h, i) => `
-        <div class="row" style="margin-bottom:6px;padding:6px 8px;background:#f4f5f7;border-radius:6px">
-          <span style="min-width:22px;font-weight:700">${i + 1}.</span>
-          <span style="flex:1">${esc(h)}</span>
-          <button class="secondary sm" onclick="moveFillHostel('${gender}',${i},-1)" ${i === 0 ? "disabled" : ""}>↑</button>
-          <button class="secondary sm" onclick="moveFillHostel('${gender}',${i},1)" ${i === list.length - 1 ? "disabled" : ""}>↓</button>
-          <button class="danger sm" onclick="removeFillHostel('${gender}',${i})">×</button>
-        </div>
-      `).join("");
+            <div class="fill-item">
+              <span style="min-width:24px;font-weight:700;color:var(--accent-light)">${i + 1}.</span>
+              <span style="flex:1;font-weight:600">${esc(h)}</span>
+              <button class="secondary sm" type="button" onclick="moveFillHostel('${gender}',${i},-1)" ${i === 0 ? "disabled" : ""}>↑</button>
+              <button class="secondary sm" type="button" onclick="moveFillHostel('${gender}',${i},1)" ${i === list.length - 1 ? "disabled" : ""}>↓</button>
+              <button class="danger sm" type="button" onclick="removeFillHostel('${gender}',${i})">×</button>
+            </div>
+          `).join("");
         }
-
         const sel = document.getElementById(gender === "Boys" ? "boysHostelSelect" : "girlsHostelSelect");
         const allHostels = Array.from(new Set([...(knownHostelsState[gender] || []), ...list]));
         sel.innerHTML = `<option value="">-- Select ${gender} Hostel --</option>` +
@@ -1014,10 +859,7 @@ function switchTab(tab) {
       renderFillOrder();
     }
 
-    function removeFillHostel(gender, idx) {
-      fillOrderState[gender].splice(idx, 1);
-      renderFillOrder();
-    }
+    function removeFillHostel(gender, idx) { fillOrderState[gender].splice(idx, 1); renderFillOrder(); }
 
     function addFillHostel(gender) {
       const sel = document.getElementById(gender === "Boys" ? "boysHostelSelect" : "girlsHostelSelect");
@@ -1034,7 +876,7 @@ function switchTab(tab) {
       const msg = document.getElementById("fillOrderMsg");
       msg.style.display = "none";
       try {
-        const res = await fetch("/api/settings/fill-order", {
+        const d = await fetchJson("/api/settings/fill-order", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1042,9 +884,8 @@ function switchTab(tab) {
             only_ready_rooms: document.getElementById("onlyReadyChk").checked,
           }),
         });
-        const d = await res.json();
-        msg.className = `banner ${d.ok ? "ok" : "err"}`;
-        msg.textContent = d.ok ? "Fill order saved and active for all new allotments." : (d.error || "Failed to save.");
+        msg.className = "banner " + (d.ok ? "ok" : "err");
+        msg.textContent = d.ok ? "Fill order saved. All new allotments will use this order." : (d.error || "Save failed.");
         msg.style.display = "block";
         loadStats();
       } catch (e) {
@@ -1054,11 +895,11 @@ function switchTab(tab) {
       }
     }
 
-    async function loadRoomsDirectory(silent = false) {
+    async function loadRoomsDirectory(silent) {
       const box = document.getElementById("roomsDirBody");
       if (!silent) box.innerHTML = '<span class="muted">Loading rooms…</span>';
       try {
-        const d = await fetchJson("/api/rooms/available");
+        const d = await fetchJson("/api/rooms/available?include_unready=1");
         if (!d.ok) {
           if (!silent) box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load rooms.")}</div>`;
           return;
@@ -1075,46 +916,40 @@ function switchTab(tab) {
       const q = (document.getElementById("roomDirSearch").value || "").trim().toLowerCase();
       const list = roomsDirCache.filter(r => {
         if (!q) return true;
-        const hay = `${r.hostel} ${r.room} ${r.type} ${r.password || ""}`.toLowerCase();
-        return hay.includes(q);
+        return `${r.hostel} ${r.room} ${r.type} ${r.password || ""}`.toLowerCase().includes(q);
       });
       if (!list.length) {
-        box.innerHTML = '<p class="muted">No matching rooms found.</p>';
+        box.innerHTML = `<p class="muted">${roomsDirCache.length ? "No matching rooms." : "No rooms found."}</p>`;
         return;
       }
-      const rows = list.slice(0, 200).map(r => `<tr>
-    <td>${esc(r.hostel)}</td>
-    <td><b>${esc(r.room)}</b></td>
-    <td>${esc(r.type)}</td>
-    <td>${r.free}/${r.cap} free</td>
-    <td>${r.cleaning ? "Yes" : "No"}</td>
-    <td>${r.lock_put ? "Yes" : "No"}</td>
-    <td><b>${esc(r.password || "—")}</b></td>
-  </tr>`).join("");
-      const note = list.length > 200 ? `<div class="muted" style="margin-top:6px">Showing first 200 of ${list.length} rooms. Use search to filter.</div>` : "";
-      box.innerHTML = `<table>
-    <tr><th>Hostel</th><th>Room</th><th>Type</th><th>Beds</th><th>Cleaning</th><th>Lock Put</th><th>Password</th></tr>
-    ${rows}
-  </table>${note}`;
+      let html = `<div class="table-scroll"><table><thead><tr>
+        <th>Hostel &amp; Room</th><th>Type</th><th>Free / Cap</th><th>Password</th><th>Ready</th>
+      </tr></thead><tbody>`;
+      for (const r of list) {
+        const ready = (r.cleaning && r.lock_put)
+          ? '<span class="status-pill status-avail">Ready</span>'
+          : `<span class="status-pill status-partial">${r.cleaning ? "Clean" : "Dirty"} / ${r.lock_put ? "Locked" : "No Lock"}</span>`;
+        const freeCls = r.free === 0 ? "status-full" : (r.free === r.cap ? "status-avail" : "status-partial");
+        html += `<tr>
+          <td><b>${esc(r.hostel)} – ${esc(r.room)}</b></td>
+          <td>${esc(r.type)}</td>
+          <td><span class="status-pill ${freeCls}">${r.free} / ${r.cap}</span></td>
+          <td class="mono">${esc(r.password || "—")}</td>
+          <td>${ready}</td>
+        </tr>`;
+      }
+      html += `</tbody></table></div>`;
+      box.innerHTML = html;
     }
 
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape" && document.getElementById("editModal").classList.contains("open")) closeEditModal();
+    });
     document.getElementById("pid").addEventListener("keydown", e => {
       if (e.key === "Enter") submitId(e.target.value);
     });
     loadAllotments();
     loadStats();
-
-    // Auto-refresh DB & UI every 12s without reloading the page
-    setInterval(() => {
-      if (document.hidden || editingAllotment || busy) return;
-      loadStats();
-      if (document.getElementById("logsView").style.display !== "none") {
-        loadAllotments(true);
-      } else if (document.getElementById("settingsView").style.display !== "none") {
-        loadRoomsDirectory(true);
-      }
-    }, 12000);
   </script>
 </body>
-
 </html>

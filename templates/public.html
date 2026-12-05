@@ -1,124 +1,137 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>My Hostel Room – Techfest</title>
-<style>
-  * { box-sizing: border-box; }
-  body { font-family: system-ui, Arial, sans-serif; margin: 0; background: #f4f5f7; color: #1d1d1f; }
-  header { background: #12263f; color: #fff; padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; }
-  header h1 { font-size: 18px; margin: 0; }
-  main { max-width: 640px; margin: 0 auto; padding: 16px; }
-  .card { background: #fff; border-radius: 10px; padding: 18px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
-  .row { display: flex; gap: 8px; }
-  input { flex: 1; padding: 11px; font-size: 16px; border: 1px solid #ccc; border-radius: 6px; }
-  button { padding: 11px 18px; font-size: 16px; border: 0; border-radius: 6px; background: #12263f; color: #fff; cursor: pointer; }
-  button:disabled { opacity: .6; cursor: wait; }
-  .banner { padding: 12px 14px; border-radius: 8px; font-weight: 600; margin-bottom: 12px; }
-  .ok   { background: #e3f6e8; color: #116329; }
-  .err  { background: #fde8e8; color: #a11b1b; }
-  .warn { background: #fff4d6; color: #7a5200; }
-  table { width: 100%; border-collapse: collapse; font-size: 15px; margin-top: 8px; }
-  th, td { text-align: left; padding: 9px 6px; border-bottom: 1px solid #eee; }
-  th { font-size: 12px; text-transform: uppercase; color: #666; }
-  .big { font-size: 18px; font-weight: 700; }
-  .muted { color: #666; font-size: 13px; }
-  footer { text-align: center; padding: 12px; font-size: 12px; color: #888; }
-  footer a { color: #666; text-decoration: none; }
-</style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Techfest IIT Bombay · My Hostel Room</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Rajdhani:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/techfest.css" />
 </head>
 <body>
-<header>
-  <h1>Techfest Hospitality – Check Your Room</h1>
-</header>
-<main>
-  <div class="card">
-    <p style="margin-top:0">Enter your registered <b>Email</b> or <b>Payment ID</b> to view your allotted hostel, room number, and room password:</p>
-    <div class="row">
-      <input id="queryInput" placeholder="e.g. name@email.com or pay_test_0001" autocomplete="off" />
-      <button id="checkBtn" onclick="lookupRoom()">Check Room</button>
-    </div>
+  <div class="tf-bg-art" aria-hidden="true">
+    <svg class="tf-bg-lines" viewBox="0 0 1440 900" preserveAspectRatio="none">
+      <line x1="0" y1="780" x2="420" y2="540" stroke="#7C3AED" stroke-width="1" />
+      <line x1="1440" y1="760" x2="1040" y2="520" stroke="#719BFF" stroke-width="1" />
+    </svg>
   </div>
 
-  <div class="card" id="resultCard" style="display:none">
-    <div id="result"></div>
+  <div class="tf-app-shell">
+    <header class="tf-header">
+      <div class="tf-header-inner">
+        <a class="tf-brand" href="/">
+          <img src="/static/tf-logo.png" alt="Techfest IIT Bombay" class="tf-brand-logo" />
+          <div class="tf-brand-wordmark">
+            <span class="tf-brand-name">Techfest</span>
+            <span class="tf-brand-sub">IIT Bombay</span>
+          </div>
+        </a>
+        <div class="tf-header-right">
+          <a href="/desk" class="tf-btn secondary sm">Hospi Desk Login →</a>
+        </div>
+      </div>
+      <svg class="tf-header-divider" viewBox="0 0 1440 14" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M0 1H390L412 12H1028L1050 1H1440" fill="none" stroke="#49366E" stroke-width="1.5" />
+        <path d="M412 12H1028" fill="none" stroke="#A855F7" stroke-width="1.2" opacity="0.75" />
+      </svg>
+    </header>
+
+    <main class="tf-public-box">
+      <div class="sci-fi-frame-wrap">
+        <svg class="sci-fi-ornament-top" viewBox="0 0 96 18" aria-hidden="true">
+          <polygon points="48,1 57,9 48,17 39,9" fill="#23194A" stroke="#C9C2E3" stroke-width="1.2" />
+          <path d="M4 9H34M62 9H92" stroke="#B68AFF" stroke-width="1.2" />
+        </svg>
+        <section class="sci-fi-frame">
+          <h1 class="tf-heading" style="margin-bottom:6px">Check Your Hostel Room</h1>
+          <p class="muted" style="margin:0 0 14px">Enter your registered <b>Email</b> or <b>Payment ID</b> to view your allotted hostel, room number, and room password.</p>
+          <div class="row search-row">
+            <div class="search-box">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input id="queryInput" placeholder="e.g. name@email.com or pay_live_0001" autocomplete="off" />
+            </div>
+            <button id="checkBtn" type="button" onclick="lookupRoom()">Check Room</button>
+          </div>
+
+          <div id="resultCard" class="tf-subpanel" style="display:none;margin-top:16px;margin-bottom:0">
+            <div id="result"></div>
+          </div>
+        </section>
+      </div>
+    </main>
   </div>
-</main>
-<footer>
-  <a href="/desk">Hospi Desk Staff Login →</a>
-</footer>
 
-<script>
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, c => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  }[c]));
-}
-
-async function lookupRoom() {
-  const q = document.getElementById("queryInput").value.trim();
-  if (!q) return;
-  const btn = document.getElementById("checkBtn");
-  btn.disabled = true;
-  btn.textContent = "Checking...";
-  let d;
-  try {
-    const res = await fetch("/api/public/my-room", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: q }),
-    });
-    const text = await res.text();
-    try { d = JSON.parse(text); }
-    catch (e) { d = { ok: false, error: `Server error (HTTP ${res.status}). Please try again.` }; }
-  } catch (e) {
-    d = { ok: false, error: "Cannot reach server: " + e };
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Check Room";
-  }
-
-  let html = "";
-  if (!d.ok) {
-    html = `<div class="banner err">${esc(d.error || "Lookup failed.")}</div>`;
-  } else {
-    const b = d.booking;
-    if (d.allotted) {
-      html += `<div class="banner ok">Your room has been allotted</div>`;
-    } else {
-      html += `<div class="banner warn">Rooms not allotted yet. Please check in at the Hospi Desk.</div>`;
+  <script>
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
     }
 
-    html += `<div class="big">${esc(b.name)}${b.team ? " · " + esc(b.team) : ""}</div>
-             <div class="muted"><code>${esc(b.payment_id)}</code> · ${b.males} male, ${b.females} female</div>`;
-
-    if (b.locked && b.merged_into) {
-      html += `<div class="muted" style="margin-top:6px">Merged into group leader: <b>${esc(b.merged_into.name)}</b> (<code>${esc(b.merged_into.payment_id)}</code>)</div>`;
-    }
-
-    if (d.members && d.members.length) {
-      html += `<table>
-        <tr><th>Member</th><th>Hostel</th><th>Room</th><th>Room Password</th></tr>`;
-      for (const m of d.members) {
-        html += `<tr>
-          <td>${esc(m.member)}</td>
-          <td>${esc(m.hostel)}</td>
-          <td class="big">${esc(m.room)}</td>
-          <td><b>${esc(m.password || "—")}</b></td>
-        </tr>`;
+    async function lookupRoom() {
+      const q = document.getElementById("queryInput").value.trim();
+      if (!q) return;
+      const btn = document.getElementById("checkBtn");
+      btn.disabled = true;
+      btn.textContent = "Checking...";
+      let d;
+      try {
+        const res = await fetch("/api/public/my-room", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: q }),
+        });
+        const text = await res.text();
+        try { d = JSON.parse(text); }
+        catch (e) { d = { ok: false, error: `Server error (HTTP ${res.status}). Please try again.` }; }
+      } catch (e) {
+        d = { ok: false, error: "Cannot reach server: " + e };
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Check Room";
       }
-      html += `</table>`;
+
+      let html = "";
+      if (!d.ok) {
+        html = `<div class="banner err">${esc(d.error || "Lookup failed.")}</div>`;
+      } else {
+        const b = d.booking;
+        if (d.allotted) {
+          html += `<div class="banner ok">Your room has been allotted</div>`;
+        } else {
+          html += `<div class="banner warn">Rooms not allotted yet. Please check in at the Hospi Desk.</div>`;
+        }
+
+        html += `<div class="group-name">${esc(b.name)}${b.team ? " · " + esc(b.team) : ""}</div>
+                 <div class="muted"><span class="mono">${esc(b.payment_id)}</span> · ${b.males} male, ${b.females} female</div>`;
+
+        if (b.locked && b.merged_into) {
+          html += `<div class="muted" style="margin-top:6px">Merged into group leader: <b>${esc(b.merged_into.name)}</b> (<span class="mono">${esc(b.merged_into.payment_id)}</span>)</div>`;
+        }
+
+        if (d.members && d.members.length) {
+          html += `<div class="table-scroll" style="margin-top:12px"><table>
+            <thead><tr><th>Member</th><th>Hostel</th><th>Room</th><th>Room Password</th></tr></thead><tbody>`;
+          for (const m of d.members) {
+            html += `<tr>
+              <td>${esc(m.member)}</td>
+              <td>${esc(m.hostel)}</td>
+              <td><b>${esc(m.room)}</b></td>
+              <td class="mono">${esc(m.password || "—")}</td>
+            </tr>`;
+          }
+          html += `</tbody></table></div>`;
+        }
+      }
+
+      document.getElementById("result").innerHTML = html;
+      document.getElementById("resultCard").style.display = "block";
     }
-  }
 
-  document.getElementById("result").innerHTML = html;
-  document.getElementById("resultCard").style.display = "block";
-}
-
-document.getElementById("queryInput").addEventListener("keydown", e => {
-  if (e.key === "Enter") lookupRoom();
-});
-</script>
+    document.getElementById("queryInput").addEventListener("keydown", e => {
+      if (e.key === "Enter") lookupRoom();
+    });
+  </script>
 </body>
 </html>
