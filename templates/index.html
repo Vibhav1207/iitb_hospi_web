@@ -786,6 +786,21 @@
       if (!editingAllotment) return;
       const errEl = document.getElementById("editError");
       errEl.style.display = "none";
+
+      // Guard against selecting a new hostel/room in the dropdown without clicking "Move Here (Replace)" or "+ Add Room"
+      const origSig = (editingAllotment.rooms || [])
+        .map(r => `${r.hostel}::${r.room}:${r.mine}`).sort().join("|");
+      const currSig = editingAssignments
+        .map(a => `${a.hostel}::${a.room}:${a.beds}`).sort().join("|");
+      const origNote = (editingAllotment.note || "").trim();
+      const currNote = document.getElementById("editNote").value.trim();
+      const selKey = document.getElementById("editRoomSelect").value;
+      if (origSig === currSig && origNote === currNote && selKey && !editingAssignments.some(a => `${a.hostel}::${a.room}` === selKey)) {
+        errEl.textContent = "Click 'Move Here (Replace)' (or 'Remove' + '+ Add Room') to apply the selected room before clicking Save Changes.";
+        errEl.style.display = "block";
+        return;
+      }
+
       const btn = document.getElementById("saveRoomsBtn");
       btn.disabled = true;
       try {
