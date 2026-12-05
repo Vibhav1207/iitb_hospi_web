@@ -1395,6 +1395,38 @@ def manual_sync():
     return jsonify(ok=bool(result.get("synced")), **result), status_code
 
 
+@app.post("/api/reset")
+def reset_allotments():
+    """Clear all Allocations, allotment_logs, and Merged Into in DB and sync empty state to Sheets."""
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        lock_for_allotment(cur)
+        ensure_allotment_logs_table(cur)
+        cur.execute("DELETE FROM Allocations")
+        cur.execute("DELETE FROM public.allotment_logs")
+        cur.execute('UPDATE Registrations SET "Merged Into" = NULL WHERE "Merged Into" IS NOT NULL')
+        conn.commit()
+        if sheets_sync.is_configured():
+            sheets_sync.sync_all_to_sheet(conn)
+        return jsonify(ok=True, message="All allotments and group merges cleared to 0.")
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        app.logger.exception("reset_allotments failed")
+        return jsonify(ok=False, error=str(e)), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 @app.route("/api/sync/push", methods=["POST"])
 def manual_push():
     """Force a full DB -> Google Sheet overwrite (useful for initial Sheet population)."""
