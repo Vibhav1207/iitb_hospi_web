@@ -106,15 +106,28 @@ def _get_spreadsheet():
 
 def _get_or_create_tab(ss, title, headers):
     try:
-        ws = ss.worksheet(title)
+        return ss.worksheet(title)
     except gspread.WorksheetNotFound:
         ws = ss.add_worksheet(title=title, rows=1200, cols=len(headers))
         ws.update("A1", [headers])
         return ws
-    first_row = ws.row_values(1)
-    if not first_row:
-        ws.update("A1", [headers])
-    return ws
+
+
+def _rows_to_records(values):
+    """Convert raw 2D sheet values into a list of dicts keyed by stripped header."""
+    if not values or len(values) < 2:
+        return []
+    headers = [str(h).strip() for h in values[0]]
+    records = []
+    for row in values[1:]:
+        if not any(str(c).strip() for c in row):
+            continue
+        rec = {}
+        for i, h in enumerate(headers):
+            if h:
+                rec[h] = row[i] if i < len(row) else ""
+        records.append(rec)
+    return records
 
 
 def _looks_like_rooms_tab(headers):
@@ -132,22 +145,23 @@ def _forced_room_tabs():
     return [t.strip() for t in os.environ.get("ROOM_SHEET_TABS", "").split(",") if t.strip()]
 
 
-def _rooms_worksheets(ss):
-    """The tabs that hold room rows: fixed ROOM_SHEET_TABS, or every rooms-looking tab.
-
-    If any per-hostel tab exists (anything but the legacy 'Rooms' tab), the legacy
-    tab is ignored so an old copy cannot shadow the per-hostel tabs.
-    """
+def _rooms_worksheets(ss, all_ws=None):
+    """The tabs that hold room rows, using 1 batch_get for all row-1 headers."""
     forced = _forced_room_tabs()
     if forced:
         return [_get_or_create_tab(ss, title, ROOM_HEADERS) for title in forced]
 
+    worksheets = all_ws if all_ws is not None else ss.worksheets()
+    if not worksheets:
+        return []
+    ranges = [f"'{ws.title}'!1:1" for ws in worksheets]
+    res = ss.values_batch_get(ranges)
+    value_ranges = res.get("valueRanges", [])
+
     found = []
-    for ws in ss.worksheets():
-        try:
-            headers = ws.row_values(1)
-        except Exception:
-            continue
+    for ws, vr in zip(worksheets, value_ranges):
+        vals = vr.get("values", [])
+        headers = vals[0] if vals else []
         if _looks_like_rooms_tab(headers):
             found.append(ws)
     per_hostel = [ws for ws in found if str(ws.title).strip().lower() != "rooms"]
@@ -155,16 +169,18 @@ def _rooms_worksheets(ss):
 
 
 def read_room_records(ss):
-    """Room rows from the single 'Rooms' tab OR one tab per hostel (e.g. 'Hostel 16A').
+    """Room rows from the single 'Rooms' tab OR one tab per hostel, in 1 batch_get."""
+    room_ws = _rooms_worksheets(ss)
+    if not room_ws:
+        return []
+    ranges = [f"'{ws.title}'!A:Z" for ws in room_ws]
+    res = ss.values_batch_get(ranges)
+    value_ranges = res.get("valueRanges", [])
 
-    'Hostel Name' comes from its own column when present, otherwise from the tab
-    title, so a tab named 'Hostel 16A' only needs Room Number / Capacity columns.
-    """
     by_key = {}
-    for ws in _rooms_worksheets(ss):
+    for ws, vr in zip(room_ws, value_ranges):
         tab_name = str(ws.title).strip()
-        for rec in ws.get_all_records():
-            row = {str(k).strip(): v for k, v in rec.items()}
+        for row in _rows_to_records(vr.get("values", [])):
             hostel = str(row.get("Hostel Name") or row.get("Hostel") or "").strip()
             if not hostel and tab_name.lower() not in ("rooms", "room", "all rooms"):
                 hostel = tab_name
@@ -181,17 +197,11 @@ def _room_tab_titles(ss):
     forced = _forced_room_tabs()
     if forced:
         return forced
-    titles = []
-    for ws in ss.worksheets():
-        if str(ws.title).strip().lower() == "rooms":
-            continue
-        try:
-            headers = ws.row_values(1)
-        except Exception:
-            continue
-        if _looks_like_rooms_tab(headers):
-            titles.append(str(ws.title).strip())
-    return titles
+    return [
+        str(ws.title).strip()
+        for ws in _rooms_worksheets(ss)
+        if str(ws.title).strip().lower() != "rooms"
+    ]
 
 
 def _to_bool(val):
@@ -621,10 +631,13 @@ def sync_all_to_sheet(conn):
             for row in room_rows:
                 by_hostel.setdefault(str(row[0]).strip(), []).append(row)
             for title in room_tabs:
+                hrows = by_hostel.get(title, [])
+                if not hrows:
+                    continue
                 ws_hostel = _get_or_create_tab(ss, title, ROOM_HEADERS)
                 ws_hostel.clear()
                 ws_hostel.update(
-                    "A1", [ROOM_HEADERS] + by_hostel.get(title, []),
+                    "A1", [ROOM_HEADERS] + hrows,
                     value_input_option="USER_ENTERED",
                 )
         else:
@@ -666,12 +679,35 @@ def sync_all_from_sheet(conn):
 
     with _sheet_lock:
         ss = _get_spreadsheet()
-        reg_records = _get_or_create_tab(ss, "Registrations", REG_HEADERS).get_all_records()
-        room_records = read_room_records(ss)
-        if not room_records:
-            # First run on an empty sheet: create the tab so it can be filled in.
-            _get_or_create_tab(ss, "Rooms", ROOM_HEADERS)
-        alloc_records = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS).get_all_records()
+        all_ws = ss.worksheets()
+        ws_titles = {str(ws.title).strip(): ws for ws in all_ws}
+        if "Registrations" not in ws_titles:
+            _get_or_create_tab(ss, "Registrations", REG_HEADERS)
+        if ALLOC_TAB not in ws_titles:
+            _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
+        room_ws = _rooms_worksheets(ss, all_ws=all_ws)
+        if not room_ws:
+            room_ws = [_get_or_create_tab(ss, "Rooms", ROOM_HEADERS)]
+
+        batch_tabs = ["Registrations", ALLOC_TAB] + [str(ws.title).strip() for ws in room_ws]
+        batch_res = ss.values_batch_get([f"'{t}'!A:Z" for t in batch_tabs])
+        vrs = batch_res.get("valueRanges", [])
+
+        reg_records = _rows_to_records(vrs[0].get("values", [])) if len(vrs) > 0 else []
+        alloc_records = _rows_to_records(vrs[1].get("values", [])) if len(vrs) > 1 else []
+        by_key = {}
+        for ws, vr in zip(room_ws, vrs[2:]):
+            tab_name = str(ws.title).strip()
+            for row in _rows_to_records(vr.get("values", [])):
+                hostel = str(row.get("Hostel Name") or row.get("Hostel") or "").strip()
+                if not hostel and tab_name.lower() not in ("rooms", "room", "all rooms"):
+                    hostel = tab_name
+                room_no = _to_int(row.get("Room Number"), default=-1)
+                if not hostel or room_no < 0:
+                    continue
+                row["Hostel Name"] = hostel
+                by_key[(hostel, room_no)] = row
+        room_records = list(by_key.values())
 
     cur = conn.cursor()
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
