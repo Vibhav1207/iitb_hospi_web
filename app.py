@@ -419,7 +419,7 @@ def load_rooms(cur, gender):
         'SELECT r."Hostel Name", r."Room Number", r."Capacity", r."Password", '
         + ", ".join(f'a."{c}"' for c in MEM_COLS) +
         ', CASE WHEN a."Hostel Name" IS NULL THEN 0 ELSE 1 END, '
-        'r."Cleaning", r."Lock Put" '
+        'r."Cleaning", r."Lock Put", r."Bed" '
         'FROM Rooms r LEFT JOIN Allocations a '
         'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
         'WHERE r."Hostel Type" = %s'
@@ -431,7 +431,8 @@ def load_rooms(cur, gender):
     for row in cur.fetchall():
         members = list(row[4:9])
         used = sum(1 for m in members if m)
-        cap = min(int(row[2]), len(MEM_COLS))
+        bed_val = int(row[12]) if row[12] is not None else int(row[2])
+        cap = max(0, min(int(row[2]), bed_val, len(MEM_COLS)))
         rooms.append({
             "hostel": row[0], "room": int(row[1]), "cap": cap, "password": row[3],
             "members": members, "free": max(cap - used, 0), "has_row": bool(row[9]),
