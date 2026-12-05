@@ -13,6 +13,7 @@ import secrets
 
 import psycopg
 from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 
 from allocator import plan_gender
@@ -45,25 +46,51 @@ DESK_PASSWORD = os.environ.get("DESK_PASSWORD", "techfest2026")
 PUBLIC_PREFIXES = (
     "/desk/login",
     "/desk/logout",
-    "/api/app/",
+    "/api/app/desk-login",
     "/api/public/",
-    "/api/allotments",
-    "/api/rooms/available",
     "/static/",
 )
+OPERATOR_TOKEN_MAX_AGE = 7 * 24 * 60 * 60
+
+
+def _token_serializer():
+    return URLSafeTimedSerializer(app.secret_key, salt="hospi-operator-v1")
+
+
+def issue_operator_token():
+    return _token_serializer().dumps({"role": "operator"})
+
+
+def verify_operator_token(token):
+    if not token:
+        return False
+    try:
+        data = _token_serializer().loads(token, max_age=OPERATOR_TOKEN_MAX_AGE)
+        return isinstance(data, dict) and data.get("role") == "operator"
+    except (BadSignature, SignatureExpired):
+        return False
+
+
+def is_operator_authorized():
+    if session.get("desk_auth"):
+        return True
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return verify_operator_token(auth[7:].strip())
+    return False
 
 
 @app.before_request
 def protect_desk_routes():
-    """Require desk login for /desk and all admin/desk APIs; keep / and /api/public/* open."""
+    """Require desk session or operator Bearer token for /desk and all desk/app APIs."""
     if request.method == "OPTIONS":
         return None
     path = request.path
     if path == "/" or path.startswith(PUBLIC_PREFIXES):
         return None
-    if not session.get("desk_auth"):
+    if not is_operator_authorized():
         if path.startswith("/api/"):
-            return jsonify(ok=False, error="Unauthorized. Please log in at /desk/login."), 401
+            return jsonify(ok=False, error="Unauthorized. Please sign in with the desk password."), 401
         return redirect(url_for("desk_login"))
     return None
 
@@ -256,8 +283,8 @@ def upsert_allotment_log(cur, booking, rooms, note=None):
 
 def _build_booking(cur, row):
     pid = row[0]
-    own_m = max(0, int(row[4] or 0))
-    own_f = max(0, int(row[5] or 0))
+    own_m = int(row[4] or 0)
+    own_f = int(row[5] or 0)
     merged_into_pid = row[6]
 
     merged_into = None
@@ -281,8 +308,8 @@ def _build_booking(cur, row):
     merged_members = []
     extra_m, extra_f = 0, 0
     for mrow in cur.fetchall():
-        mm = max(0, int(mrow[3] or 0))
-        mf = max(0, int(mrow[4] or 0))
+        mm = int(mrow[3] or 0)
+        mf = int(mrow[4] or 0)
         extra_m += mm
         extra_f += mf
         merged_members.append({
@@ -589,6 +616,12 @@ def scan():
                            booking=booking, rooms=existing,
                            members=member_list(existing, pid, booking["males"], booking["females"]))
 
+        if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
+            m["males"] < 0 or m["females"] < 0 for m in booking.get("merged_members") or []
+        ):
+            conn.rollback()
+            return jsonify(ok=False, error="Invalid registration: negative participant count is not allowed.", booking=booking), 400
+
         if booking["males"] + booking["females"] == 0:
             conn.rollback()
             return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking)
@@ -669,9 +702,21 @@ def add_app_cors(resp):
     """Allow mobile app / WebView builds to call /api/* endpoints."""
     if request.path.startswith("/api/"):
         resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     return resp
+
+
+@app.route("/api/app/desk-login", methods=["POST", "OPTIONS"])
+def app_desk_login():
+    """Authenticate an operator from the mobile app and issue a signed Bearer token."""
+    if request.method == "OPTIONS":
+        return ("", 204)
+    body = request.get_json(silent=True) or {}
+    password = str(body.get("password") or "")
+    if not secrets.compare_digest(password, DESK_PASSWORD):
+        return jsonify(ok=False, error="Incorrect desk password."), 401
+    return jsonify(ok=True, token=issue_operator_token())
 
 
 def _app_booking_payload(cur, booking):
@@ -967,6 +1012,11 @@ def app_allot():
 
         # Reload leader booking so males/females include newly merged members
         booking = find_booking(cur, leader_pid)
+        if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
+            m["males"] < 0 or m["females"] < 0 for m in booking.get("merged_members") or []
+        ):
+            conn.rollback()
+            return jsonify(ok=False, error="Invalid registration: negative participant count is not allowed.", booking=booking), 400
         if booking["males"] + booking["females"] == 0:
             conn.rollback()
             return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking), 400

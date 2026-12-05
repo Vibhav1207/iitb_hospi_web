@@ -267,6 +267,11 @@ class TestTechfestHospitality(unittest.TestCase):
         self._orig_is_conf = sheets_sync.is_configured
         sheets_sync.is_configured = lambda: False
         self.client = web_app.app.test_client()
+        tok_res = self.client.post("/api/app/desk-login", json={"password": web_app.DESK_PASSWORD})
+        self.op_token = tok_res.get_json()["token"]
+        self.auth_hdr = {"Authorization": f"Bearer {self.op_token}"}
+        with self.client.session_transaction() as sess:
+            sess["desk_auth"] = True
 
     def tearDown(self):
         sheets_sync.is_configured = self._orig_is_conf
@@ -480,7 +485,7 @@ class TestTechfestHospitality(unittest.TestCase):
         def scan_same():
             c = web_app.app.test_client()
             barrier3.wait()
-            r = c.post("/api/app/allot", json={"leader": {"payment_id": "pay_s_001"}})
+            r = c.post("/api/app/allot", headers=self.auth_hdr, json={"leader": {"payment_id": "pay_s_001"}})
             same_results.append(r.status_code)
 
         threads = [threading.Thread(target=scan_same) for _ in range(3)]
@@ -497,7 +502,7 @@ class TestTechfestHospitality(unittest.TestCase):
             c = web_app.app.test_client()
             barrier.wait()
             t0 = time.perf_counter()
-            r = c.post("/api/app/allot", json={"leader": {"payment_id": f"pay_s_{idx:03d}"}})
+            r = c.post("/api/app/allot", headers=self.auth_hdr, json={"leader": {"payment_id": f"pay_s_{idx:03d}"}})
             timings.append(time.perf_counter() - t0)
             results.append(r.status_code)
 
@@ -513,7 +518,8 @@ class TestTechfestHospitality(unittest.TestCase):
         fake_ss = FakeSpreadsheet({
             "Registrations": FakeWorksheet("Registrations", [
                 ["Payment ID", "Name", "Email", "Team Name", "Phone", "Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated", "Merged Into"],
-                ["pay_sh_1", "Sh1", "s1@t.org", "T1", "999", "2", "-5", "Group", "₹1,899", "registration", "2026-12-01", "Yes", ""],
+                ["pay_sh_1", "Sh1", "s1@t.org", "T1", "999", "2", "0", "Group", "₹1,899", "registration", "2026-12-01", "Yes", ""],
+                ["pay_sh_bad", "Bad", "bad@t.org", "T2", "999", "2", "-5", "Group", "100", "registration", "2026-12-01", "Yes", ""],
             ]),
             "Hostel 16A": FakeWorksheet("Hostel 16A", [
                 ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
@@ -532,6 +538,7 @@ class TestTechfestHospitality(unittest.TestCase):
             res = sheets_sync.pull_sheet_to_db(web_app.get_conn, force=True)
             self.assertTrue(res["synced"])
             self.assertEqual(res["registrations"], 1)
+            self.assertEqual(res["skipped_invalid"], 1)
             self.assertEqual(res["rooms"], 1)
             self.assertEqual(res["allocations"], 1)  # Skipped invalid row cleanly!
             self._assert_invariants()
@@ -540,17 +547,33 @@ class TestTechfestHospitality(unittest.TestCase):
 
     # --- SECTION 12: Security & Auth ---
     def test_auth_protects_admin_routes(self):
-        self.assertEqual(self.client.get("/desk").status_code, 302)
-        self.assertEqual(self.client.post("/api/scan", json={"payment_id": "pay_1"}).status_code, 401)
-        self.assertEqual(self.client.post("/api/reset").status_code, 401)
-        self.assertEqual(self.client.post("/api/settings/fill-order", json={}).status_code, 401)
+        anon = web_app.app.test_client()
+        self.assertEqual(anon.get("/desk").status_code, 302)
+        self.assertEqual(anon.post("/api/scan", json={"payment_id": "pay_1"}).status_code, 401)
+        self.assertEqual(anon.post("/api/reset").status_code, 401)
+        self.assertEqual(anon.post("/api/settings/fill-order", json={}).status_code, 401)
+        self.assertEqual(anon.get("/api/allotments").status_code, 401)
+        self.assertEqual(anon.get("/api/rooms/available").status_code, 401)
+        self.assertEqual(anon.post("/api/app/lookup", json={"query": "pay_1"}).status_code, 401)
+        self.assertEqual(anon.post("/api/app/allot", json={}).status_code, 401)
+        self.assertEqual(anon.post("/api/allotments/pay_1/rooms", json={}).status_code, 401)
+        # Public participant lookup remains open
+        self.assertIn(anon.get("/").status_code, (200,))
 
-        bad_login = self.client.post("/desk/login", data={"password": "wrong"})
+        # Operator login for mobile app
+        bad_op = anon.post("/api/app/desk-login", json={"password": "wrong"})
+        self.assertEqual(bad_op.status_code, 401)
+        ok_op = anon.post("/api/app/desk-login", json={"password": web_app.DESK_PASSWORD})
+        self.assertEqual(ok_op.status_code, 200)
+        tok = ok_op.get_json()["token"]
+        self.assertEqual(anon.get("/api/allotments", headers={"Authorization": f"Bearer {tok}"}).status_code, 200)
+
+        bad_login = anon.post("/desk/login", data={"password": "wrong"})
         self.assertEqual(bad_login.status_code, 200)
         self.assertIn("Incorrect desk password.", bad_login.data.decode("utf-8"))
-        ok_login = self.client.post("/desk/login", data={"password": web_app.DESK_PASSWORD})
+        ok_login = anon.post("/desk/login", data={"password": web_app.DESK_PASSWORD})
         self.assertEqual(ok_login.status_code, 302)
-        self.assertEqual(self.client.get("/desk").status_code, 200)
+        self.assertEqual(anon.get("/desk").status_code, 200)
 
     def test_stress_100_concurrent_requests_and_recovery(self):
         # Tight capacity: 45 Boys beds, 30 Girls beds across 2 hostels each
@@ -569,7 +592,7 @@ class TestTechfestHospitality(unittest.TestCase):
             c = web_app.app.test_client()
             barrier.wait()
             t0 = time.perf_counter()
-            r = c.post("/api/app/allot", json={"leader": {"payment_id": f"pay_x_{idx:03d}"}})
+            r = c.post("/api/app/allot", headers=self.auth_hdr, json={"leader": {"payment_id": f"pay_x_{idx:03d}"}})
             timings.append(time.perf_counter() - t0)
             results.append(r.status_code)
 

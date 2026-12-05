@@ -742,9 +742,16 @@ def sync_all_from_sheet(conn, include_allocations=True):
         # 1. Upsert Registrations (first pass without Merged Into to satisfy FK order)
         reg_params = []
         merges = []
+        skipped_invalid = 0
         for r in reg_records:
             pid = str(r.get("Payment ID", "")).strip()
             if not pid:
+                continue
+            m_cnt = _to_int(r.get("Total Males"))
+            f_cnt = _to_int(r.get("Total Females"))
+            if m_cnt < 0 or f_cnt < 0:
+                skipped_invalid += 1
+                log.warning("Quarantined invalid registration %s with negative counts (%sM, %sF)", pid, m_cnt, f_cnt)
                 continue
             amt = _to_float(r.get("Amount"))
             reg_at = str(r.get("Registered At", "")).strip() or None
@@ -757,8 +764,8 @@ def sync_all_from_sheet(conn, include_allocations=True):
                 str(r.get("Email", "")).strip() or None,
                 str(r.get("Team Name", "")).strip() or None,
                 str(r.get("Phone", "")).strip() or None,
-                max(0, _to_int(r.get("Total Males"))),
-                max(0, _to_int(r.get("Total Females"))),
+                m_cnt,
+                f_cnt,
                 str(r.get("Ticket Type", "")).strip() or None,
                 amt,
                 str(r.get("Status", "")).strip() or None,
@@ -900,6 +907,7 @@ def sync_all_from_sheet(conn, include_allocations=True):
     conn.commit()
     return {
         "registrations": reg_count,
+        "skipped_invalid": skipped_invalid,
         "rooms": room_count,
         "allocations": alloc_count,
     }
