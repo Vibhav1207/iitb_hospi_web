@@ -566,7 +566,7 @@ def pull_sheet_to_db(get_conn, force=False):
     return _run_pull_once(get_conn)
 
 
-def refresh_from_sheet(get_conn, max_age=0.0, wait_seconds=20.0):
+def refresh_from_sheet(get_conn, max_age=0.0, wait_seconds=5.0):
     """Sheet -> DB pull *now*, for callers that are about to decide room beds.
 
     max_age > 0 skips the pull when the last successful pull is newer than that,
