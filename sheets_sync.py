@@ -1030,7 +1030,100 @@ def refresh_from_sheet(get_conn, max_age=0.0, wait_seconds=5.0):
                 return {"synced": False, "reason": "Sheet push in progress."}
             _push_cond.wait(left)
 
-    return _run_pull_once(get_conn, max_age=max_age)
+    return _run_pull_once(get_conn, max_age=max_age, include_allocations=False)
+
+
+_last_rooms_pull_ts = 0.0
+_rooms_pull_lock = threading.Lock()
+
+
+def refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0):
+    """Fast Rooms-only Sheet -> DB pull before allotment so Bed/Cleaning/Lock edits apply immediately."""
+    global _last_rooms_pull_ts
+    if not is_configured():
+        return {"synced": False, "reason": "Google Sheets not configured."}
+    now = time.monotonic()
+    if max_age > 0 and ((now - _last_rooms_pull_ts) < max_age or (now - _last_pull_ts) < max_age):
+        return {"synced": False, "reason": "Rooms data is already fresh."}
+    deadline = time.monotonic() + wait_seconds
+    with _push_cond:
+        while _pending_pushes > 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return {"synced": False, "reason": "Sheet push in progress."}
+            _push_cond.wait(left)
+    with _rooms_pull_lock:
+        now = time.monotonic()
+        if max_age > 0 and ((now - _last_rooms_pull_ts) < max_age or (now - _last_pull_ts) < max_age):
+            return {"synced": False, "reason": "Rooms data is already fresh."}
+        lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=True)
+        if lock_conn is False:
+            return {"synced": False, "reason": "Another worker is syncing Sheets."}
+        conn = None
+        try:
+            with _sheet_lock:
+                ss = _get_spreadsheet()
+                room_records = read_room_records(ss)
+            if not room_records:
+                return {"synced": True, "rooms": 0}
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute('SELECT "Hostel Name", "Room Number", "Hostel Type" FROM Rooms')
+            existing_types = {
+                (str(h).strip(), _to_int(r, default=-1)): t
+                for h, r, t in cur.fetchall()
+            }
+            room_params = []
+            for rm in room_records:
+                hostel = str(rm.get("Hostel Name", "")).strip()
+                room_no = _to_int(rm.get("Room Number"), default=-1)
+                if not hostel or room_no < 0:
+                    continue
+                cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
+                cap = _to_int(cap_raw, default=1)
+                bed = _to_int(rm.get("Bed"), default=cap)
+                raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
+                if raw_type in ("girls", "girl", "female", "f"):
+                    htype = "Girls"
+                elif raw_type in ("boys", "boy", "male", "m"):
+                    htype = "Boys"
+                else:
+                    htype = existing_types.get((hostel, room_no)) or "Boys"
+                pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
+                cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
+                room_params.append((
+                    hostel, room_no, htype, cap, bed,
+                    _to_bool(rm.get("Lock Put")), pwd, cleaning,
+                ))
+            if room_params:
+                cur.executemany(
+                    'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
+                    '"Bed", "Lock Put", "Password", "Cleaning") '
+                    'VALUES (%s, %s, %s, %s, %s, %s, %s, %s) '
+                    'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
+                    '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
+                    '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
+                    '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning"',
+                    room_params,
+                )
+            conn.commit()
+            _last_rooms_pull_ts = time.monotonic()
+            return {"synced": True, "rooms": len(room_params)}
+        except Exception as e:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            log.warning("Fast rooms refresh failed (using DB state): %s", e)
+            return {"synced": False, "error": str(e)}
+        finally:
+            _release_dist_sheet_lock(lock_conn)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 def sync_all_to_sheet(conn):

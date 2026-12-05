@@ -757,7 +757,8 @@ def scan():
     if not pid:
         return jsonify(ok=False, error="No Payment ID in QR."), 400
 
-    # Never block Confirm/Allot on a full Google Sheet pull; use live Supabase state.
+    # Pull fresh Room eligibility (Bed/Capacity/Cleaning/Lock) before locking, capped at 2s.
+    sheets_sync.refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0)
 
     conn = None
     try:
@@ -1141,8 +1142,8 @@ def app_allot():
     members_input = body.get("members") or []
     note = str(body.get("note") or "").strip() or None
 
-    # Trigger non-blocking background Sheet -> DB refresh (max once every 5s).
-    sheets_sync.pull_sheet_to_db(get_conn)
+    # Pull fresh Room eligibility (Bed/Capacity/Cleaning/Lock) before locking, capped at 2s.
+    sheets_sync.refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0)
 
     conn = None
     try:
@@ -1524,7 +1525,8 @@ def update_allotment_rooms(raw_pid):
     if not pid:
         return jsonify(ok=False, error="Payment ID is required."), 400
 
-    # Never block Confirm/Allot on a full Google Sheet pull; use live Supabase state.
+    # Pull fresh Room eligibility (Bed/Capacity/Cleaning/Lock) before locking, capped at 2s.
+    sheets_sync.refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0)
 
     conn = None
     try:
