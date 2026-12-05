@@ -223,8 +223,8 @@ def _get_pool():
             if _db_pool is None:
                 _db_pool = ConnectionPool(
                     DATABASE_URL,
-                    min_size=int(os.environ.get("DB_POOL_MIN", "2")),
-                    max_size=int(os.environ.get("DB_POOL_MAX", "12")),
+                    min_size=int(os.environ.get("DB_POOL_MIN", "1")),
+                    max_size=int(os.environ.get("DB_POOL_MAX", "6")),
                     timeout=10,
                     kwargs={"autocommit": False, "connect_timeout": 10},
                 )
@@ -848,6 +848,7 @@ def stats():
         conn = get_conn()
         cur = conn.cursor()
         ensure_performance_indexes(cur)
+        sheets_sync.load_persisted_retries(get_conn)
         out = {}
         for gender in ("Boys", "Girls"):
             rooms = load_rooms(cur, gender)
@@ -1427,6 +1428,7 @@ def hostels_summary():
         conn = get_conn()
         cur = conn.cursor()
         ensure_performance_indexes(cur)
+        sheets_sync.load_persisted_retries(get_conn)
         out = {}
         for gender in ("Boys", "Girls"):
             rooms = load_rooms(cur, gender)

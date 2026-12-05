@@ -265,6 +265,12 @@ class TestTechfestHospitality(unittest.TestCase):
         web_app._settings_table_ensured = False
         web_app._rl_buckets.clear()
         web_app.ONLY_READY_ROOMS = True
+        with sheets_sync._retry_lock:
+            sheets_sync._retry_queue.clear()
+        with sheets_sync._alloc_state_lock:
+            sheets_sync._alloc_dirty = False
+        with sheets_sync._allotted_state_lock:
+            sheets_sync._allotted_dirty = False
         self._orig_is_conf = sheets_sync.is_configured
         sheets_sync.is_configured = lambda: False
         self.client = web_app.app.test_client()

@@ -145,6 +145,96 @@ def _clear_persisted_retries(get_conn):
                 pass
 
 
+_retries_loaded = False
+_retries_load_lock = threading.Lock()
+
+
+def load_persisted_retries(get_conn):
+    """Reload pending outbox jobs from Supabase after a server/worker restart."""
+    global _retries_loaded
+    if _retries_loaded or not is_configured():
+        return 0
+    with _retries_load_lock:
+        if _retries_loaded:
+            return 0
+        _retries_loaded = True
+    conn = None
+    loaded = 0
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT kind, payload, attempts, last_error FROM sheet_sync_queue ORDER BY id ASC"
+        )
+        rows = cur.fetchall()
+        for kind, raw_payload, attempts, last_error in rows:
+            payload = json.loads(raw_payload) if raw_payload else None
+            with _retry_lock:
+                if kind in ("allocations", "allotted_rooms") and any(j["kind"] == kind for j in _retry_queue):
+                    continue
+                _retry_queue.append({
+                    "kind": kind,
+                    "payload": payload,
+                    "attempts": int(attempts or 1),
+                    "last_error": str(last_error or ""),
+                    "created_at": time.time(),
+                })
+                loaded += 1
+        if loaded:
+            _start_retry_worker(get_conn)
+        return loaded
+    except Exception:
+        return 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _acquire_dist_sheet_lock(get_conn, try_only=False):
+    """Cross-worker PostgreSQL advisory lock for Google Sheets sync (falls back cleanly on SQLite)."""
+    if get_conn is None:
+        return None
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        if try_only:
+            cur.execute("SELECT pg_try_advisory_lock(hashtext('hospi_sheets_sync'))")
+            row = cur.fetchone()
+            if not row or not row[0]:
+                conn.close()
+                return False
+        else:
+            cur.execute("SELECT pg_advisory_lock(hashtext('hospi_sheets_sync'))")
+        return conn
+    except Exception:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return None
+
+
+def _release_dist_sheet_lock(lock_conn):
+    if not lock_conn:
+        return
+    try:
+        cur = lock_conn.cursor()
+        cur.execute("SELECT pg_advisory_unlock(hashtext('hospi_sheets_sync'))")
+        lock_conn.commit()
+    except Exception:
+        pass
+    finally:
+        try:
+            lock_conn.close()
+        except Exception:
+            pass
+
+
 _retry_wakeup = threading.Event()
 _ss_cache_lock = threading.Lock()
 _cached_ss = None
@@ -549,12 +639,16 @@ def _push_allocations_sync(get_conn):
                 conn.close()
             except Exception:
                 pass
-    with _sheet_lock:
-        ss = _get_spreadsheet()
-        ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
-        ws.clear()
-        ws.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
-        _sync_room_full_colors(ss, full_rooms)
+    lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=False)
+    try:
+        with _sheet_lock:
+            ss = _get_spreadsheet()
+            ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
+            ws.clear()
+            ws.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
+            _sync_room_full_colors(ss, full_rooms)
+    finally:
+        _release_dist_sheet_lock(lock_conn)
 
 
 def push_allocations_updates(get_conn, touched_rooms):
@@ -713,11 +807,15 @@ def _push_allotted_sync(get_conn):
                 conn.close()
             except Exception:
                 pass
-    with _sheet_lock:
-        ss = _get_spreadsheet()
-        ws = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
-        ws.clear()
-        ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
+    lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=False)
+    try:
+        with _sheet_lock:
+            ss = _get_spreadsheet()
+            ws = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
+            ws.clear()
+            ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
+    finally:
+        _release_dist_sheet_lock(lock_conn)
 
 
 def push_reset_updates(get_conn, cleared_merged_pids=None):
@@ -863,6 +961,9 @@ def _run_pull_once(get_conn, max_age=0.0, include_allocations=True):
     with _pull_lock:
         if max_age > 0 and (time.monotonic() - _last_pull_ts) < max_age:
             return {"synced": False, "reason": "Sheet data is already fresh."}
+        lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=True)
+        if lock_conn is False:
+            return {"synced": False, "reason": "Another worker is syncing Sheets."}
         conn = None
         try:
             conn = get_conn()
@@ -878,6 +979,7 @@ def _run_pull_once(get_conn, max_age=0.0, include_allocations=True):
             log.exception("Failed to pull Google Sheet into DB")
             return {"synced": False, "error": str(e)}
         finally:
+            _release_dist_sheet_lock(lock_conn)
             if conn is not None:
                 try:
                     conn.close()
