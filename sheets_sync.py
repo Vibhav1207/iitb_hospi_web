@@ -207,79 +207,67 @@ def _to_int(val, default=0):
         return default
 
 
+_alloc_state_lock = threading.Lock()
+_alloc_running = False
+_alloc_dirty = False
+
+
 def push_allocations_updates(get_conn, touched_rooms):
-    """Push updated allocation rows for (hostel, room) pairs to Google Sheets in a background thread."""
+    """Push sorted Allocations rows (grouped by Hostel Name, then Room Number) to Google Sheets."""
+    global _alloc_running, _alloc_dirty
     if not is_configured() or not touched_rooms:
         return
 
-    targets = list({(str(h).strip(), int(r)) for h, r in touched_rooms})
+    with _alloc_state_lock:
+        _alloc_dirty = True
+        if _alloc_running:
+            return
+        _alloc_running = True
 
     def _run():
-        conn = None
+        global _alloc_running, _alloc_dirty
         try:
-            conn = get_conn()
-            cur = conn.cursor()
-            room_rows = []
-            for hostel, room_no in targets:
-                cur.execute(
-                    'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
-                    'FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                    (hostel, room_no),
-                )
-                row = cur.fetchone()
-                if row:
-                    room_rows.append({
-                        "hostel": row[0],
-                        "room": row[1],
-                        "members": [("" if v is None else str(v)) for v in row[2:]],
-                    })
-                else:
-                    room_rows.append({"hostel": hostel, "room": room_no, "members": [""] * 5})
-        except Exception:
-            log.exception("Failed to read allocations from DB for Sheets push")
-            return
-        finally:
-            if conn is not None:
+            while True:
+                with _alloc_state_lock:
+                    if not _alloc_dirty:
+                        _alloc_running = False
+                        return
+                    _alloc_dirty = False
+
+                conn = None
+                alloc_rows = None
                 try:
-                    conn.close()
+                    conn = get_conn()
+                    cur = conn.cursor()
+                    cur.execute(
+                        'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
+                        'FROM Allocations ORDER BY "Hostel Name", "Room Number"'
+                    )
+                    alloc_rows = [
+                        [("" if v is None else v) for v in row]
+                        for row in cur.fetchall()
+                    ]
                 except Exception:
-                    pass
+                    log.exception("Failed to read allocations from DB for Sheets push")
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
 
-        with _sheet_lock:
-            try:
-                ss = _get_spreadsheet()
-                ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
-                all_vals = ws.get_all_values()
-                existing_hdr = all_vals[0] if all_vals else []
-                if [h.strip() for h in existing_hdr] != ALLOC_HEADERS:
-                    pad_len = max(len(existing_hdr), len(ALLOC_HEADERS))
-                    hdr_row = ALLOC_HEADERS + [""] * (pad_len - len(ALLOC_HEADERS))
-                    ws.update("A1", [hdr_row], value_input_option="USER_ENTERED")
-                headers = ALLOC_HEADERS
-                idx_map = {}
-                for r_i, row in enumerate(all_vals[1:], start=2):
-                    if len(row) >= 2:
-                        idx_map[(row[0].strip(), str(row[1]).strip())] = r_i
-
-                updates = []
-                appends = []
-                for rr in room_rows:
-                    key = (str(rr["hostel"]).strip(), str(rr["room"]).strip())
-                    padded_members = (list(rr["members"]) + [""] * 5)[:5]
-                    values = [rr["hostel"], rr["room"], *padded_members]
-                    if key in idx_map:
-                        row_num = idx_map[key]
-                        end_a1 = rowcol_to_a1(row_num, len(headers))
-                        updates.append({"range": f"A{row_num}:{end_a1}", "values": [values]})
-                    else:
-                        appends.append(values)
-
-                if updates:
-                    ws.batch_update(updates)
-                if appends:
-                    ws.append_rows(appends, value_input_option="USER_ENTERED")
-            except Exception:
-                log.exception("Failed to push allocations to Google Sheets")
+                if alloc_rows is not None:
+                    with _sheet_lock:
+                        try:
+                            ss = _get_spreadsheet()
+                            ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
+                            ws.clear()
+                            ws.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
+                        except Exception:
+                            log.exception("Failed to push allocations to Google Sheets")
+        finally:
+            with _alloc_state_lock:
+                _alloc_running = False
 
     _run_push(_run)
 
