@@ -15,7 +15,11 @@ import time
 from datetime import datetime, timezone
 
 import psycopg
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+try:
+    from psycopg_pool import ConnectionPool
+except ImportError:
+    ConnectionPool = None
+from flask import Flask, g, jsonify, redirect, render_template, request, session, url_for
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 
@@ -162,6 +166,121 @@ def json_errors(e):
     return e if is_http else ("Server error - see the terminal running app.py.", 500)
 
 
+_db_pool = None
+_db_pool_lock = threading.Lock()
+_perf_indexes_ensured = False
+
+
+class _PooledConn:
+    """Wrap a psycopg_pool connection so existing conn.close() returns it to the pool."""
+    def __init__(self, pool, conn):
+        self._pool = pool
+        self._conn = conn
+        self._closed = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def pipeline(self):
+        return self._conn.pipeline()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+            self._pool.putconn(self._conn)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            try:
+                self.rollback()
+            except Exception:
+                pass
+        self.close()
+
+
+def _get_pool():
+    global _db_pool
+    if ConnectionPool is None or not DATABASE_URL:
+        return None
+    if _db_pool is None:
+        with _db_pool_lock:
+            if _db_pool is None:
+                _db_pool = ConnectionPool(
+                    DATABASE_URL,
+                    min_size=int(os.environ.get("DB_POOL_MIN", "2")),
+                    max_size=int(os.environ.get("DB_POOL_MAX", "12")),
+                    timeout=10,
+                    kwargs={"autocommit": False, "connect_timeout": 10},
+                )
+    return _db_pool
+
+
+def ensure_performance_indexes(cur):
+    """Create non-blocking query indexes once per process (PostgreSQL only)."""
+    global _perf_indexes_ensured
+    if _perf_indexes_ensured:
+        return
+    try:
+        stmts = [
+            'CREATE INDEX IF NOT EXISTS idx_registrations_lower_email ON public.registrations (LOWER("Email"))',
+            'CREATE INDEX IF NOT EXISTS idx_registrations_merged_into ON public.registrations ("Merged Into")',
+            'CREATE INDEX IF NOT EXISTS idx_rooms_type_ready ON public.rooms ("Hostel Type", "Cleaning", "Lock Put")',
+            'CREATE INDEX IF NOT EXISTS idx_allocations_mem1 ON public.allocations ("Mem 1")',
+            'CREATE INDEX IF NOT EXISTS idx_allocations_mem2 ON public.allocations ("Mem 2")',
+            'CREATE INDEX IF NOT EXISTS idx_allocations_mem3 ON public.allocations ("Mem 3")',
+            'CREATE INDEX IF NOT EXISTS idx_allocations_mem4 ON public.allocations ("Mem 4")',
+            'CREATE INDEX IF NOT EXISTS idx_allocations_mem5 ON public.allocations ("Mem 5")',
+        ]
+        for s in stmts:
+            cur.execute(s)
+        _perf_indexes_ensured = True
+    except Exception:
+        # Ignore in SQLite test harness or if user lacks DDL privilege.
+        _perf_indexes_ensured = True
+
+
+class _RequestTimer:
+    """Lightweight stage timer attached to Flask `g` for structured latency logs."""
+    def __init__(self, route):
+        self.route = route
+        self.req_id = (request.headers.get("X-Request-ID") or "").strip() or secrets.token_hex(4)
+        self.t0 = time.perf_counter()
+        self.last = self.t0
+        self.stages = {}
+
+    def mark(self, name):
+        now = time.perf_counter()
+        self.stages[name] = round((now - self.last) * 1000, 2)
+        self.last = now
+
+    def total_ms(self):
+        return round((time.perf_counter() - self.t0) * 1000, 2)
+
+    def log(self, status):
+        total = self.total_ms()
+        app.logger.info(
+            "TIMING req=%s route=%s status=%s total_ms=%.2f stages=%s",
+            self.req_id, self.route, status, total, json.dumps(self.stages),
+        )
+        return total
+
+
 def get_conn():
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL environment variable is not set.")
@@ -170,6 +289,9 @@ def get_conn():
             "DATABASE_URL still contains a placeholder (<region> or [YOUR-PASSWORD]). "
             "Copy the exact Session/Transaction Pooler URI from Supabase -> Connect -> Connection string."
         )
+    pool = _get_pool()
+    if pool is not None:
+        return _PooledConn(pool, pool.getconn())
     return psycopg.connect(DATABASE_URL, autocommit=False, connect_timeout=10)
 
 
@@ -725,6 +847,7 @@ def stats():
     try:
         conn = get_conn()
         cur = conn.cursor()
+        ensure_performance_indexes(cur)
         out = {}
         for gender in ("Boys", "Girls"):
             rooms = load_rooms(cur, gender)
@@ -750,11 +873,16 @@ def handle_api_preflight():
 
 @app.after_request
 def add_app_cors(resp):
-    """Allow mobile app / WebView builds to call /api/* endpoints."""
+    """Allow mobile app / WebView builds to call /api/* endpoints and attach timing headers."""
     if request.path.startswith("/api/"):
         resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Request-ID"
+        resp.headers["Access-Control-Expose-Headers"] = "X-Request-ID, X-Response-Time-Ms"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    timer = getattr(g, "req_timer", None)
+    if timer is not None:
+        resp.headers["X-Request-ID"] = timer.req_id
+        resp.headers["X-Response-Time-Ms"] = str(timer.total_ms())
     return resp
 
 
@@ -965,17 +1093,26 @@ def _resolve_booking_by_input(cur, item):
 def app_lookup():
     if request.method == "OPTIONS":
         return ("", 204)
+    timer = _RequestTimer("app_lookup")
+    g.req_timer = timer
     body = request.get_json(silent=True) or {}
     conn = None
     try:
         conn = get_conn()
         cur = conn.cursor()
+        timer.mark("db_conn")
         booking, ident = _resolve_booking_by_input(cur, body)
+        timer.mark("lookup")
         if not ident:
+            timer.log(400)
             return jsonify(ok=False, error="Provide a QR / Payment ID or email."), 400
         if not booking:
+            timer.log(404)
             return jsonify(ok=False, error=f"No registration found for '{ident}'."), 404
-        return _app_booking_payload(cur, booking)
+        resp = _app_booking_payload(cur, booking)
+        timer.mark("payload")
+        timer.log(200)
+        return resp
     except Exception as e:
         app.logger.exception("app_lookup failed")
         return jsonify(ok=False, error=f"Server error: {e}"), 500
@@ -992,6 +1129,8 @@ def app_allot():
     """Allot rooms for a leader (by QR/Payment ID or email) + optional extra groups to merge."""
     if request.method == "OPTIONS":
         return ("", 204)
+    timer = _RequestTimer("app_allot")
+    g.req_timer = timer
     body = request.get_json(silent=True) or {}
     leader_input = body.get("leader") or {
         "payment_id": body.get("leader_payment_id") or body.get("code") or "",
@@ -1008,7 +1147,9 @@ def app_allot():
     try:
         conn = get_conn()
         cur = conn.cursor()
+        timer.mark("db_conn")
         lock_for_allotment(cur)
+        timer.mark("lock_wait")
 
         leader, leader_ident = _resolve_booking_by_input(cur, leader_input)
         if not leader_ident:
@@ -1077,13 +1218,16 @@ def app_allot():
 
         # Reload leader booking so males/females include newly merged members
         booking = find_booking(cur, leader_pid)
+        timer.mark("lookup_merge")
         if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
             m["males"] < 0 or m["females"] < 0 for m in booking.get("merged_members") or []
         ):
             conn.rollback()
+            timer.log(400)
             return jsonify(ok=False, error="Invalid registration: negative participant count is not allowed.", booking=booking), 400
         if booking["males"] + booking["females"] == 0:
             conn.rollback()
+            timer.log(400)
             return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking), 400
 
         plans = []
@@ -1093,18 +1237,22 @@ def app_allot():
             p = plan_gender(load_rooms(cur, gender), n)
             if p is None:
                 conn.rollback()
+                timer.log(400)
                 return jsonify(
                     ok=False, booking=booking,
                     error=f"Not enough free {gender.lower()} beds for {n} people. Nothing was allotted.",
                 ), 400
             plans.append((gender, p))
+        timer.mark("rooms_algo")
 
         for gender, p in plans:
             write_group_plan(cur, p, booking, gender)
 
         given = rooms_of(cur, leader_pid)
         upsert_allotment_log(cur, booking, given, note=note)
+        timer.mark("db_write")
         conn.commit()
+        timer.mark("commit")
 
         touched_rooms = [(room["hostel"], room["room"]) for _, p in plans for room, _ in p]
         if affected_pids:
@@ -1113,11 +1261,15 @@ def app_allot():
         sheets_sync.push_allotted_rooms(get_conn)
 
         occupant_details(cur, given)
+        timer.mark("response_prep")
+        timer.log(200)
         return jsonify(
             ok=True,
             booking=booking,
             rooms=given,
             members=member_list(given, leader_pid, booking["males"], booking["females"]),
+            request_id=timer.req_id,
+            timing_ms=timer.total_ms(),
         )
     except Exception as e:
         if conn is not None:
@@ -1274,6 +1426,7 @@ def hostels_summary():
     try:
         conn = get_conn()
         cur = conn.cursor()
+        ensure_performance_indexes(cur)
         out = {}
         for gender in ("Boys", "Girls"):
             rooms = load_rooms(cur, gender)
@@ -1322,7 +1475,7 @@ def list_available_rooms():
     """Return all rooms with capacity, free beds, and current occupants for room reassignment."""
     conn = None
     try:
-        refresh_from_sheet(max_age=5)
+        sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
         out = []

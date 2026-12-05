@@ -276,6 +276,8 @@ class TestTechfestHospitality(unittest.TestCase):
 
     def tearDown(self):
         sheets_sync.is_configured = self._orig_is_conf
+        with sheets_sync._retry_lock:
+            sheets_sync._retry_queue.clear()
         try:
             os.remove(self.db_path)
         except OSError:

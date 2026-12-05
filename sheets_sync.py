@@ -145,10 +145,19 @@ def _clear_persisted_retries(get_conn):
                 pass
 
 
+_retry_wakeup = threading.Event()
+_ss_cache_lock = threading.Lock()
+_cached_ss = None
+_cached_ss_key = None
+_cached_ss_ts = 0.0
+_last_full_color_sig = None
+
+
 def _start_retry_worker(get_conn):
     global _retry_worker_running
     with _retry_lock:
         if _retry_worker_running:
+            _retry_wakeup.set()
             return
         _retry_worker_running = True
 
@@ -157,7 +166,8 @@ def _start_retry_worker(get_conn):
         backoff = 2.0
         try:
             while True:
-                time.sleep(backoff)
+                _retry_wakeup.wait(backoff)
+                _retry_wakeup.clear()
                 if not is_configured():
                     return
                 with _retry_lock:
@@ -257,19 +267,38 @@ def is_configured():
     )
 
 
+def _invalidate_spreadsheet_cache():
+    global _cached_ss, _cached_ss_key, _cached_ss_ts
+    with _ss_cache_lock:
+        _cached_ss = None
+        _cached_ss_key = None
+        _cached_ss_ts = 0.0
+
+
 def _get_spreadsheet():
+    global _cached_ss, _cached_ss_key, _cached_ss_ts
     sheet_id = os.environ.get("GOOGLE_SHEET_ID", "").strip()
     raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
     json_file = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
+    if not raw_json and not json_file:
+        raise RuntimeError("Google Service Account credentials not configured.")
+    cache_key = (sheet_id, raw_json or json_file)
+    now = time.monotonic()
+    with _ss_cache_lock:
+        if _cached_ss is not None and _cached_ss_key == cache_key and (now - _cached_ss_ts) < 600.0:
+            return _cached_ss
     if raw_json:
         info = json.loads(raw_json)
         creds = Credentials.from_service_account_info(info, scopes=SCOPES)
-    elif json_file:
-        creds = Credentials.from_service_account_file(json_file, scopes=SCOPES)
     else:
-        raise RuntimeError("Google Service Account credentials not configured.")
+        creds = Credentials.from_service_account_file(json_file, scopes=SCOPES)
     client = gspread.authorize(creds)
-    return client.open_by_key(sheet_id)
+    ss = client.open_by_key(sheet_id)
+    with _ss_cache_lock:
+        _cached_ss = ss
+        _cached_ss_key = cache_key
+        _cached_ss_ts = time.monotonic()
+    return ss
 
 
 def _get_or_create_tab(ss, title, headers):
@@ -427,7 +456,11 @@ def _compute_full_rooms(cur):
 
 def _sync_room_full_colors(ss, full_rooms):
     """Highlight fully booked room rows green (and clear non-full rows) in each hostel tab."""
+    global _last_full_color_sig
     if not hasattr(ss, "batch_update") or not callable(ss.batch_update):
+        return
+    sig = (getattr(ss, "id", id(ss)), frozenset(full_rooms))
+    if _last_full_color_sig == sig:
         return
     try:
         room_ws = _rooms_worksheets(ss)
@@ -493,6 +526,7 @@ def _sync_room_full_colors(ss, full_rooms):
 
         if requests:
             ss.batch_update({"requests": requests})
+        _last_full_color_sig = sig
     except Exception:
         log.debug("Failed to update hostel tab full-room colors", exc_info=True)
 
