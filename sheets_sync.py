@@ -524,6 +524,14 @@ def push_registration_updates(get_conn, pids):
 
 def _run_pull_once(get_conn, max_age=0.0):
     global _last_pull_ts
+    # Never read the sheet while one of our own pushes is still in flight.
+    deadline = time.monotonic() + 5.0
+    with _push_cond:
+        while _pending_pushes > 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return {"synced": False, "reason": "Sheet push in progress."}
+            _push_cond.wait(left)
     with _pull_lock:
         if max_age > 0 and (time.monotonic() - _last_pull_ts) < max_age:
             return {"synced": False, "reason": "Sheet data is already fresh."}

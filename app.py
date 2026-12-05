@@ -31,7 +31,7 @@ FILL_ORDER = {
 }
 
 # True = only allot rooms marked Cleaning = 1 and Lock Put = 1 in the Rooms table.
-ONLY_READY_ROOMS = False
+ONLY_READY_ROOMS = True
 
 MEM_COLS = ["Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5"]
 # ------------------------------------------------------------------------
@@ -613,6 +613,7 @@ def scan():
 
 @app.get("/api/stats")
 def stats():
+    sheets_sync.pull_sheet_to_db(get_conn)
     conn = None
     try:
         conn = get_conn()
@@ -867,7 +868,8 @@ def app_allot():
     members_input = body.get("members") or []
     note = str(body.get("note") or "").strip() or None
 
-    # Never block Confirm/Allot on a full Google Sheet pull; use live Supabase state.
+    # Trigger non-blocking background Sheet -> DB refresh (max once every 5s).
+    sheets_sync.pull_sheet_to_db(get_conn)
 
     conn = None
     try:
