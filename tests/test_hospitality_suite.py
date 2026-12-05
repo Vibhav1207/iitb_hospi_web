@@ -1,0 +1,606 @@
+"""
+Comprehensive isolated test suite for Techfest Hospitality (app.py, allocator.py, sheets_sync.py).
+Uses an in-memory SQLite-backed Postgres shim + fake gspread client so no live DB or Sheet is touched.
+"""
+
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import types
+import unittest
+
+# --- 1. Provide lightweight psycopg & gspread shims before importing app/sheets_sync ---
+if "psycopg" not in sys.modules:
+    psycopg_mod = types.ModuleType("psycopg")
+
+    class _FakeCursor:
+        def __init__(self, conn):
+            self._conn = conn
+            self._cur = conn._sq.cursor()
+            self.rowcount = 0
+
+        def _translate(self, sql, params):
+            s = sql.strip()
+            s = re.sub(r"\bpublic\.", "", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bBTRIM\(", "TRIM(", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bNOW\(\)", "CURRENT_TIMESTAMP", s, flags=re.IGNORECASE)
+            # Handle pg_advisory_xact_lock as a no-op (serialized by Python lock in FakeConn)
+            if "pg_advisory_xact_lock" in s:
+                return "SELECT 1", ()
+
+            # Translate = ANY(%s) -> IN (?, ?, ...)
+            p_list = list(params) if params is not None else []
+            out_params = []
+            parts = re.split(r"(%s)", s)
+            new_sql = []
+            p_idx = 0
+            for part in parts:
+                if part == "%s":
+                    val = p_list[p_idx]
+                    p_idx += 1
+                    # Check if preceded by ANY(
+                    joined = "".join(new_sql)
+                    if re.search(r"=\s*ANY\s*\(\s*$", joined, re.IGNORECASE):
+                        # Replace '= ANY(' with 'IN ('
+                        prefix = re.sub(r"=\s*ANY\s*\(\s*$", "IN (", joined, flags=re.IGNORECASE)
+                        new_sql = [prefix]
+                        seq = list(val) if val else ["__EMPTY_IN__"]
+                        new_sql.append(", ".join("?" for _ in seq))
+                        out_params.extend(seq)
+                    else:
+                        new_sql.append("?")
+                        out_params.append(int(val) if isinstance(val, bool) else val)
+                else:
+                    new_sql.append(part)
+            s = "".join(new_sql)
+
+            # Fix SERIAL PRIMARY KEY -> INTEGER PRIMARY KEY AUTOINCREMENT
+            s = re.sub(r"\bSERIAL\s+PRIMARY\s+KEY\b", "INTEGER PRIMARY KEY AUTOINCREMENT", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bVARCHAR\(\d+\)", "TEXT", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bTIMESTAMP\b", "TEXT", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bINT\b", "INTEGER", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bBOOLEAN\b", "INTEGER", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bTRUE\b", "1", s, flags=re.IGNORECASE)
+            s = re.sub(r"\bFALSE\b", "0", s, flags=re.IGNORECASE)
+            # Handle ON CONFLICT ("Col1", "Col2") DO UPDATE SET ...
+            s = re.sub(r'\bON\s+CONFLICT\s*\(([^)]+)\)\s+DO\s+UPDATE\s+SET\b', r'ON CONFLICT(\1) DO UPDATE SET', s, flags=re.IGNORECASE)
+            return s, tuple(out_params)
+
+        def execute(self, sql, params=()):
+            s, p = self._translate(sql, params)
+            self._cur.execute(s, p)
+            self.rowcount = self._cur.rowcount
+
+        def executemany(self, sql, seq_of_params):
+            for params in seq_of_params:
+                self.execute(sql, params)
+
+        def fetchone(self):
+            return self._cur.fetchone()
+
+        def fetchall(self):
+            return self._cur.fetchall()
+
+    class _FakePipeline:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+
+    class _FakeConn:
+        def __init__(self, db_path, lock):
+            self._lock = lock
+            self._lock.acquire()
+            self._sq = sqlite3.connect(db_path, check_same_thread=False)
+            self._sq.execute("PRAGMA foreign_keys = ON")
+
+        def cursor(self):
+            return _FakeCursor(self)
+
+        def pipeline(self):
+            return _FakePipeline()
+
+        def commit(self):
+            self._sq.commit()
+
+        def rollback(self):
+            self._sq.rollback()
+
+        def close(self):
+            try:
+                self._sq.close()
+            finally:
+                if self._lock.locked():
+                    self._lock.release()
+
+    _DB_LOCK = threading.Lock()
+    _DB_PATH = ":memory:"
+
+    def _connect(dsn, **kwargs):
+        return _FakeConn(dsn, _DB_LOCK)
+
+    psycopg_mod.connect = _connect
+    sys.modules["psycopg"] = psycopg_mod
+
+if "gspread" not in sys.modules:
+    gspread_mod = types.ModuleType("gspread")
+    gspread_utils = types.ModuleType("gspread.utils")
+    google_mod = types.ModuleType("google")
+    google_oauth = types.ModuleType("google.oauth2")
+    google_sa = types.ModuleType("google.oauth2.service_account")
+
+    class _WorksheetNotFound(Exception): pass
+    class _Credentials:
+        @classmethod
+        def from_service_account_info(cls, info, scopes=None): return cls()
+        @classmethod
+        def from_service_account_file(cls, path, scopes=None): return cls()
+
+    gspread_mod.WorksheetNotFound = _WorksheetNotFound
+    gspread_mod.authorize = lambda creds: None
+    gspread_utils.rowcol_to_a1 = lambda r, c: f"R{r}C{c}"
+    google_sa.Credentials = _Credentials
+    sys.modules["gspread"] = gspread_mod
+    sys.modules["gspread.utils"] = gspread_utils
+    sys.modules["google"] = google_mod
+    sys.modules["google.oauth2"] = google_oauth
+    sys.modules["google.oauth2.service_account"] = google_sa
+
+# Import project modules
+WEB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if WEB_DIR not in sys.path:
+    sys.path.insert(0, WEB_DIR)
+
+import tempfile
+import allocator
+import app as web_app
+import sheets_sync
+
+
+class FakeWorksheet:
+    def __init__(self, title, rows=None):
+        self.title = title
+        self.rows = rows or []
+
+    def row_values(self, idx):
+        return self.rows[idx - 1] if 0 <= idx - 1 < len(self.rows) else []
+
+    def get_all_values(self):
+        return [list(r) for r in self.rows]
+
+    def clear(self):
+        self.rows = []
+
+    def update(self, rng, values, value_input_option=None):
+        self.rows = [list(r) for r in values]
+
+    def batch_update(self, updates):
+        pass
+
+
+class FakeSpreadsheet:
+    def __init__(self, tabs):
+        self._tabs = tabs  # title -> FakeWorksheet
+
+    def worksheets(self):
+        return list(self._tabs.values())
+
+    def worksheet(self, title):
+        if title not in self._tabs:
+            raise sys.modules["gspread"].WorksheetNotFound(title)
+        return self._tabs[title]
+
+    def add_worksheet(self, title, rows=1200, cols=15):
+        ws = FakeWorksheet(title, [])
+        self._tabs[title] = ws
+        return ws
+
+    def values_batch_get(self, ranges):
+        vrs = []
+        for rng in ranges:
+            # "'Tab Name'!1:1" or "'Tab Name'!A:Z"
+            title = rng.split("!")[0].strip("'")
+            ws = self._tabs.get(title)
+            vals = []
+            if ws:
+                vals = [ws.rows[0]] if rng.endswith("!1:1") and ws.rows else ws.rows
+            vrs.append({"values": [list(r) for r in vals]})
+        return {"valueRanges": vrs}
+
+
+def init_schema(db_path):
+    sq = sqlite3.connect(db_path)
+    sq.executescript("""
+        CREATE TABLE Registrations (
+            "Payment ID" TEXT PRIMARY KEY,
+            "Name" TEXT NOT NULL,
+            "Email" TEXT,
+            "Team Name" TEXT,
+            "Phone" TEXT,
+            "Total Males" INTEGER NOT NULL DEFAULT 0,
+            "Total Females" INTEGER NOT NULL DEFAULT 0,
+            "Ticket Type" TEXT,
+            "Amount" REAL,
+            "Status" TEXT,
+            "Registered At" TEXT,
+            "QR Generated" TEXT,
+            "Merged Into" TEXT REFERENCES Registrations("Payment ID")
+        );
+        CREATE TABLE Rooms (
+            "Hostel Name" TEXT NOT NULL,
+            "Room Number" INTEGER NOT NULL,
+            "Hostel Type" TEXT NOT NULL,
+            "Capacity" INTEGER NOT NULL,
+            "Bed" INTEGER NOT NULL,
+            "Lock Put" INTEGER NOT NULL DEFAULT 1,
+            "Password" TEXT,
+            "Cleaning" INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY ("Hostel Name", "Room Number")
+        );
+        CREATE TABLE Allocations (
+            "Hostel Name" TEXT NOT NULL,
+            "Room Number" INTEGER NOT NULL,
+            "Mem 1" TEXT REFERENCES Registrations("Payment ID"),
+            "Mem 2" TEXT REFERENCES Registrations("Payment ID"),
+            "Mem 3" TEXT REFERENCES Registrations("Payment ID"),
+            "Mem 4" TEXT REFERENCES Registrations("Payment ID"),
+            "Mem 5" TEXT REFERENCES Registrations("Payment ID"),
+            PRIMARY KEY ("Hostel Name", "Room Number"),
+            FOREIGN KEY ("Hostel Name", "Room Number") REFERENCES Rooms("Hostel Name", "Room Number")
+        );
+    """)
+    sq.commit()
+    sq.close()
+
+
+class TestTechfestHospitality(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.db_path = self.tmp.name
+        init_schema(self.db_path)
+        web_app.DATABASE_URL = self.db_path
+        web_app._logs_table_ensured = False
+        web_app._settings_table_ensured = False
+        web_app.ONLY_READY_ROOMS = True
+        self._orig_is_conf = sheets_sync.is_configured
+        sheets_sync.is_configured = lambda: False
+        self.client = web_app.app.test_client()
+
+    def tearDown(self):
+        sheets_sync.is_configured = self._orig_is_conf
+        try:
+            os.remove(self.db_path)
+        except OSError:
+            pass
+
+    def _seed_room(self, hostel, room, htype, cap, cleaning=1, lock_put=1, pwd="pw"):
+        sq = sqlite3.connect(self.db_path)
+        sq.execute(
+            'INSERT INTO Rooms ("Hostel Name","Room Number","Hostel Type","Capacity","Bed","Lock Put","Password","Cleaning") '
+            'VALUES (?,?,?,?,?,?,?,?)',
+            (hostel, room, htype, cap, cap, lock_put, pwd, cleaning),
+        )
+        sq.commit()
+        sq.close()
+
+    def _seed_reg(self, pid, name, email, m, f, team=None):
+        sq = sqlite3.connect(self.db_path)
+        sq.execute(
+            'INSERT INTO Registrations ("Payment ID","Name","Email","Team Name","Total Males","Total Females","Status") '
+            'VALUES (?,?,?,?,?,?,\'registration\')',
+            (pid, name, email, team, m, f),
+        )
+        sq.commit()
+        sq.close()
+
+    def _assert_invariants(self):
+        sq = sqlite3.connect(self.db_path)
+        rooms = {
+            (h, r): {"type": t, "cap": min(c, 5)}
+            for h, r, t, c in sq.execute('SELECT "Hostel Name","Room Number","Hostel Type","Capacity" FROM Rooms').fetchall()
+        }
+        regs = {
+            pid: {"m": max(0, m), "f": max(0, f), "merged_into": mi}
+            for pid, m, f, mi in sq.execute('SELECT "Payment ID","Total Males","Total Females","Merged Into" FROM Registrations').fetchall()
+        }
+        alloc_counts = {}
+        for row in sq.execute('SELECT "Hostel Name","Room Number","Mem 1","Mem 2","Mem 3","Mem 4","Mem 5" FROM Allocations').fetchall():
+            h, rn = row[0], row[1]
+            self.assertIn((h, rn), rooms, f"Allocation references unknown room {h} {rn}")
+            mems = [m for m in row[2:] if m]
+            self.assertLessEqual(len(mems), rooms[(h, rn)]["cap"], f"Room {h} {rn} over capacity!")
+            for m in mems:
+                self.assertIn(m, regs, f"Allocation references unknown registration {m}")
+                alloc_counts.setdefault(m, {"Boys": 0, "Girls": 0})
+                alloc_counts[m][rooms[(h, rn)]["type"]] += 1
+
+        # Verify no registration has more beds than their own count (if unmerged) or group count
+        for pid, counts in alloc_counts.items():
+            self.assertLessEqual(counts["Boys"], regs[pid]["m"], f"{pid} allotted too many Boys beds")
+            self.assertLessEqual(counts["Girls"], regs[pid]["f"], f"{pid} allotted too many Girls beds")
+        sq.close()
+
+    # --- SECTION 3: Allocator & Hostel Fill Order ---
+    def test_fill_order_skips_insufficient_hostel_and_returns(self):
+        # Hostel 15A: 0 beds; Hostel 15B: 12 beds; Hostel 15C: 30 beds
+        rooms = (
+            [{"hostel": "Hostel 15B", "horder": 1, "room": 100 + i, "cap": 3, "free": 3, "cleaning": True} for i in range(4)] +
+            [{"hostel": "Hostel 15C", "horder": 2, "room": 200 + i, "cap": 4, "free": 4, "cleaning": True} for i in range(7)] +
+            [{"hostel": "Hostel 15C", "horder": 2, "room": 207, "cap": 2, "free": 2, "cleaning": True}]
+        )
+        # 1. Group of 20 -> skips 15B (12), allots all 20 in 15C
+        p1 = allocator.plan_gender(rooms, 20)
+        self.assertIsNotNone(p1)
+        self.assertEqual(sum(c for _, c in p1), 20)
+        self.assertTrue(all(r["hostel"] == "Hostel 15C" for r, _ in p1))
+        for r, c in p1:
+            r["free"] -= c
+
+        # 2. Group of 8 -> returns to 15B!
+        p2 = allocator.plan_gender(rooms, 8)
+        self.assertIsNotNone(p2)
+        self.assertEqual(sum(c for _, c in p2), 8)
+        self.assertTrue(all(r["hostel"] == "Hostel 15B" for r, _ in p2))
+        for r, c in p2:
+            r["free"] -= c
+
+        # 3. Group of 4 -> remaining 4 beds in 15B!
+        p3 = allocator.plan_gender(rooms, 4)
+        self.assertIsNotNone(p3)
+        self.assertEqual(sum(c for _, c in p3), 4)
+        self.assertTrue(all(r["hostel"] == "Hostel 15B" for r, _ in p3))
+
+    def test_cross_hostel_fallback_when_no_single_hostel_fits(self):
+        rooms = [
+            {"hostel": "Hostel 15A", "horder": 0, "room": 101, "cap": 3, "free": 3, "cleaning": True},
+            {"hostel": "Hostel 15B", "horder": 1, "room": 101, "cap": 3, "free": 3, "cleaning": True},
+        ]
+        p = allocator.plan_gender(rooms, 5)
+        self.assertIsNotNone(p)
+        self.assertEqual(sum(c for _, c in p), 5)
+
+    # --- SECTION 2: Room Eligibility ---
+    def test_room_eligibility_cleaning_and_lock(self):
+        self._seed_room("Hostel 16A", 101, "Boys", 3, cleaning=0, lock_put=1)
+        self._seed_room("Hostel 16A", 102, "Boys", 3, cleaning=1, lock_put=0)
+        self._seed_reg("pay_1", "User 1", "u1@t.org", 2, 0)
+        r = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_1"}})
+        self.assertEqual(r.status_code, 400)
+
+        # Turn Cleaning=1 & Lock Put=1 on 101 -> now eligible!
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET "Cleaning"=1 WHERE "Room Number"=101')
+        sq.commit(); sq.close()
+
+        r2 = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_1"}})
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.get_json()["rooms"][0]["room"], 101)
+
+        # Turn Cleaning=0 on 101 -> existing valid allotment must NOT disappear!
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET "Cleaning"=0 WHERE "Room Number"=101')
+        sq.commit(); sq.close()
+        logs = self.client.get("/api/allotments").get_json()["allotments"]
+        self.assertEqual(len(logs), 1)
+        self._assert_invariants()
+
+    # --- SECTION 5 & 8: Validation, Idempotency & Group Merging ---
+    def test_validation_and_merging_and_idempotency(self):
+        for i in range(1, 5):
+            self._seed_room("Hostel 16A", 100 + i, "Boys", 3)
+            self._seed_room("Hostel 16C", 100 + i, "Girls", 2)
+        self._seed_reg("pay_zero", "Zero", "z@t.org", 0, 0)
+        self._seed_reg("pay_neg", "Neg", "n@t.org", -2, 0)
+        self._seed_reg("pay_b1", "Boy1", "b1@t.org", 2, 0, team="Alpha")
+        self._seed_reg("pay_g1", "Girl1", "g1@t.org", 0, 2, team="Beta")
+        self._seed_reg("pay_m1", "Mix1", "m1@t.org", 1, 1)
+
+        self.assertEqual(self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_zero"}}).status_code, 400)
+        self.assertEqual(self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_neg"}}).status_code, 400)
+        self.assertEqual(self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_unknown"}}).status_code, 404)
+
+        # Merge Boy1 (2M) + Girl1 (2F) + Mix1 (1M, 1F) -> 3M, 3F together
+        res = self.client.post("/api/app/allot", json={
+            "leader": {"payment_id": "pay_b1"},
+            "members": [{"email": "g1@t.org"}, {"payment_id": "pay_m1"}],
+        })
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(data["booking"]["males"], 3)
+        self.assertEqual(data["booking"]["females"], 3)
+
+        # Repeated request returns 409 already=True with existing rooms
+        dup = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_b1"}})
+        self.assertEqual(dup.status_code, 409)
+        self.assertTrue(dup.get_json()["already"])
+
+        # Scanning locked member returns 400 with already booked message
+        locked = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_g1"}})
+        self.assertEqual(locked.status_code, 400)
+        self.assertIn("pay_b1", locked.get_json()["error"])
+        self._assert_invariants()
+
+    # --- SECTION 6 & 7: Room Change & Audit History ---
+    def test_room_change_atomicity_and_audit_history(self):
+        self._seed_room("Hostel 15A", 101, "Boys", 2, cleaning=1, lock_put=1)
+        self._seed_room("Hostel 16A", 101, "Boys", 2, cleaning=1, lock_put=1)
+        self._seed_room("Hostel 16A", 102, "Boys", 2, cleaning=0, lock_put=1)  # unclean
+        self._seed_room("Hostel 16C", 101, "Girls", 2, cleaning=1, lock_put=1)
+        self._seed_reg("pay_c1", "Mover", "c1@t.org", 2, 0)
+
+        # Persist fill order: 15A first, then 16A
+        with self.client.session_transaction() as sess:
+            sess["desk_auth"] = True
+        self.client.post("/api/settings/fill-order", json={"fill_order": {"Boys": ["Hostel 15A", "Hostel 16A"], "Girls": ["Hostel 16C"]}, "only_ready_rooms": True})
+
+        r1 = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_c1"}})
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.get_json()["rooms"][0]["hostel"], "Hostel 15A")
+
+        # Invalid move: unclean room -> 404, original allotment intact!
+        bad1 = self.client.post("/api/allotments/pay_c1/rooms", json={"assignments": [{"hostel": "Hostel 16A", "room": 102, "beds": 2}]})
+        self.assertEqual(bad1.status_code, 404)
+        # Invalid move: wrong gender -> 400, original intact!
+        bad2 = self.client.post("/api/allotments/pay_c1/rooms", json={"assignments": [{"hostel": "Hostel 16C", "room": 101, "beds": 2}]})
+        self.assertEqual(bad2.status_code, 400)
+
+        # Valid move: 15A 101 -> 16A 101
+        ok = self.client.post("/api/allotments/pay_c1/rooms", json={"assignments": [{"hostel": "Hostel 16A", "room": 101, "beds": 2}], "note": "shifted"})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.get_json()["rooms"][0]["hostel"], "Hostel 16A")
+
+        # 15A 101 should now be free for the next Boys group!
+        self._seed_reg("pay_c2", "Next", "c2@t.org", 2, 0)
+        r2 = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_c2"}})
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.get_json()["rooms"][0]["hostel"], "Hostel 15A")
+
+        # Verify audit history preserved 2 entries (allot + room change)
+        sq = sqlite3.connect(self.db_path)
+        hist = sq.execute("SELECT rooms_summary FROM allotment_history WHERE payment_id='pay_c1' ORDER BY id").fetchall()
+        sq.close()
+        self.assertEqual(len(hist), 2)
+        self.assertIn("Hostel 15A", hist[0][0])
+        self.assertIn("Hostel 16A", hist[1][0])
+        self._assert_invariants()
+
+    # --- SECTION 4 & 10: Real Multi-Threaded Concurrency & Stress Tests ---
+    def test_concurrent_same_qr_and_stress_50_requests(self):
+        for i in range(1, 31):
+            self._seed_room("Hostel 16A", 100 + i, "Boys", 3)
+            self._seed_room("Hostel 16C", 100 + i, "Girls", 3)
+        for i in range(1, 51):
+            self._seed_reg(f"pay_s_{i:03d}", f"User {i}", f"u{i}@t.org", (i % 3) + 1, i % 2)
+
+        # 1. Three devices scanning the EXACT SAME Payment ID simultaneously
+        barrier3 = threading.Barrier(3)
+        same_results = []
+        def scan_same():
+            c = web_app.app.test_client()
+            barrier3.wait()
+            r = c.post("/api/app/allot", json={"leader": {"payment_id": "pay_s_001"}})
+            same_results.append(r.status_code)
+
+        threads = [threading.Thread(target=scan_same) for _ in range(3)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(sorted(same_results), [200, 409, 409], f"Expected 1 win + 2x409, got {same_results}")
+
+        # 2. 49 concurrent requests across 49 distinct groups
+        n_req = 49
+        barrier = threading.Barrier(n_req)
+        results = []
+        timings = []
+        def worker(idx):
+            c = web_app.app.test_client()
+            barrier.wait()
+            t0 = time.perf_counter()
+            r = c.post("/api/app/allot", json={"leader": {"payment_id": f"pay_s_{idx:03d}"}})
+            timings.append(time.perf_counter() - t0)
+            results.append(r.status_code)
+
+        wthreads = [threading.Thread(target=worker, args=(i,)) for i in range(2, 51)]
+        for t in wthreads: t.start()
+        for t in wthreads: t.join()
+
+        self.assertTrue(all(code in (200, 400) for code in results), f"Unexpected status codes: {results}")
+        self._assert_invariants()
+
+    # --- SECTION 1 & 11: Google Sheets Sync & Bad Sheet Data Resilience ---
+    def test_sheets_sync_and_bad_data_resilience(self):
+        fake_ss = FakeSpreadsheet({
+            "Registrations": FakeWorksheet("Registrations", [
+                ["Payment ID", "Name", "Email", "Team Name", "Phone", "Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated", "Merged Into"],
+                ["pay_sh_1", "Sh1", "s1@t.org", "T1", "999", "2", "-5", "Group", "₹1,899", "registration", "2026-12-01", "Yes", ""],
+            ]),
+            "Hostel 16A": FakeWorksheet("Hostel 16A", [
+                ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "pw1", "TRUE"],
+            ]),
+            "Allotments": FakeWorksheet("Allotments", [
+                ["Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5"],
+                ["Hostel 16A", "101", "pay_sh_1", "pay_sh_1", "", "", ""],
+                ["Hostel 16A", "999", "pay_typo", "", "", "", ""],  # Invalid row must not crash sync!
+            ]),
+        })
+        sheets_sync.is_configured = lambda: True
+        orig_get_ss = sheets_sync._get_spreadsheet
+        sheets_sync._get_spreadsheet = lambda: fake_ss
+        try:
+            res = sheets_sync.pull_sheet_to_db(web_app.get_conn, force=True)
+            self.assertTrue(res["synced"])
+            self.assertEqual(res["registrations"], 1)
+            self.assertEqual(res["rooms"], 1)
+            self.assertEqual(res["allocations"], 1)  # Skipped invalid row cleanly!
+            self._assert_invariants()
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+
+    # --- SECTION 12: Security & Auth ---
+    def test_auth_protects_admin_routes(self):
+        self.assertEqual(self.client.get("/desk").status_code, 302)
+        self.assertEqual(self.client.post("/api/scan", json={"payment_id": "pay_1"}).status_code, 401)
+        self.assertEqual(self.client.post("/api/reset").status_code, 401)
+        self.assertEqual(self.client.post("/api/settings/fill-order", json={}).status_code, 401)
+
+        bad_login = self.client.post("/desk/login", data={"password": "wrong"})
+        self.assertEqual(bad_login.status_code, 200)
+        self.assertIn("Incorrect desk password.", bad_login.data.decode("utf-8"))
+        ok_login = self.client.post("/desk/login", data={"password": web_app.DESK_PASSWORD})
+        self.assertEqual(ok_login.status_code, 302)
+        self.assertEqual(self.client.get("/desk").status_code, 200)
+
+    def test_stress_100_concurrent_requests_and_recovery(self):
+        # Tight capacity: 45 Boys beds, 30 Girls beds across 2 hostels each
+        for i in range(1, 16):
+            self._seed_room("Hostel 16A", 100 + i, "Boys", 3)
+            self._seed_room("Hostel 16C", 100 + i, "Girls", 2)
+        for i in range(1, 101):
+            self._seed_reg(f"pay_x_{i:03d}", f"X{i}", f"x{i}@t.org", (i % 2) + 1, i % 2)
+
+        n_req = 100
+        barrier = threading.Barrier(n_req)
+        results = []
+        timings = []
+
+        def worker(idx):
+            c = web_app.app.test_client()
+            barrier.wait()
+            t0 = time.perf_counter()
+            r = c.post("/api/app/allot", json={"leader": {"payment_id": f"pay_x_{idx:03d}"}})
+            timings.append(time.perf_counter() - t0)
+            results.append(r.status_code)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(1, 101)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+
+        ok_count = sum(1 for c in results if c == 200)
+        full_count = sum(1 for c in results if c == 400)
+        self.assertEqual(ok_count + full_count, 100)
+        self.assertGreater(ok_count, 0)
+        self.assertGreater(full_count, 0)
+        self._assert_invariants()
+
+    def test_sheets_outage_does_not_break_allotment(self):
+        self._seed_room("Hostel 16A", 101, "Boys", 3)
+        self._seed_reg("pay_out_1", "Out1", "o1@t.org", 2, 0)
+
+        sheets_sync.is_configured = lambda: True
+        orig_get_ss = sheets_sync._get_spreadsheet
+        def boom():
+            raise RuntimeError("APIError: [429]: Quota exceeded")
+        sheets_sync._get_spreadsheet = boom
+        try:
+            r = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_out_1"}})
+            self.assertEqual(r.status_code, 200)
+            self._assert_invariants()
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

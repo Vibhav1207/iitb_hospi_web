@@ -148,6 +148,18 @@ def ensure_allotment_logs_table(cur):
         )
         """
     )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS public.allotment_history (
+            id SERIAL PRIMARY KEY,
+            payment_id VARCHAR(50) NOT NULL,
+            action VARCHAR(32) NOT NULL DEFAULT 'allot',
+            rooms_summary TEXT,
+            note TEXT,
+            created_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+        """
+    )
     _logs_table_ensured = True
 
 
@@ -233,12 +245,19 @@ def upsert_allotment_log(cur, booking, rooms, note=None):
             note,
         ),
     )
+    cur.execute(
+        """
+        INSERT INTO public.allotment_history (payment_id, action, rooms_summary, note)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (booking["payment_id"], "update", rooms_summary, note),
+    )
 
 
 def _build_booking(cur, row):
     pid = row[0]
-    own_m = int(row[4] or 0)
-    own_f = int(row[5] or 0)
+    own_m = max(0, int(row[4] or 0))
+    own_f = max(0, int(row[5] or 0))
     merged_into_pid = row[6]
 
     merged_into = None
@@ -262,8 +281,8 @@ def _build_booking(cur, row):
     merged_members = []
     extra_m, extra_f = 0, 0
     for mrow in cur.fetchall():
-        mm = int(mrow[3] or 0)
-        mf = int(mrow[4] or 0)
+        mm = max(0, int(mrow[3] or 0))
+        mf = max(0, int(mrow[4] or 0))
         extra_m += mm
         extra_f += mf
         merged_members.append({
@@ -1053,8 +1072,8 @@ def list_allotments():
         logs_map = {
             r[0]: {
                 "note": r[1] or "",
-                "allotted_at": r[2].isoformat() if r[2] else None,
-                "updated_at": r[3].isoformat() if r[3] else None,
+                "allotted_at": r[2].isoformat() if hasattr(r[2], "isoformat") else (str(r[2]) if r[2] else None),
+                "updated_at": r[3].isoformat() if hasattr(r[3], "isoformat") else (str(r[3]) if r[3] else None),
             }
             for r in cur.fetchall()
         }

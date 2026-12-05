@@ -217,6 +217,17 @@ def _to_int(val, default=0):
         return default
 
 
+def _to_float(val):
+    s = str(val or "").strip().replace(",", "")
+    if not s:
+        return None
+    s = "".join(ch for ch in s if ch in "0123456789.-")
+    try:
+        return float(s) if s else None
+    except ValueError:
+        return None
+
+
 _alloc_state_lock = threading.Lock()
 _alloc_running = False
 _alloc_dirty = False
@@ -735,8 +746,7 @@ def sync_all_from_sheet(conn, include_allocations=True):
             pid = str(r.get("Payment ID", "")).strip()
             if not pid:
                 continue
-            amt_raw = str(r.get("Amount", "")).strip()
-            amt = float(amt_raw) if amt_raw else None
+            amt = _to_float(r.get("Amount"))
             reg_at = str(r.get("Registered At", "")).strip() or None
             merged_into = str(r.get("Merged Into", "")).strip() or None
             if merged_into and merged_into != pid:
@@ -747,8 +757,8 @@ def sync_all_from_sheet(conn, include_allocations=True):
                 str(r.get("Email", "")).strip() or None,
                 str(r.get("Team Name", "")).strip() or None,
                 str(r.get("Phone", "")).strip() or None,
-                _to_int(r.get("Total Males")),
-                _to_int(r.get("Total Females")),
+                max(0, _to_int(r.get("Total Males"))),
+                max(0, _to_int(r.get("Total Females"))),
                 str(r.get("Ticket Type", "")).strip() or None,
                 amt,
                 str(r.get("Status", "")).strip() or None,
@@ -838,6 +848,11 @@ def sync_all_from_sheet(conn, include_allocations=True):
         # 3. Upsert Allocations (only on explicit/forced Pull Sheet -> DB)
         alloc_count = 0
         if include_allocations:
+            cur.execute('SELECT "Payment ID" FROM Registrations')
+            valid_pids = {r[0] for r in cur.fetchall()}
+            cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
+            valid_rooms = {(str(h).strip(), int(rn)) for h, rn in cur.fetchall()}
+
             alloc_deletes = []
             alloc_upserts = []
             for al in alloc_records:
@@ -848,6 +863,10 @@ def sync_all_from_sheet(conn, include_allocations=True):
                 mems = [str(al.get(f"Mem {i}", "")).strip() or None for i in range(1, 6)]
                 if not any(mems):
                     alloc_deletes.append((hostel, room_no))
+                elif (hostel, room_no) not in valid_rooms:
+                    log.warning("Skipping sheet allocation for unknown room %s %s", hostel, room_no)
+                elif any(m and m not in valid_pids for m in mems):
+                    log.warning("Skipping sheet allocation for %s %s due to unknown Payment ID", hostel, room_no)
                 else:
                     alloc_upserts.append((hostel, room_no, *mems))
 
