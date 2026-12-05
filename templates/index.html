@@ -364,11 +364,21 @@
       </div>
       <div id="editSummary" class="muted" style="margin-bottom:10px"></div>
       <div id="editNeedBanner" class="banner warn" style="font-size:14px"></div>
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <b style="font-size:13px">Selected Rooms</b>
+        <button class="secondary sm" type="button" onclick="clearAllAssignments()">Clear All</button>
+      </div>
       <div id="editAssignments" style="margin-bottom:12px"></div>
-      <div class="row" style="margin-bottom:10px">
-        <select id="editRoomSelect"></select>
-        <input id="editRoomBeds" type="number" min="1" max="5" value="1" style="max-width:75px" />
-        <button class="secondary sm" onclick="addRoomAssignment()">Add Room</button>
+      <div class="stack" style="gap:8px;margin-bottom:10px">
+        <div class="row">
+          <select id="editHostelSelect" onchange="renderEditRoomOptions()"></select>
+          <select id="editRoomSelect" onchange="syncEditDefaultBeds()"></select>
+        </div>
+        <div class="row">
+          <input id="editRoomBeds" type="number" min="1" max="5" value="1" style="max-width:85px" />
+          <button class="secondary sm" type="button" onclick="addRoomAssignment()">+ Add Room</button>
+          <button class="secondary sm" type="button" onclick="replaceWithSelectedRoom()">Move Here (Replace)</button>
+        </div>
       </div>
       <div style="margin-bottom:12px">
         <input id="editNote" placeholder="Optional note (e.g. shifted on request)" style="width:100%" />
@@ -807,17 +817,89 @@ function switchTab(tab) {
       banner.textContent = `Assigned: ${boys}/${editingAllotment.males} Boys · ${girls}/${editingAllotment.females} Girls`;
       document.getElementById("saveRoomsBtn").disabled = !match;
 
-      const sel = document.getElementById("editRoomSelect");
-      const opts = [];
+      const hostels = [];
+      const seenH = new Set();
       for (const r of roomsCache) {
         const key = `${r.hostel}::${r.room}`;
         const effFree = r.free + (heldMap[key] || 0) - (assignedMap[key] || 0);
         if (effFree <= 0) continue;
         if (r.type === "Boys" && editingAllotment.males === 0) continue;
         if (r.type === "Girls" && editingAllotment.females === 0) continue;
-        opts.push(`<option value="${esc(key)}">${esc(r.type)} · ${esc(r.hostel)} ${esc(r.room)} (${effFree} free${r.password ? ` · pw: ${esc(r.password)}` : ""})</option>`);
+        if (!seenH.has(r.hostel)) {
+          seenH.add(r.hostel);
+          hostels.push({ hostel: r.hostel, type: r.type });
+        }
       }
-      sel.innerHTML = opts.length ? opts.join("") : '<option value="">No free rooms available</option>';
+      const hSel = document.getElementById("editHostelSelect");
+      const prevH = hSel.value;
+      hSel.innerHTML = hostels.length
+        ? hostels.map(h => `<option value="${esc(h.hostel)}">${esc(h.type)} · ${esc(h.hostel)}</option>`).join("")
+        : '<option value="">No hostels available</option>';
+      if (prevH && seenH.has(prevH)) hSel.value = prevH;
+      renderEditRoomOptions(heldMap, assignedMap, boys, girls);
+    }
+
+    function renderEditRoomOptions(heldMap, assignedMap, curBoys, curGirls) {
+      if (!editingAllotment) return;
+      if (!heldMap) {
+        heldMap = {};
+        for (const r of (editingAllotment.rooms || [])) heldMap[`${r.hostel}::${r.room}`] = r.mine;
+        assignedMap = {};
+        curBoys = 0; curGirls = 0;
+        for (const a of editingAssignments) {
+          assignedMap[`${a.hostel}::${a.room}`] = (assignedMap[`${a.hostel}::${a.room}`] || 0) + a.beds;
+          if (a.type === "Boys") curBoys += a.beds;
+          else curGirls += a.beds;
+        }
+      }
+      const chosenHostel = document.getElementById("editHostelSelect").value;
+      const sel = document.getElementById("editRoomSelect");
+      const opts = [];
+      for (const r of roomsCache) {
+        if (r.hostel !== chosenHostel) continue;
+        const key = `${r.hostel}::${r.room}`;
+        const effFree = r.free + (heldMap[key] || 0) - (assignedMap[key] || 0);
+        if (effFree <= 0) continue;
+        opts.push(`<option value="${esc(key)}" data-free="${effFree}" data-type="${esc(r.type)}">Room ${esc(r.room)} (${effFree} free${r.password ? ` · pw: ${esc(r.password)}` : ""})</option>`);
+      }
+      sel.innerHTML = opts.length ? opts.join("") : '<option value="">No free rooms in this hostel</option>';
+      syncEditDefaultBeds(curBoys, curGirls);
+    }
+
+    function syncEditDefaultBeds(curBoys, curGirls) {
+      if (!editingAllotment) return;
+      if (curBoys === undefined) {
+        curBoys = editingAssignments.filter(a => a.type === "Boys").reduce((s, a) => s + a.beds, 0);
+        curGirls = editingAssignments.filter(a => a.type === "Girls").reduce((s, a) => s + a.beds, 0);
+      }
+      const sel = document.getElementById("editRoomSelect");
+      const opt = sel.options[sel.selectedIndex];
+      if (!opt || !opt.value) return;
+      const effFree = parseInt(opt.getAttribute("data-free") || "1", 10);
+      const rtype = opt.getAttribute("data-type") || "Boys";
+      const rem = rtype === "Boys" ? Math.max(1, editingAllotment.males - curBoys) : Math.max(1, editingAllotment.females - curGirls);
+      document.getElementById("editRoomBeds").value = Math.min(effFree, rem);
+    }
+
+    function clearAllAssignments() {
+      editingAssignments = [];
+      renderEditState();
+    }
+
+    function replaceWithSelectedRoom() {
+      const key = document.getElementById("editRoomSelect").value;
+      if (!key || !editingAllotment) return;
+      const [hostel, roomStr] = key.split("::");
+      const room = parseInt(roomStr, 10);
+      const meta = roomsCache.find(r => r.hostel === hostel && r.room === room);
+      if (!meta) return;
+      const need = meta.type === "Boys" ? editingAllotment.males : editingAllotment.females;
+      const held = ((editingAllotment.rooms || []).find(r => r.hostel === hostel && r.room === room)?.mine) || 0;
+      const effFree = meta.free + held;
+      const beds = Math.min(effFree, Math.max(1, need));
+      editingAssignments = editingAssignments.filter(a => a.type !== meta.type);
+      editingAssignments.push({ hostel, room, type: meta.type, beds });
+      renderEditState();
     }
 
     function updateAssignmentBeds(idx, val) {
@@ -871,7 +953,7 @@ function switchTab(tab) {
         await loadAllotments();
         await loadStats();
         // Rooms freed by the move show as available straight away.
-        await loadRoomsDirectory(true);
+        if (typeof loadRoomsDirectory === "function") await loadRoomsDirectory(true);
       } catch (e) {
         errEl.textContent = "Cannot reach server: " + e;
         errEl.style.display = "block";
