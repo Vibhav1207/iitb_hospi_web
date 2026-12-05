@@ -651,10 +651,10 @@ tr.room-row-full:hover td {
   line-height: 1.15;
 }
 .room-hero-beds {
-  font-size: 15px;
+  font-size: 18px;
   font-weight: 700;
-  color: var(--text-secondary);
-  margin-top: 4px;
+  color: #e2e8f0;
+  margin-top: 5px;
 }
 .room-hero-num {
   font-size: 28px;

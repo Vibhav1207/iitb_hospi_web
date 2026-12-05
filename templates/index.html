@@ -324,7 +324,7 @@
             </div>
             <div class="room-hero-right">
               <div class="room-hero-hostel">${esc(r.hostel)}</div>
-              <div class="room-hero-beds">${r.mine} ${r.mine === 1 ? "bed" : "beds"}</div>
+              <div class="room-hero-beds">${esc(r.type ? r.type + " · " : "")}${r.mine} ${r.mine === 1 ? "bed" : "beds"}</div>
             </div>
           </div>`;
         }
