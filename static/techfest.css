@@ -629,19 +629,32 @@ tr.room-row-full:hover td {
   margin: 14px 0 16px;
 }
 .room-hero-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
   background: linear-gradient(145deg, rgba(22, 20, 58, 0.96), rgba(14, 13, 38, 0.98));
   border: 1.5px solid rgba(99, 179, 255, 0.55);
   border-radius: 6px;
-  padding: 14px 16px;
+  padding: 16px 20px;
   box-shadow: 0 0 18px rgba(72, 149, 255, 0.16);
 }
+.room-hero-right {
+  text-align: right;
+}
 .room-hero-hostel {
-  font-size: 13px;
+  font-size: 24px;
+  font-weight: 800;
+  color: #93c5fd;
+  letter-spacing: 0.02em;
+  line-height: 1.15;
+}
+.room-hero-beds {
+  font-size: 15px;
   font-weight: 700;
   color: var(--text-secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  margin-bottom: 6px;
+  margin-top: 4px;
 }
 .room-hero-num {
   font-size: 28px;
