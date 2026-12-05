@@ -563,7 +563,7 @@ def pull_sheet_to_db(get_conn, force=False):
         threading.Thread(target=_run_pull_once, args=(get_conn,), daemon=True).start()
         return {"synced": False, "reason": "Background sync started."}
 
-    return _run_pull_once(get_conn, max_age=max_age)
+    return _run_pull_once(get_conn)
 
 
 def refresh_from_sheet(get_conn, max_age=0.0, wait_seconds=20.0):
