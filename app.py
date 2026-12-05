@@ -1612,10 +1612,14 @@ def reset_allotments():
         ensure_allotment_logs_table(cur)
         cur.execute("DELETE FROM Allocations")
         cur.execute("DELETE FROM public.allotment_logs")
-        cur.execute('UPDATE Registrations SET "Merged Into" = NULL WHERE "Merged Into" IS NOT NULL')
+        cur.execute(
+            'UPDATE Registrations SET "Merged Into" = NULL '
+            'WHERE "Merged Into" IS NOT NULL RETURNING "Payment ID"'
+        )
+        cleared_merged_pids = [r[0] for r in cur.fetchall()]
         conn.commit()
         if sheets_sync.is_configured():
-            sheets_sync.sync_all_to_sheet(conn)
+            sheets_sync.push_reset_updates(get_conn, cleared_merged_pids)
         return jsonify(ok=True, message="All allotments and group merges cleared to 0.")
     except Exception as e:
         if conn is not None:

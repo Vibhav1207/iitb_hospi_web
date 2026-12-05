@@ -686,6 +686,24 @@ def _push_allotted_sync(get_conn):
         ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
 
 
+def push_reset_updates(get_conn, cleared_merged_pids=None):
+    """Clear Allotments, Allotted Rooms, Merged Into, and green room colors in Google Sheets."""
+    if not is_configured():
+        return
+    if cleared_merged_pids:
+        push_registration_updates(get_conn, cleared_merged_pids)
+    try:
+        _push_allocations_sync(get_conn)
+    except Exception as exc:
+        log.exception("Failed to clear Allotments tab on reset; queuing retry")
+        _record_failed_push("allocations", None, exc, get_conn=get_conn)
+    try:
+        _push_allotted_sync(get_conn)
+    except Exception as exc:
+        log.exception("Failed to clear Allotted Rooms tab on reset; queuing retry")
+        _record_failed_push("allotted_rooms", None, exc, get_conn=get_conn)
+
+
 def push_allotted_rooms(get_conn):
     """Push the full 'Allotted Rooms' summary tab to Google Sheets (coalescing concurrent calls)."""
     global _allotted_running, _allotted_dirty
