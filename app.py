@@ -395,6 +395,7 @@ def load_rooms(cur, gender):
 
 def write_room(cur, room, pid, count):
     """Put `count` beds for pid into the first empty Mem slots of the room."""
+    orig_count = count
     members = list(room["members"])
     for i in range(len(members)):
         if count and not members[i]:
@@ -402,17 +403,18 @@ def write_room(cur, room, pid, count):
             count -= 1
     if count:
         raise RuntimeError(f"Room {room['hostel']} {room['room']} has no space left.")
-    if room["has_row"]:
-        cur.execute(
-            'UPDATE Allocations SET ' + ", ".join(f'"{c}" = %s' for c in MEM_COLS) +
-            ' WHERE "Hostel Name" = %s AND "Room Number" = %s',
-            (*members, room["hostel"], room["room"]))
-    else:
-        cur.execute(
-            'INSERT INTO Allocations ("Hostel Name", "Room Number", '
-            + ", ".join(f'"{c}"' for c in MEM_COLS) + ") VALUES (%s, %s, %s, %s, %s, %s, %s)",
-            (room["hostel"], room["room"], *members))
+    cur.execute(
+        'INSERT INTO Allocations ("Hostel Name", "Room Number", '
+        + ", ".join(f'"{c}"' for c in MEM_COLS) +
+        ') VALUES (%s, %s, %s, %s, %s, %s, %s) '
+        'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
+        + ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in MEM_COLS),
+        (room["hostel"], room["room"], *members),
+    )
+    room["has_row"] = True
     room["members"] = members
+    if "free" in room:
+        room["free"] = max(room["free"] - orig_count, 0)
 
 
 def occupant_details(cur, room_list):
