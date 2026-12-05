@@ -33,7 +33,7 @@ ROOM_HEADERS = [
 ALLOC_HEADERS = [
     "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5",
 ]
-ALLOC_TAB = os.environ.get("ALLOC_SHEET_TAB", "Sheet4").strip() or "Sheet4"
+ALLOC_TAB = os.environ.get("ALLOC_SHEET_TAB", "Allotments").strip() or "Allotments"
 ALLOTTED_TAB = os.environ.get("ALLOTTED_SHEET_TAB", "Allotted Rooms").strip() or "Allotted Rooms"
 
 ALLOTTED_HEADERS = [
