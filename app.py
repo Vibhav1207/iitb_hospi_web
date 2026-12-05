@@ -359,11 +359,13 @@ def write_group_plan(cur, plan, booking, gender):
 
 
 def load_rooms(cur, gender):
-    """All rooms of one gender with their current occupants (no custom fill-order override)."""
-    # "Only ready rooms" is a saved setting (Cleaning = TRUE and Lock Put = TRUE).
+    """All rooms of one gender with their current occupants, ordered by Fill Order."""
     only_ready = ONLY_READY_ROOMS
+    order = FILL_ORDER.get(gender, [])
     try:
-        only_ready = get_app_settings(cur)["only_ready_rooms"]
+        settings = get_app_settings(cur)
+        only_ready = settings["only_ready_rooms"]
+        order = settings["fill_order"].get(gender, [])
     except Exception:
         pass
 
@@ -388,7 +390,7 @@ def load_rooms(cur, gender):
             "hostel": row[0], "room": int(row[1]), "cap": cap, "password": row[3],
             "members": members, "free": max(cap - used, 0), "has_row": bool(row[9]),
             "cleaning": bool(row[10]), "lock_put": bool(row[11]),
-            "horder": 0,
+            "horder": order.index(row[0]) if row[0] in order else len(order),
         })
     return rooms
 
@@ -1108,6 +1110,56 @@ def list_allotments():
         return jsonify(ok=True, allotments=out)
     except Exception as e:
         app.logger.exception("list_allotments failed")
+        return jsonify(ok=False, error=f"Server error: {e}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.get("/api/hostels/summary")
+def hostels_summary():
+    """Return per-hostel room and bed availability grouped by Boys and Girls in fill order."""
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        out = {}
+        for gender in ("Boys", "Girls"):
+            rooms = load_rooms(cur, gender)
+            by_h = {}
+            for r in rooms:
+                h = by_h.setdefault(r["hostel"], {
+                    "hostel": r["hostel"],
+                    "horder": r["horder"],
+                    "total_rooms": 0,
+                    "empty_rooms": 0,
+                    "partial_rooms": 0,
+                    "full_rooms": 0,
+                    "rooms_with_free": 0,
+                    "total_beds": 0,
+                    "free_beds": 0,
+                })
+                h["total_rooms"] += 1
+                h["total_beds"] += r["cap"]
+                h["free_beds"] += r["free"]
+                if r["free"] == r["cap"]:
+                    h["empty_rooms"] += 1
+                    h["rooms_with_free"] += 1
+                elif r["free"] > 0:
+                    h["partial_rooms"] += 1
+                    h["rooms_with_free"] += 1
+                else:
+                    h["full_rooms"] += 1
+            items = sorted(by_h.values(), key=lambda x: (x["horder"], x["hostel"]))
+            for idx, item in enumerate(items, start=1):
+                item["fill_rank"] = idx
+            out[gender] = items
+        return jsonify(ok=True, hostels=out)
+    except Exception as e:
+        app.logger.exception("hostels_summary failed")
         return jsonify(ok=False, error=f"Server error: {e}"), 500
     finally:
         if conn is not None:

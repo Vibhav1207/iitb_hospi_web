@@ -52,9 +52,23 @@
 <main>
   <div class="tabs">
     <button class="tab-btn active" id="tabLogsBtn" onclick="switchTab('logs')">Allotted Rooms / Logs</button>
+    <button class="tab-btn" id="tabHostelsBtn" onclick="switchTab('hostels')">Hostel Rooms Left</button>
     <button class="tab-btn" id="tabSheetBtn" onclick="switchTab('sheet')">Live Google Sheet</button>
     <button class="tab-btn" id="tabScanBtn" onclick="switchTab('scan')">Desk Scanner</button>
-    <button class="tab-btn" id="tabSettingsBtn" onclick="switchTab('settings')" style="display:none">Fill Order &amp; Rooms</button>
+    <button class="tab-btn" id="tabSettingsBtn" onclick="switchTab('settings')">Fill Order &amp; Rooms</button>
+  </div>
+
+  <div id="hostelsView" style="display:none">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px">
+        <div>
+          <b>Per-Hostel Rooms &amp; Beds Left</b>
+          <div class="muted">Ordered by your current Boys / Girls fill priority (updates every 5s)</div>
+        </div>
+        <button class="secondary sm" onclick="loadHostelsSummary()">Refresh</button>
+      </div>
+      <div id="hostelsBody" class="muted">Loading hostel summary…</div>
+    </div>
   </div>
 
   <div id="logsView">
