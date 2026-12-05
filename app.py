@@ -614,7 +614,6 @@ def scan():
 
 @app.get("/api/stats")
 def stats():
-    refresh_from_sheet(max_age=5)
     conn = None
     try:
         conn = get_conn()
