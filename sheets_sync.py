@@ -522,7 +522,7 @@ def push_registration_updates(get_conn, pids):
     _run_push(_run)
 
 
-def _run_pull_once(get_conn, max_age=0.0):
+def _run_pull_once(get_conn, max_age=0.0, include_allocations=True):
     global _last_pull_ts
     # Never read the sheet while one of our own pushes is still in flight.
     deadline = time.monotonic() + 5.0
@@ -538,7 +538,7 @@ def _run_pull_once(get_conn, max_age=0.0):
         conn = None
         try:
             conn = get_conn()
-            counts = sync_all_from_sheet(conn)
+            counts = sync_all_from_sheet(conn, include_allocations=include_allocations)
             _last_pull_ts = time.monotonic()
             return {"synced": True, **counts}
         except Exception as e:
@@ -566,10 +566,15 @@ def pull_sheet_to_db(get_conn, force=False):
     if not force:
         if (now - _last_pull_ts) < PULL_INTERVAL_SEC or _pull_lock.locked():
             return {"synced": False, "reason": "Recently synced."}
-        threading.Thread(target=_run_pull_once, args=(get_conn,), daemon=True).start()
+        threading.Thread(
+            target=_run_pull_once,
+            args=(get_conn,),
+            kwargs={"include_allocations": False},
+            daemon=True,
+        ).start()
         return {"synced": False, "reason": "Background sync started."}
 
-    return _run_pull_once(get_conn)
+    return _run_pull_once(get_conn, include_allocations=True)
 
 
 def refresh_from_sheet(get_conn, max_age=0.0, wait_seconds=5.0):
@@ -682,7 +687,7 @@ def sync_all_to_sheet(conn):
     }
 
 
-def sync_all_from_sheet(conn):
+def sync_all_from_sheet(conn, include_allocations=True):
     """Pull Registrations, Rooms, and Allocations from Google Sheets into PostgreSQL."""
     if not is_configured():
         raise RuntimeError("Google Sheets env vars (GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_JSON) are not set.")
@@ -830,35 +835,37 @@ def sync_all_from_sheet(conn):
                     stale_rooms,
                 )
 
-        # 3. Upsert Allocations
-        alloc_deletes = []
-        alloc_upserts = []
-        for al in alloc_records:
-            hostel = str(al.get("Hostel Name", "")).strip()
-            room_no = _to_int(al.get("Room Number"), default=-1)
-            if not hostel or room_no < 0:
-                continue
-            mems = [str(al.get(f"Mem {i}", "")).strip() or None for i in range(1, 6)]
-            if not any(mems):
-                alloc_deletes.append((hostel, room_no))
-            else:
-                alloc_upserts.append((hostel, room_no, *mems))
+        # 3. Upsert Allocations (only on explicit/forced Pull Sheet -> DB)
+        alloc_count = 0
+        if include_allocations:
+            alloc_deletes = []
+            alloc_upserts = []
+            for al in alloc_records:
+                hostel = str(al.get("Hostel Name", "")).strip()
+                room_no = _to_int(al.get("Room Number"), default=-1)
+                if not hostel or room_no < 0:
+                    continue
+                mems = [str(al.get(f"Mem {i}", "")).strip() or None for i in range(1, 6)]
+                if not any(mems):
+                    alloc_deletes.append((hostel, room_no))
+                else:
+                    alloc_upserts.append((hostel, room_no, *mems))
 
-        if alloc_deletes:
-            cur.executemany(
-                'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                alloc_deletes,
-            )
-        alloc_count = len(alloc_upserts)
-        if alloc_upserts:
-            cur.executemany(
-                'INSERT INTO Allocations ("Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5") '
-                'VALUES (%s, %s, %s, %s, %s, %s, %s) '
-                'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
-                '"Mem 1" = EXCLUDED."Mem 1", "Mem 2" = EXCLUDED."Mem 2", "Mem 3" = EXCLUDED."Mem 3", '
-                '"Mem 4" = EXCLUDED."Mem 4", "Mem 5" = EXCLUDED."Mem 5"',
-                alloc_upserts,
-            )
+            if alloc_deletes:
+                cur.executemany(
+                    'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                    alloc_deletes,
+                )
+            alloc_count = len(alloc_upserts)
+            if alloc_upserts:
+                cur.executemany(
+                    'INSERT INTO Allocations ("Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5") '
+                    'VALUES (%s, %s, %s, %s, %s, %s, %s) '
+                    'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
+                    '"Mem 1" = EXCLUDED."Mem 1", "Mem 2" = EXCLUDED."Mem 2", "Mem 3" = EXCLUDED."Mem 3", '
+                    '"Mem 4" = EXCLUDED."Mem 4", "Mem 5" = EXCLUDED."Mem 5"',
+                    alloc_upserts,
+                )
 
     conn.commit()
     return {
