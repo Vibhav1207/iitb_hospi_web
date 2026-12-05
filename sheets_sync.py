@@ -47,7 +47,7 @@ ALLOTTED_HEADERS = [
 _sheet_lock = threading.Lock()
 _pull_lock = threading.Lock()
 _last_pull_ts = 0.0
-PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "10"))
+PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "5"))
 
 # Pushes run in background threads. A forced pull (right before allotting) waits
 # for them: reading the sheet while a push is still in flight would pull the
@@ -524,9 +524,11 @@ def push_registration_updates(get_conn, pids):
     _run_push(_run)
 
 
-def _run_pull_once(get_conn):
+def _run_pull_once(get_conn, max_age=0.0):
     global _last_pull_ts
     with _pull_lock:
+        if max_age > 0 and (time.monotonic() - _last_pull_ts) < max_age:
+            return {"synced": False, "reason": "Sheet data is already fresh."}
         conn = None
         try:
             conn = get_conn()
@@ -561,7 +563,7 @@ def pull_sheet_to_db(get_conn, force=False):
         threading.Thread(target=_run_pull_once, args=(get_conn,), daemon=True).start()
         return {"synced": False, "reason": "Background sync started."}
 
-    return _run_pull_once(get_conn)
+    return _run_pull_once(get_conn, max_age=max_age)
 
 
 def refresh_from_sheet(get_conn, max_age=0.0, wait_seconds=20.0):
@@ -587,7 +589,7 @@ def refresh_from_sheet(get_conn, max_age=0.0, wait_seconds=20.0):
                 return {"synced": False, "reason": "Sheet push in progress."}
             _push_cond.wait(left)
 
-    return _run_pull_once(get_conn)
+    return _run_pull_once(get_conn, max_age=max_age)
 
 
 def sync_all_to_sheet(conn):

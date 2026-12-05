@@ -534,8 +534,8 @@ def scan():
     if not pid:
         return jsonify(ok=False, error="No Payment ID in QR."), 400
 
-    # Fresh rooms, capacities and availability flags straight from the Sheet.
-    refresh_from_sheet()
+    # Fresh rooms, capacities and availability flags from Sheet (max 4s stale).
+    refresh_from_sheet(max_age=4)
 
     conn = None
     try:
@@ -869,8 +869,8 @@ def app_allot():
     members_input = body.get("members") or []
     note = str(body.get("note") or "").strip() or None
 
-    # Fresh rooms, capacities and availability flags straight from the Sheet.
-    refresh_from_sheet()
+    # Fresh rooms, capacities and availability flags from Sheet (max 4s stale).
+    refresh_from_sheet(max_age=4)
 
     conn = None
     try:
@@ -1168,8 +1168,8 @@ def update_allotment_rooms(raw_pid):
     if not pid:
         return jsonify(ok=False, error="Payment ID is required."), 400
 
-    # Fresh rooms, capacities and availability flags straight from the Sheet.
-    refresh_from_sheet()
+    # Fresh rooms, capacities and availability flags from Sheet (max 4s stale).
+    refresh_from_sheet(max_age=4)
 
     conn = None
     try:
