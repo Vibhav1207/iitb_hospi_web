@@ -330,7 +330,7 @@
                  <thead><tr><th>Member</th><th>Hostel</th><th>Room</th><th>Password</th></tr></thead><tbody>`;
         for (const m of d.members)
           html += `<tr><td>${esc(m.member)}</td><td>${esc(m.hostel)}</td>
-                   <td><b>${esc(m.room)}</b></td><td class="mono">${esc(m.password || "—")}</td></tr>`;
+                   <td style="font-size:16px;font-weight:800;color:#fff">Room ${esc(m.room)}</td><td><span class="pw-chip" style="margin-left:0;font-size:15px">${esc(m.password || "—")}</span></td></tr>`;
         html += `</tbody></table></div>`;
       }
       if (d.rooms && d.rooms.length) {
