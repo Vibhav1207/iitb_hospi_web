@@ -101,6 +101,20 @@ def get_conn():
     return psycopg.connect(DATABASE_URL, autocommit=False, connect_timeout=10)
 
 
+def refresh_from_sheet(max_age=0.0):
+    """Fetch the latest Sheet into the DB before a room decision.
+
+    max_age=0 -> always pull (allotment time). Display endpoints pass a few
+    seconds so they stay live without hammering the Sheets API. A Sheet failure
+    must never block allotting: we fall back to the DB as-is.
+    """
+    try:
+        return sheets_sync.refresh_from_sheet(get_conn, max_age=max_age)
+    except Exception:
+        app.logger.exception("Sheet refresh failed")
+        return {"synced": False, "reason": "Sheet refresh failed."}
+
+
 def lock_for_allotment(cur):
     """Only one desk/request can allot or merge at a time, so two desks never
     get the same bed. The advisory lock is released automatically on commit/rollback."""
@@ -346,6 +360,13 @@ def write_group_plan(cur, plan, booking, gender):
 
 def load_rooms(cur, gender):
     """All rooms of one gender with their current occupants (no custom fill-order override)."""
+    # "Only ready rooms" is a saved setting (Cleaning = TRUE and Lock Put = TRUE).
+    only_ready = ONLY_READY_ROOMS
+    try:
+        only_ready = get_app_settings(cur)["only_ready_rooms"]
+    except Exception:
+        pass
+
     sql = (
         'SELECT r."Hostel Name", r."Room Number", r."Capacity", r."Password", '
         + ", ".join(f'a."{c}"' for c in MEM_COLS) +
@@ -355,7 +376,7 @@ def load_rooms(cur, gender):
         'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
         'WHERE r."Hostel Type" = %s'
     )
-    if ONLY_READY_ROOMS:
+    if only_ready:
         sql += ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE'
     cur.execute(sql, (gender,))
     rooms = []
@@ -513,6 +534,9 @@ def scan():
     if not pid:
         return jsonify(ok=False, error="No Payment ID in QR."), 400
 
+    # Fresh rooms, capacities and availability flags straight from the Sheet.
+    refresh_from_sheet()
+
     conn = None
     try:
         conn = get_conn()
@@ -590,6 +614,7 @@ def scan():
 
 @app.get("/api/stats")
 def stats():
+    refresh_from_sheet(max_age=5)
     conn = None
     try:
         conn = get_conn()
@@ -844,6 +869,9 @@ def app_allot():
     members_input = body.get("members") or []
     note = str(body.get("note") or "").strip() or None
 
+    # Fresh rooms, capacities and availability flags straight from the Sheet.
+    refresh_from_sheet()
+
     conn = None
     try:
         conn = get_conn()
@@ -1093,7 +1121,7 @@ def list_available_rooms():
     """Return all rooms with capacity, free beds, and current occupants for room reassignment."""
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
+        refresh_from_sheet(max_age=5)
         conn = get_conn()
         cur = conn.cursor()
         out = []
@@ -1139,6 +1167,9 @@ def update_allotment_rooms(raw_pid):
 
     if not pid:
         return jsonify(ok=False, error="Payment ID is required."), 400
+
+    # Fresh rooms, capacities and availability flags straight from the Sheet.
+    refresh_from_sheet()
 
     conn = None
     try:

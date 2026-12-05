@@ -49,6 +49,38 @@ _pull_lock = threading.Lock()
 _last_pull_ts = 0.0
 PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "10"))
 
+# Pushes run in background threads. A forced pull (right before allotting) waits
+# for them: reading the sheet while a push is still in flight would pull the
+# pre-push rooms back into the DB and hand out a bed that is already taken.
+_push_cond = threading.Condition()
+_pending_pushes = 0
+
+
+def _begin_push():
+    global _pending_pushes
+    with _push_cond:
+        _pending_pushes += 1
+
+
+def _end_push():
+    global _pending_pushes
+    with _push_cond:
+        _pending_pushes -= 1
+        _push_cond.notify_all()
+
+
+def _run_push(fn):
+    """Run a push in the background and count it until it finishes."""
+    _begin_push()
+
+    def _wrapped():
+        try:
+            fn()
+        finally:
+            _end_push()
+
+    threading.Thread(target=_wrapped, daemon=True).start()
+
 
 def is_configured():
     return bool(
@@ -83,6 +115,83 @@ def _get_or_create_tab(ss, title, headers):
     if not first_row:
         ws.update("A1", [headers])
     return ws
+
+
+def _looks_like_rooms_tab(headers):
+    """A tab is a rooms tab when it has room columns and is not an allocations tab."""
+    hdr = [str(h).strip().lower() for h in headers]
+    return (
+        "room number" in hdr
+        and ("capacity" in hdr or "beds" in hdr)
+        and "mem 1" not in hdr
+        and "payment id" not in hdr
+    )
+
+
+def _forced_room_tabs():
+    return [t.strip() for t in os.environ.get("ROOM_SHEET_TABS", "").split(",") if t.strip()]
+
+
+def _rooms_worksheets(ss):
+    """The tabs that hold room rows: fixed ROOM_SHEET_TABS, or every rooms-looking tab.
+
+    If any per-hostel tab exists (anything but the legacy 'Rooms' tab), the legacy
+    tab is ignored so an old copy cannot shadow the per-hostel tabs.
+    """
+    forced = _forced_room_tabs()
+    if forced:
+        return [_get_or_create_tab(ss, title, ROOM_HEADERS) for title in forced]
+
+    found = []
+    for ws in ss.worksheets():
+        try:
+            headers = ws.row_values(1)
+        except Exception:
+            continue
+        if _looks_like_rooms_tab(headers):
+            found.append(ws)
+    per_hostel = [ws for ws in found if str(ws.title).strip().lower() != "rooms"]
+    return per_hostel or found
+
+
+def read_room_records(ss):
+    """Room rows from the single 'Rooms' tab OR one tab per hostel (e.g. 'Hostel 16A').
+
+    'Hostel Name' comes from its own column when present, otherwise from the tab
+    title, so a tab named 'Hostel 16A' only needs Room Number / Capacity columns.
+    """
+    by_key = {}
+    for ws in _rooms_worksheets(ss):
+        tab_name = str(ws.title).strip()
+        for rec in ws.get_all_records():
+            row = {str(k).strip(): v for k, v in rec.items()}
+            hostel = str(row.get("Hostel Name") or row.get("Hostel") or "").strip()
+            if not hostel and tab_name.lower() not in ("rooms", "room", "all rooms"):
+                hostel = tab_name
+            room_no = _to_int(row.get("Room Number"), default=-1)
+            if not hostel or room_no < 0:
+                continue
+            row["Hostel Name"] = hostel
+            by_key[(hostel, room_no)] = row
+    return list(by_key.values())
+
+
+def _room_tab_titles(ss):
+    """Per-hostel room tabs to write into; [] means use the single 'Rooms' tab."""
+    forced = _forced_room_tabs()
+    if forced:
+        return forced
+    titles = []
+    for ws in ss.worksheets():
+        if str(ws.title).strip().lower() == "rooms":
+            continue
+        try:
+            headers = ws.row_values(1)
+        except Exception:
+            continue
+        if _looks_like_rooms_tab(headers):
+            titles.append(str(ws.title).strip())
+    return titles
 
 
 def _to_bool(val):
@@ -172,7 +281,7 @@ def push_allocations_updates(get_conn, touched_rooms):
             except Exception:
                 log.exception("Failed to push allocations to Google Sheets")
 
-    threading.Thread(target=_run, daemon=True).start()
+    _run_push(_run)
 
 
 def _build_allotted_rows(cur):
@@ -335,7 +444,7 @@ def push_allotted_rooms(get_conn):
             with _allotted_state_lock:
                 _allotted_running = False
 
-    threading.Thread(target=_run, daemon=True).start()
+    _run_push(_run)
 
 
 def push_registration_updates(get_conn, pids):
@@ -412,7 +521,7 @@ def push_registration_updates(get_conn, pids):
             except Exception:
                 log.exception("Failed to push registration updates to Google Sheets")
 
-    threading.Thread(target=_run, daemon=True).start()
+    _run_push(_run)
 
 
 def _run_pull_once(get_conn):
@@ -455,6 +564,32 @@ def pull_sheet_to_db(get_conn, force=False):
     return _run_pull_once(get_conn)
 
 
+def refresh_from_sheet(get_conn, max_age=0.0, wait_seconds=20.0):
+    """Sheet -> DB pull *now*, for callers that are about to decide room beds.
+
+    max_age > 0 skips the pull when the last successful pull is newer than that,
+    so display endpoints stay live without hammering the Sheets API.
+    Returns the same shape as pull_sheet_to_db(force=True).
+    """
+    if not is_configured():
+        return {"synced": False, "reason": "Google Sheets not configured."}
+
+    if max_age > 0 and (time.monotonic() - _last_pull_ts) < max_age:
+        return {"synced": False, "reason": "Sheet data is already fresh."}
+
+    # Never read the sheet while one of our own pushes is still running.
+    deadline = time.monotonic() + wait_seconds
+    with _push_cond:
+        while _pending_pushes > 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                log.warning("Skipping Sheet refresh: %s push(es) still running.", _pending_pushes)
+                return {"synced": False, "reason": "Sheet push in progress."}
+            _push_cond.wait(left)
+
+    return _run_pull_once(get_conn)
+
+
 def sync_all_to_sheet(conn):
     """Full DB -> Google Sheet overwrite for Registrations, Rooms, and Allocations."""
     if not is_configured():
@@ -489,9 +624,23 @@ def sync_all_to_sheet(conn):
             [("" if v is None else ("TRUE" if isinstance(v, bool) and v else ("FALSE" if isinstance(v, bool) else str(v)))) for v in row]
             for row in cur.fetchall()
         ]
-        ws_room = _get_or_create_tab(ss, "Rooms", ROOM_HEADERS)
-        ws_room.clear()
-        ws_room.update("A1", [ROOM_HEADERS] + room_rows, value_input_option="USER_ENTERED")
+        room_tabs = _room_tab_titles(ss)
+        if room_tabs:
+            # One tab per hostel: each tab holds only its own rooms.
+            by_hostel = {}
+            for row in room_rows:
+                by_hostel.setdefault(str(row[0]).strip(), []).append(row)
+            for title in room_tabs:
+                ws_hostel = _get_or_create_tab(ss, title, ROOM_HEADERS)
+                ws_hostel.clear()
+                ws_hostel.update(
+                    "A1", [ROOM_HEADERS] + by_hostel.get(title, []),
+                    value_input_option="USER_ENTERED",
+                )
+        else:
+            ws_room = _get_or_create_tab(ss, "Rooms", ROOM_HEADERS)
+            ws_room.clear()
+            ws_room.update("A1", [ROOM_HEADERS] + room_rows, value_input_option="USER_ENTERED")
 
         # 3. Allocations -> Sheet4 (leaves mock 'Allocations' tab untouched)
         cur.execute(
@@ -528,7 +677,10 @@ def sync_all_from_sheet(conn):
     with _sheet_lock:
         ss = _get_spreadsheet()
         reg_records = _get_or_create_tab(ss, "Registrations", REG_HEADERS).get_all_records()
-        room_records = _get_or_create_tab(ss, "Rooms", ROOM_HEADERS).get_all_records()
+        room_records = read_room_records(ss)
+        if not room_records:
+            # First run on an empty sheet: create the tab so it can be filled in.
+            _get_or_create_tab(ss, "Rooms", ROOM_HEADERS)
         alloc_records = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS).get_all_records()
 
     cur = conn.cursor()
@@ -585,16 +737,30 @@ def sync_all_from_sheet(conn):
         )
 
     # 2. Upsert Rooms
+    # A per-hostel tab may leave out Hostel Type / Capacity; keep the type already
+    # known for that room instead of flipping it to Boys.
+    cur.execute('SELECT "Hostel Name", "Room Number", "Hostel Type" FROM Rooms')
+    existing_types = {
+        (str(h).strip(), _to_int(r, default=-1)): t
+        for h, r, t in cur.fetchall()
+    }
+
     room_params = []
     for rm in room_records:
         hostel = str(rm.get("Hostel Name", "")).strip()
         room_no = _to_int(rm.get("Room Number"), default=-1)
         if not hostel or room_no < 0:
             continue
-        cap = _to_int(rm.get("Capacity"), default=1)
+        cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
+        cap = _to_int(cap_raw, default=1)
         bed = _to_int(rm.get("Bed"), default=cap)
-        raw_type = str(rm.get("Hostel Type", "")).strip().lower()
-        htype = "Girls" if raw_type in ("girls", "girl", "female", "f") else "Boys"
+        raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
+        if raw_type in ("girls", "girl", "female", "f"):
+            htype = "Girls"
+        elif raw_type in ("boys", "boy", "male", "m"):
+            htype = "Boys"
+        else:
+            htype = existing_types.get((hostel, room_no)) or "Boys"
         pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
         cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
         room_params.append((

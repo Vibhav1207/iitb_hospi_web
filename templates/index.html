@@ -572,6 +572,8 @@ async function saveRoomChanges() {
     closeEditModal();
     await loadAllotments();
     await loadStats();
+    // Rooms freed by the move show as available straight away.
+    await loadRoomsDirectory(true);
   } catch (e) {
     errEl.textContent = "Cannot reach server: " + e;
     errEl.style.display = "block";
