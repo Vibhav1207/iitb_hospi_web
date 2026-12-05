@@ -955,6 +955,9 @@ def sync_all_to_sheet(conn):
         ws_allotted.clear()
         ws_allotted.update("A1", [ALLOTTED_HEADERS] + allotted_rows, value_input_option="USER_ENTERED")
 
+        # 5. Highlight fully booked room rows green (and clear non-full rows)
+        _sync_room_full_colors(ss, _compute_full_rooms(cur))
+
     return {
         "registrations": len(reg_rows),
         "rooms": len(room_rows),
