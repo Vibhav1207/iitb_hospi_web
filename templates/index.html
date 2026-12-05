@@ -142,7 +142,7 @@
             </div>
             <div class="tf-subpanel" id="resultCard" style="display:none">
               <div id="result"></div>
-              <button class="secondary" type="button" style="margin-top:12px" onclick="next()">Next Person</button>
+              <button type="button" style="margin-top:14px;width:100%;font-size:15px;padding:12px" onclick="next()">Next Allotment</button>
             </div>
           </div>
 
@@ -313,6 +313,17 @@
           const mList = b.merged_members.map(m => `${esc(m.payment_id)} (${esc(m.name)}: ${m.males}M/${m.females}F)`).join(", ");
           html += `<div class="muted" style="margin-top:4px">Merged QRs: ${mList}</div>`;
         }
+      }
+      if (d.rooms && d.rooms.length) {
+        html += `<div class="room-hero-grid">`;
+        for (const r of d.rooms) {
+          html += `<div class="room-hero-card">
+            <div class="room-hero-hostel">${esc(r.hostel)} · ${r.mine} ${r.mine === 1 ? "bed" : "beds"}</div>
+            <div class="room-hero-num">Room ${esc(r.room)}</div>
+            <div class="room-hero-pass">PW: ${esc(r.password || "—")}</div>
+          </div>`;
+        }
+        html += `</div>`;
       }
       if (d.members && d.members.length) {
         html += `<h3 class="tf-subhead">Where each member stays</h3><div class="table-scroll"><table>
@@ -577,7 +588,7 @@
 
       for (const a of list) {
         const pills = (a.rooms || []).map(r =>
-          `<span class="room-pill">${esc(r.hostel)} – ${esc(r.room)} (${r.mine} ${r.mine === 1 ? "bed" : "beds"}${r.password ? ` · pw: ${esc(r.password)}` : ""})</span>`
+          `<span class="room-pill"><b>${esc(r.hostel)} – Room ${esc(r.room)}</b> (${r.mine} ${r.mine === 1 ? "bed" : "beds"})${r.password ? `<span class="pw-chip">PW: ${esc(r.password)}</span>` : ""}</span>`
         ).join("");
         const mergedText = (a.merged_members || []).length
           ? `<div class="muted">+ ${a.merged_members.length} merged: ${a.merged_members.map(m => esc(m.name)).join(", ")}</div>`

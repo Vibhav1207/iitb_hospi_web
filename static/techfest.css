@@ -621,6 +621,61 @@ tr.room-row-full:hover td {
   background: rgba(74, 222, 128, 0.22);
 }
 
+/* Prominent Room & Password Result Cards */
+.room-hero-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+  margin: 14px 0 16px;
+}
+.room-hero-card {
+  background: linear-gradient(145deg, rgba(22, 20, 58, 0.96), rgba(14, 13, 38, 0.98));
+  border: 1.5px solid rgba(99, 179, 255, 0.55);
+  border-radius: 6px;
+  padding: 14px 16px;
+  box-shadow: 0 0 18px rgba(72, 149, 255, 0.16);
+}
+.room-hero-hostel {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 6px;
+}
+.room-hero-num {
+  font-size: 28px;
+  font-weight: 800;
+  color: #ffffff;
+  letter-spacing: 0.02em;
+  line-height: 1.15;
+  margin-bottom: 10px;
+}
+.room-hero-pass {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 19px;
+  font-weight: 800;
+  color: #4ade80;
+  background: rgba(74, 222, 128, 0.14);
+  border: 1px solid rgba(74, 222, 128, 0.45);
+  border-radius: 4px;
+  padding: 5px 10px;
+  letter-spacing: 0.03em;
+}
+.pw-chip {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 700;
+  color: #4ade80;
+  background: rgba(74, 222, 128, 0.14);
+  border: 1px solid rgba(74, 222, 128, 0.4);
+  border-radius: 4px;
+  padding: 1px 7px;
+  margin-left: 6px;
+}
+
 /* Banners */
 .banner {
   padding: 11px 14px;
