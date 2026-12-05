@@ -569,7 +569,7 @@ def pull_sheet_to_db(get_conn, force=False):
         threading.Thread(
             target=_run_pull_once,
             args=(get_conn,),
-            kwargs={"include_allocations": False},
+            kwargs={"include_allocations": True},
             daemon=True,
         ).start()
         return {"synced": False, "reason": "Background sync started."}
@@ -865,6 +865,17 @@ def sync_all_from_sheet(conn, include_allocations=True):
                     '"Mem 1" = EXCLUDED."Mem 1", "Mem 2" = EXCLUDED."Mem 2", "Mem 3" = EXCLUDED."Mem 3", '
                     '"Mem 4" = EXCLUDED."Mem 4", "Mem 5" = EXCLUDED."Mem 5"',
                     alloc_upserts,
+                )
+            sheet_alloc_keys = {(a[0], a[1]) for a in alloc_upserts}
+            cur.execute('SELECT "Hostel Name", "Room Number" FROM Allocations')
+            stale_allocs = [
+                (h, r) for h, r in cur.fetchall()
+                if (str(h).strip(), int(r)) not in sheet_alloc_keys
+            ]
+            if stale_allocs:
+                cur.executemany(
+                    'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                    stale_allocs,
                 )
 
     conn.commit()
