@@ -12,6 +12,7 @@ import re
 import secrets
 import threading
 import time
+from datetime import datetime, timezone
 
 import psycopg
 from flask import Flask, jsonify, redirect, render_template, request, session, url_for
@@ -1134,6 +1135,20 @@ def app_allot():
                 pass
 
 
+def _iso_utc(val):
+    if not val:
+        return None
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.endswith("Z") or "+" in s[10:] or "-" in s[10:]:
+        return s
+    return s.replace(" ", "T") + "Z"
+
+
 @app.get("/api/allotments")
 def list_allotments():
     """Return all currently allotted groups with group name, email, rooms, and timestamps."""
@@ -1186,8 +1201,8 @@ def list_allotments():
         logs_map = {
             r[0]: {
                 "note": r[1] or "",
-                "allotted_at": r[2].isoformat() if hasattr(r[2], "isoformat") else (str(r[2]) if r[2] else None),
-                "updated_at": r[3].isoformat() if hasattr(r[3], "isoformat") else (str(r[3]) if r[3] else None),
+                "allotted_at": _iso_utc(r[2]),
+                "updated_at": _iso_utc(r[3]),
             }
             for r in cur.fetchall()
         }

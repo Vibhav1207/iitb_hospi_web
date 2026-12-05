@@ -540,8 +540,14 @@
 
     function formatTimeParts(ts) {
       if (!ts) return { date: "—", time: "" };
-      const d = new Date(ts);
-      return { date: d.toLocaleDateString() + ",", time: d.toLocaleTimeString() };
+      const raw = String(ts).trim();
+      const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(raw) ? raw : raw.replace(" ", "T") + "Z";
+      const d = new Date(normalized);
+      if (Number.isNaN(d.getTime())) return { date: raw, time: "" };
+      return {
+        date: d.toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" }) + ",",
+        time: d.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" }),
+      };
     }
 
     function renderLogs() {
