@@ -632,6 +632,8 @@ def sync_all_to_sheet(conn):
                 by_hostel.setdefault(str(row[0]).strip(), []).append(row)
             for title in room_tabs:
                 hrows = by_hostel.get(title, [])
+                if not hrows and title.lower() == "hostel 10":
+                    hrows = by_hostel.get("H10", [])
                 if not hrows:
                     continue
                 ws_hostel = _get_or_create_tab(ss, title, ROOM_HEADERS)
