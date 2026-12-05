@@ -816,6 +816,19 @@ def sync_all_from_sheet(conn):
                 '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning"',
                 room_params,
             )
+            sheet_room_keys = {(p[0], p[1]) for p in room_params}
+            cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
+            stale_rooms = [
+                (h, r) for h, r in cur.fetchall()
+                if (str(h).strip(), int(r)) not in sheet_room_keys
+            ]
+            if stale_rooms:
+                cur.executemany(
+                    'DELETE FROM Rooms r WHERE r."Hostel Name" = %s AND r."Room Number" = %s '
+                    'AND NOT EXISTS (SELECT 1 FROM Allocations a '
+                    'WHERE a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number")',
+                    stale_rooms,
+                )
 
         # 3. Upsert Allocations
         alloc_deletes = []
