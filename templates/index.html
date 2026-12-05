@@ -392,7 +392,10 @@
       if (document.getElementById("hostelsView").style.display !== "none") {
         loadHostelsSummary(true);
       }
-    }, 5000);
+      if (document.getElementById("settingsView").style.display !== "none") {
+        loadRoomsDirectory(true);
+      }
+    }, 2500);
 
     let allotmentsCache = [];
     let roomsCache = [];

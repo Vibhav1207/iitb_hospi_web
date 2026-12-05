@@ -47,7 +47,7 @@ ALLOTTED_HEADERS = [
 _sheet_lock = threading.Lock()
 _pull_lock = threading.Lock()
 _last_pull_ts = 0.0
-PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "5"))
+PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "2"))
 
 # Pushes run in background threads. A forced pull (right before allotting) waits
 # for them: reading the sheet while a push is still in flight would pull the
