@@ -263,6 +263,7 @@ class TestTechfestHospitality(unittest.TestCase):
         web_app.DATABASE_URL = self.db_path
         web_app._logs_table_ensured = False
         web_app._settings_table_ensured = False
+        web_app._rl_buckets.clear()
         web_app.ONLY_READY_ROOMS = True
         self._orig_is_conf = sheets_sync.is_configured
         sheets_sync.is_configured = lambda: False
@@ -545,6 +546,56 @@ class TestTechfestHospitality(unittest.TestCase):
         finally:
             sheets_sync._get_spreadsheet = orig_get_ss
 
+    def test_bed_column_respected_and_durable_sheet_retry(self):
+        self._seed_room("Hostel 16A", 114, "Boys", 3)
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET "Bed" = 2 WHERE "Room Number" = 114')
+        sq.commit(); sq.close()
+        stats = self.client.get("/api/stats").get_json()
+        self.assertEqual(stats["Boys"]["free_beds"], 2)
+
+        # Simulate failed Sheets push -> queued -> flushed on recovery
+        sheets_sync._retry_queue.clear()
+        sheets_sync.is_configured = lambda: True
+        orig_get_ss = sheets_sync._get_spreadsheet
+        def boom():
+            raise RuntimeError("429 outage")
+        sheets_sync._get_spreadsheet = boom
+        try:
+            sheets_sync._record_failed_push("allocations", None, RuntimeError("429 outage"), get_conn=web_app.get_conn)
+            st = self.client.get("/api/sync/status").get_json()
+            self.assertEqual(st["pending"], 1)
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+
+        # Restore connectivity with fake spreadsheet and flush
+        fake_ss = FakeSpreadsheet({
+            "Allotments": FakeWorksheet("Allotments", [sheets_sync.ALLOC_HEADERS]),
+        })
+        sheets_sync._get_spreadsheet = lambda: fake_ss
+        try:
+            replayed = sheets_sync.flush_retries(web_app.get_conn)
+            self.assertEqual(replayed, 1)
+            self.assertEqual(sheets_sync.get_retry_status()["pending"], 0)
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+
+    def test_operator_token_revocation_and_rate_limit(self):
+        anon = web_app.app.test_client()
+        web_app._rl_buckets.clear()
+        tok = anon.post("/api/app/desk-login", json={"password": web_app.DESK_PASSWORD}).get_json()["token"]
+        self.assertEqual(anon.get("/api/allotments", headers={"Authorization": f"Bearer {tok}"}).status_code, 200)
+        anon.post("/api/app/desk-logout", headers={"Authorization": f"Bearer {tok}"})
+        self.assertEqual(anon.get("/api/allotments", headers={"Authorization": f"Bearer {tok}"}).status_code, 401)
+
+        # 5 wrong passwords trigger 429
+        for _ in range(5):
+            r = anon.post("/api/app/desk-login", json={"password": "bad"})
+            self.assertEqual(r.status_code, 401)
+        r6 = anon.post("/api/app/desk-login", json={"password": "bad"})
+        self.assertEqual(r6.status_code, 429)
+
+
     # --- SECTION 12: Security & Auth ---
     def test_auth_protects_admin_routes(self):
         anon = web_app.app.test_client()
@@ -622,6 +673,56 @@ class TestTechfestHospitality(unittest.TestCase):
             self._assert_invariants()
         finally:
             sheets_sync._get_spreadsheet = orig_get_ss
+
+    def test_bed_column_respected_and_durable_sheet_retry(self):
+        self._seed_room("Hostel 16A", 114, "Boys", 3)
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET "Bed" = 2 WHERE "Room Number" = 114')
+        sq.commit(); sq.close()
+        stats = self.client.get("/api/stats").get_json()
+        self.assertEqual(stats["Boys"]["free_beds"], 2)
+
+        # Simulate failed Sheets push -> queued -> flushed on recovery
+        sheets_sync._retry_queue.clear()
+        sheets_sync.is_configured = lambda: True
+        orig_get_ss = sheets_sync._get_spreadsheet
+        def boom():
+            raise RuntimeError("429 outage")
+        sheets_sync._get_spreadsheet = boom
+        try:
+            sheets_sync._record_failed_push("allocations", None, RuntimeError("429 outage"), get_conn=web_app.get_conn)
+            st = self.client.get("/api/sync/status").get_json()
+            self.assertEqual(st["pending"], 1)
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+
+        # Restore connectivity with fake spreadsheet and flush
+        fake_ss = FakeSpreadsheet({
+            "Allotments": FakeWorksheet("Allotments", [sheets_sync.ALLOC_HEADERS]),
+        })
+        sheets_sync._get_spreadsheet = lambda: fake_ss
+        try:
+            replayed = sheets_sync.flush_retries(web_app.get_conn)
+            self.assertEqual(replayed, 1)
+            self.assertEqual(sheets_sync.get_retry_status()["pending"], 0)
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+
+    def test_operator_token_revocation_and_rate_limit(self):
+        anon = web_app.app.test_client()
+        web_app._rl_buckets.clear()
+        tok = anon.post("/api/app/desk-login", json={"password": web_app.DESK_PASSWORD}).get_json()["token"]
+        self.assertEqual(anon.get("/api/allotments", headers={"Authorization": f"Bearer {tok}"}).status_code, 200)
+        anon.post("/api/app/desk-logout", headers={"Authorization": f"Bearer {tok}"})
+        self.assertEqual(anon.get("/api/allotments", headers={"Authorization": f"Bearer {tok}"}).status_code, 401)
+
+        # 5 wrong passwords trigger 429
+        for _ in range(5):
+            r = anon.post("/api/app/desk-login", json={"password": "bad"})
+            self.assertEqual(r.status_code, 401)
+        r6 = anon.post("/api/app/desk-login", json={"password": "bad"})
+        self.assertEqual(r6.status_code, 429)
+
 
 
 

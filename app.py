@@ -10,6 +10,8 @@ import json
 import os
 import re
 import secrets
+import threading
+import time
 
 import psycopg
 from flask import Flask, jsonify, redirect, render_template, request, session, url_for
@@ -51,6 +53,29 @@ PUBLIC_PREFIXES = (
     "/static/",
 )
 OPERATOR_TOKEN_MAX_AGE = 7 * 24 * 60 * 60
+_rl_lock = threading.Lock()
+_rl_buckets = {}  # (bucket, ip) -> [timestamps]
+_revoked_tokens = set()
+
+
+def _client_ip():
+    fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return fwd or request.remote_addr or "unknown"
+
+
+def _is_rate_limited(bucket, max_hits, window_sec, record_hit=True):
+    ip = _client_ip()
+    now = time.monotonic()
+    key = (bucket, ip)
+    with _rl_lock:
+        hits = [t for t in _rl_buckets.get(key, []) if (now - t) < window_sec]
+        if len(hits) >= max_hits:
+            _rl_buckets[key] = hits
+            return True
+        if record_hit:
+            hits.append(now)
+        _rl_buckets[key] = hits
+    return False
 
 
 def _token_serializer():
@@ -58,7 +83,7 @@ def _token_serializer():
 
 
 def issue_operator_token():
-    return _token_serializer().dumps({"role": "operator"})
+    return _token_serializer().dumps({"role": "operator", "jti": secrets.token_hex(8)})
 
 
 def verify_operator_token(token):
@@ -66,9 +91,28 @@ def verify_operator_token(token):
         return False
     try:
         data = _token_serializer().loads(token, max_age=OPERATOR_TOKEN_MAX_AGE)
-        return isinstance(data, dict) and data.get("role") == "operator"
+        if not (isinstance(data, dict) and data.get("role") == "operator"):
+            return False
+        jti = data.get("jti")
+        with _rl_lock:
+            if jti and jti in _revoked_tokens:
+                return False
+        return True
     except (BadSignature, SignatureExpired):
         return False
+
+
+def revoke_operator_token(token):
+    if not token:
+        return
+    try:
+        data = _token_serializer().loads(token, max_age=OPERATOR_TOKEN_MAX_AGE)
+        jti = data.get("jti") if isinstance(data, dict) else None
+        if jti:
+            with _rl_lock:
+                _revoked_tokens.add(jti)
+    except (BadSignature, SignatureExpired):
+        pass
 
 
 def is_operator_authorized():
@@ -513,10 +557,13 @@ def desk_login():
         return redirect(url_for("index"))
     error = None
     if request.method == "POST":
+        if _is_rate_limited("desk_login", max_hits=5, window_sec=300, record_hit=False):
+            return render_template("login.html", error="Too many failed attempts. Try again in 5 minutes."), 429
         pwd = request.form.get("password", "")
         if secrets.compare_digest(pwd, DESK_PASSWORD):
             session["desk_auth"] = True
             return redirect(url_for("index"))
+        _is_rate_limited("desk_login", max_hits=5, window_sec=300, record_hit=True)
         error = "Incorrect desk password."
     return render_template("login.html", error=error)
 
@@ -530,6 +577,8 @@ def desk_logout():
 @app.post("/api/public/my-room")
 def public_my_room():
     """Public lookup by Email or Payment ID: returns ONLY that user's hostel, room, and password."""
+    if _is_rate_limited("public_lookup", max_hits=20, window_sec=60, record_hit=True):
+        return jsonify(ok=False, error="Too many lookup requests. Please wait a minute."), 429
     body = request.get_json(silent=True) or {}
     query = str(body.get("query", "")).strip()
     if not query:
@@ -713,11 +762,25 @@ def app_desk_login():
     """Authenticate an operator from the mobile app and issue a signed Bearer token."""
     if request.method == "OPTIONS":
         return ("", 204)
+    if _is_rate_limited("app_desk_login", max_hits=5, window_sec=300, record_hit=False):
+        return jsonify(ok=False, error="Too many failed login attempts. Try again in 5 minutes."), 429
     body = request.get_json(silent=True) or {}
     password = str(body.get("password") or "")
     if not secrets.compare_digest(password, DESK_PASSWORD):
+        _is_rate_limited("app_desk_login", max_hits=5, window_sec=300, record_hit=True)
         return jsonify(ok=False, error="Incorrect desk password."), 401
     return jsonify(ok=True, token=issue_operator_token())
+
+
+@app.route("/api/app/desk-logout", methods=["POST", "OPTIONS"])
+def app_desk_logout():
+    """Revoke the current operator Bearer token."""
+    if request.method == "OPTIONS":
+        return ("", 204)
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        revoke_operator_token(auth[7:].strip())
+    return jsonify(ok=True)
 
 
 def _app_booking_payload(cur, booking):
@@ -1508,6 +1571,11 @@ def save_fill_order_api():
 def sheet_info():
     sheet_id = os.environ.get("GOOGLE_SHEET_ID", "").strip()
     return jsonify(ok=bool(sheet_id), sheet_id=sheet_id)
+
+
+@app.get("/api/sync/status")
+def sync_status():
+    return jsonify(ok=True, **sheets_sync.get_retry_status())
 
 
 @app.route("/api/sync", methods=["GET", "POST"])

@@ -55,6 +55,174 @@ PULL_INTERVAL_SEC = float(os.environ.get("SHEET_SYNC_INTERVAL", "5"))
 _push_cond = threading.Condition()
 _pending_pushes = 0
 
+# Durable retry queue for failed Google Sheets writes (persisted in DB when reachable).
+_retry_lock = threading.Lock()
+_retry_queue = []  # list of dicts: {"kind": str, "payload": any, "attempts": int, "last_error": str}
+_retry_worker_running = False
+
+
+def _record_failed_push(kind, payload, err, get_conn=None):
+    with _retry_lock:
+        # Coalesce duplicate pending jobs of the same kind
+        if kind == "allotted_rooms":
+            if any(j["kind"] == "allotted_rooms" for j in _retry_queue):
+                return
+        elif kind == "allocations":
+            if any(j["kind"] == "allocations" for j in _retry_queue):
+                return
+        elif kind == "registrations":
+            for j in _retry_queue:
+                if j["kind"] == "registrations":
+                    j["payload"] = list(dict.fromkeys((j["payload"] or []) + (payload or [])))
+                    return
+        _retry_queue.append({
+            "kind": kind,
+            "payload": payload,
+            "attempts": 1,
+            "last_error": str(err),
+            "created_at": time.time(),
+        })
+    if get_conn is not None:
+        _persist_retry_job(get_conn, kind, payload, str(err))
+    if get_conn is not None:
+        _start_retry_worker(get_conn)
+
+
+def _persist_retry_job(get_conn, kind, payload, err_msg):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sheet_sync_queue (
+                id SERIAL PRIMARY KEY,
+                kind VARCHAR(32) NOT NULL,
+                payload TEXT,
+                attempts INT NOT NULL DEFAULT 1,
+                last_error TEXT,
+                created_at TIMESTAMP NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cur.execute(
+            "INSERT INTO sheet_sync_queue (kind, payload, last_error) VALUES (%s, %s, %s)",
+            (kind, json.dumps(payload), err_msg),
+        )
+        conn.commit()
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _clear_persisted_retries(get_conn):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM sheet_sync_queue")
+        conn.commit()
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _start_retry_worker(get_conn):
+    global _retry_worker_running
+    with _retry_lock:
+        if _retry_worker_running:
+            return
+        _retry_worker_running = True
+
+    def _worker():
+        global _retry_worker_running
+        backoff = 2.0
+        try:
+            while True:
+                time.sleep(backoff)
+                if not is_configured():
+                    return
+                with _retry_lock:
+                    if not _retry_queue:
+                        return
+                    job = _retry_queue[0]
+                try:
+                    if job["kind"] == "allocations":
+                        _push_allocations_sync(get_conn)
+                    elif job["kind"] == "allotted_rooms":
+                        _push_allotted_sync(get_conn)
+                    elif job["kind"] == "registrations":
+                        _push_registrations_sync(get_conn, job["payload"])
+                    with _retry_lock:
+                        if _retry_queue and _retry_queue[0] is job:
+                            _retry_queue.pop(0)
+                        empty = len(_retry_queue) == 0
+                    if empty:
+                        _clear_persisted_retries(get_conn)
+                        return
+                    backoff = 2.0
+                except Exception as exc:
+                    job["attempts"] += 1
+                    job["last_error"] = str(exc)
+                    backoff = min(30.0, backoff * 2.0)
+        finally:
+            with _retry_lock:
+                _retry_worker_running = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def get_retry_status():
+    with _retry_lock:
+        return {
+            "pending": len(_retry_queue),
+            "jobs": [
+                {"kind": j["kind"], "attempts": j["attempts"], "last_error": j["last_error"]}
+                for j in _retry_queue
+            ],
+        }
+
+
+def flush_retries(get_conn):
+    """Synchronously replay any queued failed Google Sheets writes (used on recovery)."""
+    replayed = 0
+    while True:
+        with _retry_lock:
+            if not _retry_queue:
+                break
+            job = _retry_queue[0]
+        if job["kind"] == "allocations":
+            _push_allocations_sync(get_conn)
+        elif job["kind"] == "allotted_rooms":
+            _push_allotted_sync(get_conn)
+        elif job["kind"] == "registrations":
+            _push_registrations_sync(get_conn, job["payload"])
+        with _retry_lock:
+            if _retry_queue and _retry_queue[0] is job:
+                _retry_queue.pop(0)
+        replayed += 1
+    if replayed:
+        _clear_persisted_retries(get_conn)
+    return replayed
+
 
 def _begin_push():
     global _pending_pushes
@@ -233,6 +401,29 @@ _alloc_running = False
 _alloc_dirty = False
 
 
+def _push_allocations_sync(get_conn):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
+            'FROM Allocations ORDER BY "Hostel Name", "Room Number"'
+        )
+        alloc_rows = [[("" if v is None else v) for v in row] for row in cur.fetchall()]
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    with _sheet_lock:
+        ss = _get_spreadsheet()
+        ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
+        ws.clear()
+        ws.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
+
+
 def push_allocations_updates(get_conn, touched_rooms):
     """Push sorted Allocations rows (grouped by Hostel Name, then Room Number) to Google Sheets."""
     global _alloc_running, _alloc_dirty
@@ -251,41 +442,15 @@ def push_allocations_updates(get_conn, touched_rooms):
             while True:
                 with _alloc_state_lock:
                     if not _alloc_dirty:
+                        _allotted = False
                         _alloc_running = False
                         return
                     _alloc_dirty = False
-
-                conn = None
-                alloc_rows = None
                 try:
-                    conn = get_conn()
-                    cur = conn.cursor()
-                    cur.execute(
-                        'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
-                        'FROM Allocations ORDER BY "Hostel Name", "Room Number"'
-                    )
-                    alloc_rows = [
-                        [("" if v is None else v) for v in row]
-                        for row in cur.fetchall()
-                    ]
-                except Exception:
-                    log.exception("Failed to read allocations from DB for Sheets push")
-                finally:
-                    if conn is not None:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-
-                if alloc_rows is not None:
-                    with _sheet_lock:
-                        try:
-                            ss = _get_spreadsheet()
-                            ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
-                            ws.clear()
-                            ws.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
-                        except Exception:
-                            log.exception("Failed to push allocations to Google Sheets")
+                    _push_allocations_sync(get_conn)
+                except Exception as exc:
+                    log.exception("Failed to push allocations to Google Sheets; queuing retry")
+                    _record_failed_push("allocations", None, exc, get_conn=get_conn)
         finally:
             with _alloc_state_lock:
                 _alloc_running = False
@@ -403,6 +568,25 @@ _allotted_running = False
 _allotted_dirty = False
 
 
+def _push_allotted_sync(get_conn):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        rows = _build_allotted_rows(cur)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    with _sheet_lock:
+        ss = _get_spreadsheet()
+        ws = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
+        ws.clear()
+        ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
+
+
 def push_allotted_rooms(get_conn):
     """Push the full 'Allotted Rooms' summary tab to Google Sheets (coalescing concurrent calls)."""
     global _allotted_running, _allotted_dirty
@@ -424,36 +608,76 @@ def push_allotted_rooms(get_conn):
                         _allotted_running = False
                         return
                     _allotted_dirty = False
-
-                conn = None
-                rows = None
                 try:
-                    conn = get_conn()
-                    cur = conn.cursor()
-                    rows = _build_allotted_rows(cur)
-                except Exception:
-                    log.exception("Failed to build Allotted Rooms rows for Sheets push")
-                finally:
-                    if conn is not None:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-
-                if rows is not None:
-                    with _sheet_lock:
-                        try:
-                            ss = _get_spreadsheet()
-                            ws = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
-                            ws.clear()
-                            ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
-                        except Exception:
-                            log.exception("Failed to push Allotted Rooms tab to Google Sheets")
+                    _push_allotted_sync(get_conn)
+                except Exception as exc:
+                    log.exception("Failed to push Allotted Rooms tab to Google Sheets; queuing retry")
+                    _record_failed_push("allotted_rooms", None, exc, get_conn=get_conn)
         finally:
             with _allotted_state_lock:
                 _allotted_running = False
 
     _run_push(_run)
+
+
+def _push_registrations_sync(get_conn, targets):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            'SELECT "Payment ID", "QR Generated", "Merged Into" '
+            'FROM Registrations WHERE "Payment ID" = ANY(%s)',
+            (targets,),
+        )
+        db_map = {
+            row[0].strip(): {
+                "QR Generated": "" if row[1] is None else str(row[1]),
+                "Merged Into": "" if row[2] is None else str(row[2]),
+            }
+            for row in cur.fetchall()
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if not db_map:
+        return
+
+    with _sheet_lock:
+        ss = _get_spreadsheet()
+        ws = _get_or_create_tab(ss, "Registrations", REG_HEADERS)
+        all_vals = ws.get_all_values()
+        if not all_vals:
+            return
+        headers = all_vals[0]
+        for col_name in ("QR Generated", "Merged Into"):
+            if col_name not in headers:
+                headers.append(col_name)
+                ws.update(rowcol_to_a1(1, len(headers)), [[col_name]])
+
+        pid_col = headers.index("Payment ID")
+        qr_col = headers.index("QR Generated") + 1
+        merge_col = headers.index("Merged Into") + 1
+
+        updates = []
+        for r_i, row in enumerate(all_vals[1:], start=2):
+            if len(row) > pid_col:
+                pid = row[pid_col].strip()
+                if pid in db_map:
+                    updates.append({
+                        "range": rowcol_to_a1(r_i, qr_col),
+                        "values": [[db_map[pid]["QR Generated"]]],
+                    })
+                    updates.append({
+                        "range": rowcol_to_a1(r_i, merge_col),
+                        "values": [[db_map[pid]["Merged Into"]]],
+                    })
+        if updates:
+            ws.batch_update(updates)
 
 
 def push_registration_updates(get_conn, pids):
@@ -466,69 +690,11 @@ def push_registration_updates(get_conn, pids):
         return
 
     def _run():
-        conn = None
         try:
-            conn = get_conn()
-            cur = conn.cursor()
-            cur.execute(
-                'SELECT "Payment ID", "QR Generated", "Merged Into" '
-                'FROM Registrations WHERE "Payment ID" = ANY(%s)',
-                (targets,),
-            )
-            db_map = {
-                row[0].strip(): {
-                    "QR Generated": "" if row[1] is None else str(row[1]),
-                    "Merged Into": "" if row[2] is None else str(row[2]),
-                }
-                for row in cur.fetchall()
-            }
-        except Exception:
-            log.exception("Failed to read registrations from DB for Sheets push")
-            return
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-        if not db_map:
-            return
-
-        with _sheet_lock:
-            try:
-                ss = _get_spreadsheet()
-                ws = _get_or_create_tab(ss, "Registrations", REG_HEADERS)
-                all_vals = ws.get_all_values()
-                if not all_vals:
-                    return
-                headers = all_vals[0]
-                for col_name in ("QR Generated", "Merged Into"):
-                    if col_name not in headers:
-                        headers.append(col_name)
-                        ws.update(rowcol_to_a1(1, len(headers)), [[col_name]])
-
-                pid_col = headers.index("Payment ID")
-                qr_col = headers.index("QR Generated") + 1
-                merge_col = headers.index("Merged Into") + 1
-
-                updates = []
-                for r_i, row in enumerate(all_vals[1:], start=2):
-                    if len(row) > pid_col:
-                        pid = row[pid_col].strip()
-                        if pid in db_map:
-                            updates.append({
-                                "range": rowcol_to_a1(r_i, qr_col),
-                                "values": [[db_map[pid]["QR Generated"]]],
-                            })
-                            updates.append({
-                                "range": rowcol_to_a1(r_i, merge_col),
-                                "values": [[db_map[pid]["Merged Into"]]],
-                            })
-                if updates:
-                    ws.batch_update(updates)
-            except Exception:
-                log.exception("Failed to push registration updates to Google Sheets")
+            _push_registrations_sync(get_conn, targets)
+        except Exception as exc:
+            log.exception("Failed to push registration updates to Google Sheets; queuing retry")
+            _record_failed_push("registrations", targets, exc, get_conn=get_conn)
 
     _run_push(_run)
 
