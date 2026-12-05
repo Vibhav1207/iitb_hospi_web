@@ -470,7 +470,7 @@ def load_rooms(cur, gender):
         'WHERE r."Hostel Type" = %s'
     )
     if only_ready:
-        sql += ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE'
+        sql += ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE AND COALESCE(r."Bed", r."Capacity") >= r."Capacity"'
     cur.execute(sql, (gender,))
     rooms = []
     for row in cur.fetchall():

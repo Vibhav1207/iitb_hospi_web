@@ -548,11 +548,22 @@ class TestTechfestHospitality(unittest.TestCase):
 
     def test_bed_column_respected_and_durable_sheet_retry(self):
         self._seed_room("Hostel 16A", 114, "Boys", 3)
+        self._seed_reg("pay_bed_test", "Bed Test", "bed@test.org", 2, 0)
         sq = sqlite3.connect(self.db_path)
         sq.execute('UPDATE Rooms SET "Bed" = 2 WHERE "Room Number" = 114')
         sq.commit(); sq.close()
         stats = self.client.get("/api/stats").get_json()
-        self.assertEqual(stats["Boys"]["free_beds"], 2)
+        self.assertEqual(stats["Boys"]["free_beds"], 0)
+        r_fail = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_bed_test"})
+        self.assertEqual(r_fail.status_code, 400)
+
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET "Bed" = 3 WHERE "Room Number" = 114')
+        sq.commit(); sq.close()
+        stats = self.client.get("/api/stats").get_json()
+        self.assertEqual(stats["Boys"]["free_beds"], 3)
+        r_ok = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_bed_test"})
+        self.assertEqual(r_ok.status_code, 200)
 
         # Simulate failed Sheets push -> queued -> flushed on recovery
         sheets_sync._retry_queue.clear()
@@ -676,11 +687,22 @@ class TestTechfestHospitality(unittest.TestCase):
 
     def test_bed_column_respected_and_durable_sheet_retry(self):
         self._seed_room("Hostel 16A", 114, "Boys", 3)
+        self._seed_reg("pay_bed_test", "Bed Test", "bed@test.org", 2, 0)
         sq = sqlite3.connect(self.db_path)
         sq.execute('UPDATE Rooms SET "Bed" = 2 WHERE "Room Number" = 114')
         sq.commit(); sq.close()
         stats = self.client.get("/api/stats").get_json()
-        self.assertEqual(stats["Boys"]["free_beds"], 2)
+        self.assertEqual(stats["Boys"]["free_beds"], 0)
+        r_fail = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_bed_test"})
+        self.assertEqual(r_fail.status_code, 400)
+
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET "Bed" = 3 WHERE "Room Number" = 114')
+        sq.commit(); sq.close()
+        stats = self.client.get("/api/stats").get_json()
+        self.assertEqual(stats["Boys"]["free_beds"], 3)
+        r_ok = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_bed_test"})
+        self.assertEqual(r_ok.status_code, 200)
 
         # Simulate failed Sheets push -> queued -> flushed on recovery
         sheets_sync._retry_queue.clear()
