@@ -336,6 +336,10 @@ setInterval(() => {
       })
       .catch(() => {});
   }
+  const hostelsVisible = document.getElementById("hostelsView").style.display !== "none";
+  if (hostelsVisible) {
+    loadHostelsSummary(true);
+  }
 }, 5000);
 
 let allotmentsCache = [];
@@ -343,12 +347,60 @@ let roomsCache = [];
 let editingAllotment = null;
 let editingAssignments = [];
 
+async function loadHostelsSummary(silent = false) {
+  const box = document.getElementById("hostelsBody");
+  if (!silent) box.innerHTML = '<span class="muted">Loading hostel summary…</span>';
+  try {
+    const res = await fetch("/api/hostels/summary");
+    const d = await res.json();
+    if (!d.ok) {
+      if (!silent) box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load.")}</div>`;
+      return;
+    }
+    let html = "";
+    for (const gender of ["Boys", "Girls"]) {
+      const list = (d.hostels && d.hostels[gender]) || [];
+      html += `<h3 style="margin-top:${gender === "Girls" ? "18px" : "4px"}">${gender} Hostels</h3>`;
+      if (!list.length) {
+        html += `<p class="muted">No ${gender.toLowerCase()} rooms found.</p>`;
+        continue;
+      }
+      html += `<table>
+        <tr>
+          <th>Fill #</th>
+          <th>Hostel</th>
+          <th>Empty Rooms</th>
+          <th>Partial</th>
+          <th>Full</th>
+          <th>Free Beds</th>
+        </tr>`;
+      for (const h of list) {
+        const pct = h.total_beds ? Math.round((h.free_beds / h.total_beds) * 100) : 0;
+        html += `<tr>
+          <td><b>#${h.fill_rank}</b></td>
+          <td><b>${esc(h.hostel)}</b><div class="muted">${h.total_rooms} rooms total</div></td>
+          <td><span class="room-pill">${h.empty_rooms} empty</span></td>
+          <td>${h.partial_rooms}</td>
+          <td class="muted">${h.full_rooms}</td>
+          <td><b>${h.free_beds}</b> / ${h.total_beds} <span class="muted">(${pct}%)</span></td>
+        </tr>`;
+      }
+      html += `</table>`;
+    }
+    box.innerHTML = html;
+  } catch (e) {
+    if (!silent) box.innerHTML = `<div class="banner err">Cannot reach server: ${esc(e)}</div>`;
+  }
+}
+
 function switchTab(tab) {
   document.getElementById("logsView").style.display = tab === "logs" ? "block" : "none";
+  document.getElementById("hostelsView").style.display = tab === "hostels" ? "block" : "none";
   document.getElementById("sheetView").style.display = tab === "sheet" ? "block" : "none";
   document.getElementById("scanView").style.display = tab === "scan" ? "block" : "none";
   document.getElementById("settingsView").style.display = tab === "settings" ? "block" : "none";
   document.getElementById("tabLogsBtn").classList.toggle("active", tab === "logs");
+  document.getElementById("tabHostelsBtn").classList.toggle("active", tab === "hostels");
   document.getElementById("tabSheetBtn").classList.toggle("active", tab === "sheet");
   document.getElementById("tabScanBtn").classList.toggle("active", tab === "scan");
   document.getElementById("tabSettingsBtn").classList.toggle("active", tab === "settings");
@@ -359,6 +411,7 @@ function switchTab(tab) {
   } else {
     try { if (scanner && scanner.isScanning) scanner.pause(true); } catch (e) {}
     if (tab === "logs") loadAllotments();
+    if (tab === "hostels") loadHostelsSummary();
     if (tab === "sheet") loadSheetView();
     if (tab === "settings") { loadFillOrder(); loadRoomsDirectory(); }
   }
