@@ -1,4 +1,4 @@
-"""
+"""  """"""
 Comprehensive isolated test suite for Techfest Hospitality (app.py, allocator.py, sheets_sync.py).
 Uses an in-memory SQLite-backed Postgres shim + fake gspread client so no live DB or Sheet is touched.
 """
