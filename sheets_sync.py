@@ -746,7 +746,7 @@ def pull_sheet_to_db(get_conn, force=False):
         threading.Thread(
             target=_run_pull_once,
             args=(get_conn,),
-            kwargs={"include_allocations": True},
+            kwargs={"include_allocations": False},
             daemon=True,
         ).start()
         return {"synced": False, "reason": "Background sync started."}
