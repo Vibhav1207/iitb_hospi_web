@@ -401,8 +401,105 @@ _alloc_running = False
 _alloc_dirty = False
 
 
+def _compute_full_rooms(cur):
+    """Return set of (hostel, room_number) that have >0 capacity and 0 free beds."""
+    cur.execute(
+        'SELECT r."Hostel Name", r."Room Number", r."Capacity", r."Bed", '
+        'a."Mem 1", a."Mem 2", a."Mem 3", a."Mem 4", a."Mem 5" '
+        'FROM Rooms r '
+        'LEFT JOIN Allocations a '
+        'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number"'
+    )
+    full_rooms = set()
+    for row in cur.fetchall():
+        hostel = str(row[0] or "").strip()
+        room_no = _to_int(row[1], default=-1)
+        if not hostel or room_no < 0:
+            continue
+        cap_raw = _to_int(row[2], default=0)
+        bed_val = _to_int(row[3], default=cap_raw) if row[3] is not None else cap_raw
+        eff_cap = max(0, min(cap_raw, bed_val, 5))
+        used = sum(1 for m in row[4:9] if m)
+        if eff_cap > 0 and used >= eff_cap:
+            full_rooms.add((hostel, room_no))
+    return full_rooms
+
+
+def _sync_room_full_colors(ss, full_rooms):
+    """Highlight fully booked room rows green (and clear non-full rows) in each hostel tab."""
+    if not hasattr(ss, "batch_update") or not callable(ss.batch_update):
+        return
+    try:
+        room_ws = _rooms_worksheets(ss)
+        if not room_ws:
+            return
+        ranges = [f"'{ws.title}'!A:Z" for ws in room_ws]
+        res = ss.values_batch_get(ranges)
+        value_ranges = res.get("valueRanges", [])
+
+        green_bg = {"red": 0.7176, "green": 0.8824, "blue": 0.8039}
+        requests = []
+        for ws, vr in zip(room_ws, value_ranges):
+            sheet_id = getattr(ws, "id", None)
+            if sheet_id is None:
+                continue
+            vals = vr.get("values", [])
+            if len(vals) < 2:
+                continue
+            headers = [str(h).strip() for h in vals[0]]
+            num_cols = max(len(headers), 8)
+            tab_name = str(ws.title).strip()
+
+            row_states = []
+            for r_idx, row in enumerate(vals[1:], start=1):
+                if not any(str(c).strip() for c in row):
+                    continue
+                rec = {
+                    headers[i]: (row[i] if i < len(row) else "")
+                    for i in range(len(headers))
+                    if headers[i]
+                }
+                hostel = str(rec.get("Hostel Name") or rec.get("Hostel") or "").strip()
+                if not hostel and tab_name.lower() not in ("rooms", "room", "all rooms"):
+                    hostel = tab_name
+                room_no = _to_int(rec.get("Room Number"), default=-1)
+                if not hostel or room_no < 0:
+                    continue
+                row_states.append((r_idx, (hostel, room_no) in full_rooms))
+
+            # Group consecutive rows with identical state to minimize API requests
+            i = 0
+            while i < len(row_states):
+                start_row, is_full = row_states[i]
+                end_row = start_row + 1
+                while i + 1 < len(row_states) and row_states[i + 1][0] == end_row and row_states[i + 1][1] == is_full:
+                    i += 1
+                    end_row += 1
+                fmt = {"backgroundColor": green_bg} if is_full else {}
+                requests.append({
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "startRowIndex": start_row,
+                            "endRowIndex": end_row,
+                            "startColumnIndex": 0,
+                            "endColumnIndex": num_cols,
+                        },
+                        "cell": {"userEnteredFormat": fmt},
+                        "fields": "userEnteredFormat.backgroundColor",
+                    }
+                })
+                i += 1
+
+        if requests:
+            ss.batch_update({"requests": requests})
+    except Exception:
+        log.debug("Failed to update hostel tab full-room colors", exc_info=True)
+
+
 def _push_allocations_sync(get_conn):
     conn = None
+    full_rooms = set()
     try:
         conn = get_conn()
         cur = conn.cursor()
@@ -411,6 +508,7 @@ def _push_allocations_sync(get_conn):
             'FROM Allocations ORDER BY "Hostel Name", "Room Number"'
         )
         alloc_rows = [[("" if v is None else v) for v in row] for row in cur.fetchall()]
+        full_rooms = _compute_full_rooms(cur)
     finally:
         if conn is not None:
             try:
@@ -422,6 +520,7 @@ def _push_allocations_sync(get_conn):
         ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
         ws.clear()
         ws.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
+        _sync_room_full_colors(ss, full_rooms)
 
 
 def push_allocations_updates(get_conn, touched_rooms):

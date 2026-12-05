@@ -613,6 +613,14 @@ tbody tr:hover {
 .status-partial { background: rgba(251, 191, 36, 0.14); color: var(--warning); border: 1px solid rgba(251, 191, 36, 0.4); }
 .status-full { background: rgba(248, 113, 113, 0.14); color: var(--danger); border: 1px solid rgba(248, 113, 113, 0.4); }
 
+tr.room-row-full td {
+  background: rgba(74, 222, 128, 0.14);
+  border-color: rgba(74, 222, 128, 0.25);
+}
+tr.room-row-full:hover td {
+  background: rgba(74, 222, 128, 0.22);
+}
+
 /* Banners */
 .banner {
   padding: 11px 14px;

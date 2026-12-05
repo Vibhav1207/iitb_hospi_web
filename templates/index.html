@@ -415,7 +415,8 @@
             const st = h.free_beds === 0
               ? '<span class="status-pill status-full">Full</span>'
               : (h.empty_rooms > 0 ? '<span class="status-pill status-avail">Available</span>' : '<span class="status-pill status-partial">Partial</span>');
-            html += `<tr>
+            const rowCls = (h.free_beds === 0 && h.total_beds > 0) ? ' class="room-row-full"' : '';
+            html += `<tr${rowCls}>
               <td><b>#${h.fill_rank}</b></td>
               <td><b>${esc(h.hostel)}</b><div class="muted">${h.total_rooms} rooms total</div></td>
               <td>${st}</td>
@@ -930,7 +931,8 @@
           ? '<span class="status-pill status-avail">Ready</span>'
           : `<span class="status-pill status-partial">${r.cleaning ? "Clean" : "Dirty"} / ${r.lock_put ? "Locked" : "No Lock"}</span>`;
         const freeCls = r.free === 0 ? "status-full" : (r.free === r.cap ? "status-avail" : "status-partial");
-        html += `<tr>
+        const rowCls = (r.free === 0 && r.cap > 0) ? ' class="room-row-full"' : '';
+        html += `<tr${rowCls}>
           <td><b>${esc(r.hostel)} – ${esc(r.room)}</b></td>
           <td>${esc(r.type)}</td>
           <td><span class="status-pill ${freeCls}">${r.free} / ${r.cap}</span></td>
