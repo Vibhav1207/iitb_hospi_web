@@ -714,129 +714,130 @@ def sync_all_from_sheet(conn):
     cur = conn.cursor()
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
 
-    # 1. Upsert Registrations (first pass without Merged Into to satisfy FK order)
-    reg_params = []
-    merges = []
-    for r in reg_records:
-        pid = str(r.get("Payment ID", "")).strip()
-        if not pid:
-            continue
-        amt_raw = str(r.get("Amount", "")).strip()
-        amt = float(amt_raw) if amt_raw else None
-        reg_at = str(r.get("Registered At", "")).strip() or None
-        merged_into = str(r.get("Merged Into", "")).strip() or None
-        if merged_into and merged_into != pid:
-            merges.append((merged_into, pid))
-        reg_params.append((
-            pid,
-            str(r.get("Name", "")).strip() or pid,
-            str(r.get("Email", "")).strip() or None,
-            str(r.get("Team Name", "")).strip() or None,
-            str(r.get("Phone", "")).strip() or None,
-            _to_int(r.get("Total Males")),
-            _to_int(r.get("Total Females")),
-            str(r.get("Ticket Type", "")).strip() or None,
-            amt,
-            str(r.get("Status", "")).strip() or None,
-            reg_at,
-            str(r.get("QR Generated", "")).strip() or None,
-        ))
-    reg_count = len(reg_params)
-    if reg_params:
-        cur.executemany(
-            'INSERT INTO Registrations ("Payment ID", "Name", "Email", "Team Name", "Phone", '
-            '"Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated") '
-            'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) '
-            'ON CONFLICT ("Payment ID") DO UPDATE SET '
-            '"Name" = EXCLUDED."Name", "Email" = EXCLUDED."Email", "Team Name" = EXCLUDED."Team Name", '
-            '"Phone" = EXCLUDED."Phone", "Total Males" = EXCLUDED."Total Males", '
-            '"Total Females" = EXCLUDED."Total Females", "Ticket Type" = EXCLUDED."Ticket Type", '
-            '"Amount" = EXCLUDED."Amount", "Status" = EXCLUDED."Status", '
-            '"Registered At" = EXCLUDED."Registered At", "QR Generated" = EXCLUDED."QR Generated"',
-            reg_params,
-        )
+    with conn.pipeline():
+        # 1. Upsert Registrations (first pass without Merged Into to satisfy FK order)
+        reg_params = []
+        merges = []
+        for r in reg_records:
+            pid = str(r.get("Payment ID", "")).strip()
+            if not pid:
+                continue
+            amt_raw = str(r.get("Amount", "")).strip()
+            amt = float(amt_raw) if amt_raw else None
+            reg_at = str(r.get("Registered At", "")).strip() or None
+            merged_into = str(r.get("Merged Into", "")).strip() or None
+            if merged_into and merged_into != pid:
+                merges.append((merged_into, pid))
+            reg_params.append((
+                pid,
+                str(r.get("Name", "")).strip() or pid,
+                str(r.get("Email", "")).strip() or None,
+                str(r.get("Team Name", "")).strip() or None,
+                str(r.get("Phone", "")).strip() or None,
+                _to_int(r.get("Total Males")),
+                _to_int(r.get("Total Females")),
+                str(r.get("Ticket Type", "")).strip() or None,
+                amt,
+                str(r.get("Status", "")).strip() or None,
+                reg_at,
+                str(r.get("QR Generated", "")).strip() or None,
+            ))
+        reg_count = len(reg_params)
+        if reg_params:
+            cur.executemany(
+                'INSERT INTO Registrations ("Payment ID", "Name", "Email", "Team Name", "Phone", '
+                '"Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) '
+                'ON CONFLICT ("Payment ID") DO UPDATE SET '
+                '"Name" = EXCLUDED."Name", "Email" = EXCLUDED."Email", "Team Name" = EXCLUDED."Team Name", '
+                '"Phone" = EXCLUDED."Phone", "Total Males" = EXCLUDED."Total Males", '
+                '"Total Females" = EXCLUDED."Total Females", "Ticket Type" = EXCLUDED."Ticket Type", '
+                '"Amount" = EXCLUDED."Amount", "Status" = EXCLUDED."Status", '
+                '"Registered At" = EXCLUDED."Registered At", "QR Generated" = EXCLUDED."QR Generated"',
+                reg_params,
+            )
 
-    # Second pass: apply Merged Into
-    cur.execute('UPDATE Registrations SET "Merged Into" = NULL')
-    if merges:
-        cur.executemany(
-            'UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s',
-            merges,
-        )
+        # Second pass: apply Merged Into
+        cur.execute('UPDATE Registrations SET "Merged Into" = NULL')
+        if merges:
+            cur.executemany(
+                'UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s',
+                merges,
+            )
 
-    # 2. Upsert Rooms
-    # A per-hostel tab may leave out Hostel Type / Capacity; keep the type already
-    # known for that room instead of flipping it to Boys.
-    cur.execute('SELECT "Hostel Name", "Room Number", "Hostel Type" FROM Rooms')
-    existing_types = {
-        (str(h).strip(), _to_int(r, default=-1)): t
-        for h, r, t in cur.fetchall()
-    }
+        # 2. Upsert Rooms
+        # A per-hostel tab may leave out Hostel Type / Capacity; keep the type already
+        # known for that room instead of flipping it to Boys.
+        cur.execute('SELECT "Hostel Name", "Room Number", "Hostel Type" FROM Rooms')
+        existing_types = {
+            (str(h).strip(), _to_int(r, default=-1)): t
+            for h, r, t in cur.fetchall()
+        }
 
-    room_params = []
-    for rm in room_records:
-        hostel = str(rm.get("Hostel Name", "")).strip()
-        room_no = _to_int(rm.get("Room Number"), default=-1)
-        if not hostel or room_no < 0:
-            continue
-        cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
-        cap = _to_int(cap_raw, default=1)
-        bed = _to_int(rm.get("Bed"), default=cap)
-        raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
-        if raw_type in ("girls", "girl", "female", "f"):
-            htype = "Girls"
-        elif raw_type in ("boys", "boy", "male", "m"):
-            htype = "Boys"
-        else:
-            htype = existing_types.get((hostel, room_no)) or "Boys"
-        pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
-        cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
-        room_params.append((
-            hostel, room_no, htype, cap, bed,
-            _to_bool(rm.get("Lock Put")), pwd, cleaning,
-        ))
-    room_count = len(room_params)
-    if room_params:
-        cur.executemany(
-            'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
-            '"Bed", "Lock Put", "Password", "Cleaning") '
-            'VALUES (%s, %s, %s, %s, %s, %s, %s, %s) '
-            'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
-            '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
-            '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
-            '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning"',
-            room_params,
-        )
+        room_params = []
+        for rm in room_records:
+            hostel = str(rm.get("Hostel Name", "")).strip()
+            room_no = _to_int(rm.get("Room Number"), default=-1)
+            if not hostel or room_no < 0:
+                continue
+            cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
+            cap = _to_int(cap_raw, default=1)
+            bed = _to_int(rm.get("Bed"), default=cap)
+            raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
+            if raw_type in ("girls", "girl", "female", "f"):
+                htype = "Girls"
+            elif raw_type in ("boys", "boy", "male", "m"):
+                htype = "Boys"
+            else:
+                htype = existing_types.get((hostel, room_no)) or "Boys"
+            pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
+            cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
+            room_params.append((
+                hostel, room_no, htype, cap, bed,
+                _to_bool(rm.get("Lock Put")), pwd, cleaning,
+            ))
+        room_count = len(room_params)
+        if room_params:
+            cur.executemany(
+                'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
+                '"Bed", "Lock Put", "Password", "Cleaning") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s) '
+                'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
+                '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
+                '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
+                '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning"',
+                room_params,
+            )
 
-    # 3. Upsert Allocations
-    alloc_deletes = []
-    alloc_upserts = []
-    for al in alloc_records:
-        hostel = str(al.get("Hostel Name", "")).strip()
-        room_no = _to_int(al.get("Room Number"), default=-1)
-        if not hostel or room_no < 0:
-            continue
-        mems = [str(al.get(f"Mem {i}", "")).strip() or None for i in range(1, 6)]
-        if not any(mems):
-            alloc_deletes.append((hostel, room_no))
-        else:
-            alloc_upserts.append((hostel, room_no, *mems))
+        # 3. Upsert Allocations
+        alloc_deletes = []
+        alloc_upserts = []
+        for al in alloc_records:
+            hostel = str(al.get("Hostel Name", "")).strip()
+            room_no = _to_int(al.get("Room Number"), default=-1)
+            if not hostel or room_no < 0:
+                continue
+            mems = [str(al.get(f"Mem {i}", "")).strip() or None for i in range(1, 6)]
+            if not any(mems):
+                alloc_deletes.append((hostel, room_no))
+            else:
+                alloc_upserts.append((hostel, room_no, *mems))
 
-    if alloc_deletes:
-        cur.executemany(
-            'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
-            alloc_deletes,
-        )
-    alloc_count = len(alloc_upserts)
-    if alloc_upserts:
-        cur.executemany(
-            'INSERT INTO Allocations ("Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5") '
-            'VALUES (%s, %s, %s, %s, %s, %s, %s) '
-            'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
-            '"Mem 1" = EXCLUDED."Mem 1", "Mem 2" = EXCLUDED."Mem 2", "Mem 3" = EXCLUDED."Mem 3", '
-            '"Mem 4" = EXCLUDED."Mem 4", "Mem 5" = EXCLUDED."Mem 5"',
-            alloc_upserts,
-        )
+        if alloc_deletes:
+            cur.executemany(
+                'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                alloc_deletes,
+            )
+        alloc_count = len(alloc_upserts)
+        if alloc_upserts:
+            cur.executemany(
+                'INSERT INTO Allocations ("Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s) '
+                'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
+                '"Mem 1" = EXCLUDED."Mem 1", "Mem 2" = EXCLUDED."Mem 2", "Mem 3" = EXCLUDED."Mem 3", '
+                '"Mem 4" = EXCLUDED."Mem 4", "Mem 5" = EXCLUDED."Mem 5"',
+                alloc_upserts,
+            )
 
     conn.commit()
     return {

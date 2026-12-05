@@ -534,8 +534,7 @@ def scan():
     if not pid:
         return jsonify(ok=False, error="No Payment ID in QR."), 400
 
-    # Fresh rooms, capacities and availability flags from Sheet (max 10s stale so Confirm is fast).
-    refresh_from_sheet(max_age=10)
+    # Never block Confirm/Allot on a full Google Sheet pull; use live Supabase state.
 
     conn = None
     try:
@@ -868,8 +867,7 @@ def app_allot():
     members_input = body.get("members") or []
     note = str(body.get("note") or "").strip() or None
 
-    # Fresh rooms, capacities and availability flags from Sheet (max 10s stale so Confirm is fast).
-    refresh_from_sheet(max_age=10)
+    # Never block Confirm/Allot on a full Google Sheet pull; use live Supabase state.
 
     conn = None
     try:
@@ -1167,8 +1165,7 @@ def update_allotment_rooms(raw_pid):
     if not pid:
         return jsonify(ok=False, error="Payment ID is required."), 400
 
-    # Fresh rooms, capacities and availability flags from Sheet (max 10s stale so Confirm is fast).
-    refresh_from_sheet(max_age=10)
+    # Never block Confirm/Allot on a full Google Sheet pull; use live Supabase state.
 
     conn = None
     try:
