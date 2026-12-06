@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Techfest IIT Bombay · Counter {{ "%02d"|format(counter_id) }} Live Display Login</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Rajdhani:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/techfest.css" />
+</head>
+<body>
+  <div class="tf-app-shell">
+    <header class="tf-header">
+      <div class="tf-header-inner">
+        <a class="tf-brand" href="/">
+          <img src="/static/tf-logo.png" alt="Techfest IIT Bombay" class="tf-brand-logo" />
+          <div class="tf-brand-wordmark">
+            <span class="tf-brand-name">Techfest</span>
+            <span class="tf-brand-sub">IIT Bombay</span>
+          </div>
+        </a>
+        <div class="tf-header-right">
+          <span class="tf-btn secondary sm">Counter {{ "%02d"|format(counter_id) }} Display</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="tf-center-main">
+      <div class="tf-auth-box sci-fi-frame-wrap">
+        <form class="sci-fi-frame stack" method="POST" action="/live/{{ counter_id }}/login">
+          <h1 class="tf-heading">Counter {{ "%02d"|format(counter_id) }} Live Display</h1>
+          <p class="muted" style="margin:0 0 6px">Read-only participant screen authorization. Enter the Counter {{ counter_id }} display or operator password.</p>
+          {% if error %}
+            <div class="banner err" style="margin-bottom:4px">{{ error }}</div>
+          {% endif %}
+          <input type="password" name="password" placeholder="Counter {{ counter_id }} password" autofocus required />
+          <button type="submit" style="width:100%">Authorize Counter {{ "%02d"|format(counter_id) }} Display</button>
+        </form>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

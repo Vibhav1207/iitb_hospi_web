@@ -45,11 +45,17 @@
         </svg>
         <form class="sci-fi-frame stack" method="POST" action="/desk/login">
           <h1 class="tf-heading">Hospi Desk Login</h1>
-          <p class="muted" style="margin:0 0 6px">Staff access only. Enter the desk password to manage rooms &amp; scan QRs.</p>
+          <p class="muted" style="margin:0 0 6px">Select your counter or admin account and enter your password.</p>
           {% if error %}
             <div class="banner err" style="margin-bottom:4px">{{ error }}</div>
           {% endif %}
-          <input type="password" name="password" placeholder="Desk password" autofocus required />
+          <select name="account" aria-label="Account">
+            <option value="operator1">Operator 1 — Counter 1</option>
+            <option value="operator2">Operator 2 — Counter 2</option>
+            <option value="operator3">Operator 3 — Counter 3</option>
+            <option value="admin">Administrator</option>
+          </select>
+          <input type="password" name="password" placeholder="Password" autofocus required />
           <button type="submit" style="width:100%">Sign In to Desk Portal</button>
           <a href="/" class="muted" style="text-align:center;text-decoration:none;margin-top:4px">← Participant Room Lookup</a>
         </form>

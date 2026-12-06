@@ -24,6 +24,7 @@ except ImportError:
 from flask import Flask, g, jsonify, redirect, render_template, request, session, url_for
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash
 
 from allocator import plan_gender
 import sheets_sync
@@ -59,7 +60,10 @@ PUBLIC_PREFIXES = (
     "/api/public/",
     "/api/webhooks/",
     "/static/",
+    "/live/",
 )
+VALID_COUNTERS = (1, 2, 3)
+LIVE_DISPLAY_MAX_AGE_SEC = int(os.environ.get("LIVE_DISPLAY_MAX_AGE_SEC", "900"))
 OPERATOR_TOKEN_MAX_AGE = 7 * 24 * 60 * 60
 _rl_lock = threading.Lock()
 _rl_buckets = {}  # (bucket, ip) -> [timestamps]
@@ -86,28 +90,99 @@ def _is_rate_limited(bucket, max_hits, window_sec, record_hit=True):
     return False
 
 
+def _check_secret_or_hash(password, plain_env, hash_env):
+    """Verify password against a PBKDF2/scrypt hash env var or plain env var."""
+    pwd = str(password or "")
+    if not pwd:
+        return False
+    h_val = os.environ.get(hash_env, "").strip()
+    if h_val:
+        try:
+            return bool(check_password_hash(h_val, pwd))
+        except Exception:
+            return False
+    p_val = os.environ.get(plain_env, "").strip()
+    if p_val:
+        return secrets.compare_digest(pwd, p_val)
+    return False
+
+
+def _normalize_account_name(raw_account):
+    """Normalize account selector to 'admin' or counter int 1..3, or None if invalid."""
+    text = str(raw_account or "").strip().lower()
+    if not text or text == "admin":
+        return "admin"
+    for n in VALID_COUNTERS:
+        if text in (str(n), f"operator{n}", f"operator_{n}", f"operator {n}", f"counter{n}", f"counter_{n}", f"counter {n}"):
+            return n
+    return None
+
+
+def _verify_account_credentials(raw_account, password):
+    """Verify admin or operator 1/2/3 credentials from server env vars."""
+    acct = _normalize_account_name(raw_account)
+    if acct is None:
+        return None
+    if acct == "admin":
+        admin_hash = os.environ.get("ADMIN_PASSWORD_HASH", "").strip()
+        if admin_hash:
+            if not _check_secret_or_hash(password, "", "ADMIN_PASSWORD_HASH"):
+                return None
+        elif not secrets.compare_digest(str(password or ""), DESK_PASSWORD):
+            return None
+        return {"role": "admin", "counter_id": None, "username": "admin"}
+
+    if _check_secret_or_hash(password, f"OPERATOR_{acct}_PASSWORD", f"OPERATOR_{acct}_PASSWORD_HASH"):
+        return {"role": "operator", "counter_id": acct, "username": f"operator{acct}"}
+    return None
+
+
+def _verify_live_display_password(counter_id, password):
+    """Verify read-only live display password for counter_id (1..3)."""
+    if counter_id not in VALID_COUNTERS:
+        return False
+    if _check_secret_or_hash(password, f"LIVE_DISPLAY_{counter_id}_PASSWORD", f"LIVE_DISPLAY_{counter_id}_PASSWORD_HASH"):
+        return True
+    if _check_secret_or_hash(password, f"OPERATOR_{counter_id}_PASSWORD", f"OPERATOR_{counter_id}_PASSWORD_HASH"):
+        return True
+    return False
+
+
 def _token_serializer():
     return URLSafeTimedSerializer(app.secret_key, salt="hospi-operator-v1")
 
 
-def issue_operator_token():
-    return _token_serializer().dumps({"role": "operator", "jti": secrets.token_hex(8)})
+def issue_operator_token(role="admin", counter_id=None, username="admin"):
+    return _token_serializer().dumps({
+        "role": role,
+        "counter_id": counter_id,
+        "username": username,
+        "jti": secrets.token_hex(8),
+    })
 
 
 def verify_operator_token(token):
     if not token:
-        return False
+        return None
     try:
         data = _token_serializer().loads(token, max_age=OPERATOR_TOKEN_MAX_AGE)
-        if not (isinstance(data, dict) and data.get("role") == "operator"):
-            return False
+        if not isinstance(data, dict):
+            return None
+        role = data.get("role")
+        if role not in ("operator", "admin"):
+            return None
         jti = data.get("jti")
         with _rl_lock:
             if jti and jti in _revoked_tokens:
-                return False
-        return True
+                return None
+        cid = data.get("counter_id")
+        return {
+            "role": role,
+            "counter_id": int(cid) if cid in VALID_COUNTERS else None,
+            "username": str(data.get("username") or role),
+        }
     except (BadSignature, SignatureExpired):
-        return False
+        return None
 
 
 def revoke_operator_token(token):
@@ -123,13 +198,43 @@ def revoke_operator_token(token):
         pass
 
 
-def is_operator_authorized():
-    if session.get("desk_auth"):
-        return True
+def get_auth_identity():
+    """Return server-verified {'role', 'counter_id', 'username'} or None."""
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         return verify_operator_token(auth[7:].strip())
-    return False
+    if session.get("desk_auth"):
+        cid = session.get("counter_id")
+        role = session.get("role") or ("operator" if cid in VALID_COUNTERS else "admin")
+        return {
+            "role": role,
+            "counter_id": int(cid) if cid in VALID_COUNTERS else None,
+            "username": str(session.get("username") or role),
+        }
+    return None
+
+
+def is_operator_authorized():
+    return get_auth_identity() is not None
+
+
+def _live_display_auth_status(counter_id):
+    """Return (allowed, http_status_if_denied) for /live/<counter_id> and /api/live/<counter_id>/state."""
+    if counter_id not in VALID_COUNTERS:
+        return False, 404
+    # Dedicated read-only live display session (counter-specific)
+    disp_cid = session.get("live_display_counter")
+    if disp_cid is not None:
+        return (int(disp_cid) == counter_id, 403)
+    # Authenticated operator or admin session/token
+    ident = get_auth_identity()
+    if ident is not None:
+        if ident["role"] == "admin":
+            return True, 200
+        if ident["counter_id"] == counter_id:
+            return True, 200
+        return False, 403
+    return False, 401
 
 
 @app.before_request
@@ -138,12 +243,14 @@ def protect_desk_routes():
     if request.method == "OPTIONS":
         return None
     path = request.path
-    if path == "/" or path.startswith(PUBLIC_PREFIXES):
+    if path == "/" or path.startswith(PUBLIC_PREFIXES) or re.match(r"^/api/live/[123]/state$", path):
         return None
-    if not is_operator_authorized():
+    ident = get_auth_identity()
+    if ident is None:
         if path.startswith("/api/"):
-            return jsonify(ok=False, error="Unauthorized. Please sign in with the desk password."), 401
+            return jsonify(ok=False, error="Unauthorized. Please sign in."), 401
         return redirect(url_for("desk_login"))
+    g.auth_identity = ident
     return None
 
 PAY_ID_RE = re.compile(r"pay_[A-Za-z0-9_.-]+", re.IGNORECASE)
@@ -685,6 +792,89 @@ def index():
     return render_template("index.html")
 
 
+def _build_live_display_payload(booking, given):
+    """Build sanitized display payload (no email, phone, payment_id, or unrelated occupants)."""
+    boys_rooms = []
+    girls_rooms = []
+    for r in given or []:
+        persons = int(r.get("mine", 0) or 0)
+        if persons <= 0:
+            continue
+        item = {
+            "hostel": str(r.get("hostel") or ""),
+            "room": r.get("room"),
+            "password": str(r.get("password") or ""),
+            "persons": persons,
+        }
+        if r.get("type") == "Boys":
+            boys_rooms.append(item)
+        elif r.get("type") == "Girls":
+            girls_rooms.append(item)
+    return {
+        "team_name": str(booking.get("team") or booking.get("name") or "Guest Group"),
+        "leader_name": str(booking.get("name") or ""),
+        "total_participants": int(booking.get("males", 0)) + int(booking.get("females", 0)),
+        "total_boys": int(booking.get("males", 0)),
+        "total_girls": int(booking.get("females", 0)),
+        "boys_rooms": boys_rooms,
+        "girls_rooms": girls_rooms,
+    }
+
+
+def _publish_counter_display(cur, counter_id, payment_id, booking, given):
+    """Atomically publish committed allotment details to counter_displays inside caller's tx."""
+    if counter_id not in VALID_COUNTERS:
+        return None
+    payload = _build_live_display_payload(booking, given)
+    cur.execute(
+        "UPDATE public.counter_displays "
+        "SET state = 'ALLOTTED', payment_id = %s, payload_json = %s, "
+        "version = COALESCE(version, 1) + 1, updated_at = NOW() "
+        "WHERE counter_id = %s RETURNING version",
+        (payment_id, json.dumps(payload), int(counter_id)),
+    )
+    row = cur.fetchone()
+    return int(row[0]) if row else None
+
+
+def _sync_counter_display_on_room_change(cur, pid, booking, given):
+    """If an allotment is currently displayed on any counter, update or clear it atomically."""
+    pids = group_pids_of(cur, pid)
+    ph = ", ".join(["%s"] * len(pids))
+    cur.execute(
+        f"SELECT counter_id FROM public.counter_displays "
+        f"WHERE state = 'ALLOTTED' AND payment_id IN ({ph})",
+        tuple(pids),
+    )
+    cids = [int(r[0]) for r in cur.fetchall()]
+    if not cids:
+        return
+    if given:
+        payload_json = json.dumps(_build_live_display_payload(booking, given))
+        for cid in cids:
+            cur.execute(
+                "UPDATE public.counter_displays SET payload_json = %s, "
+                "version = COALESCE(version, 1) + 1, updated_at = NOW() WHERE counter_id = %s",
+                (payload_json, cid),
+            )
+    else:
+        for cid in cids:
+            cur.execute(
+                "UPDATE public.counter_displays SET state = 'WAITING', payment_id = NULL, "
+                "payload_json = NULL, version = COALESCE(version, 1) + 1, updated_at = NOW() "
+                "WHERE counter_id = %s",
+                (cid,),
+            )
+
+
+def _clear_all_counter_displays(cur):
+    cur.execute(
+        "UPDATE public.counter_displays "
+        "SET state = 'WAITING', payment_id = NULL, payload_json = NULL, "
+        "version = COALESCE(version, 1) + 1, updated_at = NOW()"
+    )
+
+
 @app.route("/desk/login", methods=["GET", "POST"])
 def desk_login():
     if session.get("desk_auth"):
@@ -693,18 +883,26 @@ def desk_login():
     if request.method == "POST":
         if _is_rate_limited("desk_login", max_hits=5, window_sec=300, record_hit=False):
             return render_template("login.html", error="Too many failed attempts. Try again in 5 minutes."), 429
+        account = request.form.get("account") or request.form.get("username") or "admin"
         pwd = request.form.get("password", "")
-        if secrets.compare_digest(pwd, DESK_PASSWORD):
+        ident = _verify_account_credentials(account, pwd)
+        if ident is not None:
             session["desk_auth"] = True
+            session["role"] = ident["role"]
+            session["counter_id"] = ident["counter_id"]
+            session["username"] = ident["username"]
             return redirect(url_for("index"))
         _is_rate_limited("desk_login", max_hits=5, window_sec=300, record_hit=True)
-        error = "Incorrect desk password."
+        error = "Incorrect desk password." if str(account).strip().lower() in ("", "admin") else "Incorrect account or password."
     return render_template("login.html", error=error)
 
 
 @app.route("/desk/logout", methods=["GET", "POST"])
 def desk_logout():
     session.pop("desk_auth", None)
+    session.pop("role", None)
+    session.pop("counter_id", None)
+    session.pop("username", None)
     return redirect(url_for("desk_login"))
 
 
@@ -837,6 +1035,9 @@ def scan():
             given = rooms_of(cur, pid)
             upsert_allotment_log(cur, booking, given)
             bump_allotments_version(cur)
+            ident = getattr(g, "auth_identity", None) or get_auth_identity()
+            live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
+            live_ver = _publish_counter_display(cur, live_cid, pid, booking, given) if live_cid else None
             if sheets_sync.is_configured():
                 sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
             timer.mark("db_write")
@@ -848,7 +1049,8 @@ def scan():
 
             occupant_details(cur, given)
             return jsonify(ok=True, booking=booking, rooms=given,
-                           members=member_list(given, pid, booking["males"], booking["females"]))
+                           members=member_list(given, pid, booking["males"], booking["females"]),
+                           live_counter_id=live_cid, live_version=live_ver)
         except Exception:
             if conn is not None:
                 try:
@@ -949,17 +1151,36 @@ def add_app_cors(resp):
 
 @app.route("/api/app/desk-login", methods=["POST", "OPTIONS"])
 def app_desk_login():
-    """Authenticate an operator from the mobile app and issue a signed Bearer token."""
+    """Authenticate an operator or admin from the mobile app and issue a signed Bearer token."""
     if request.method == "OPTIONS":
         return ("", 204)
     if _is_rate_limited("app_desk_login", max_hits=5, window_sec=300, record_hit=False):
         return jsonify(ok=False, error="Too many failed login attempts. Try again in 5 minutes."), 429
     body = request.get_json(silent=True) or {}
+    account = body.get("account") or body.get("username") or body.get("counter") or "admin"
     password = str(body.get("password") or "")
-    if not secrets.compare_digest(password, DESK_PASSWORD):
+    ident = _verify_account_credentials(account, password)
+    if ident is None:
         _is_rate_limited("app_desk_login", max_hits=5, window_sec=300, record_hit=True)
-        return jsonify(ok=False, error="Incorrect desk password."), 401
-    return jsonify(ok=True, token=issue_operator_token())
+        return jsonify(ok=False, error="Incorrect account or password."), 401
+    token = issue_operator_token(role=ident["role"], counter_id=ident["counter_id"], username=ident["username"])
+    return jsonify(
+        ok=True,
+        token=token,
+        role=ident["role"],
+        counter_id=ident["counter_id"],
+        username=ident["username"],
+    )
+
+
+@app.route("/api/app/me", methods=["GET", "OPTIONS"])
+def app_me():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if ident is None:
+        return jsonify(ok=False, error="Unauthorized"), 401
+    return jsonify(ok=True, **ident)
 
 
 @app.route("/api/app/desk-logout", methods=["POST", "OPTIONS"])
@@ -1327,6 +1548,9 @@ def app_allot():
             occupant_details(cur, given)
             upsert_allotment_log(cur, booking, given, note=note)
             bump_allotments_version(cur)
+            ident = getattr(g, "auth_identity", None) or get_auth_identity()
+            live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
+            live_ver = _publish_counter_display(cur, live_cid, leader_pid, booking, given) if live_cid else None
             if sheets_sync.is_configured():
                 outbox_jobs = []
                 if affected_pids:
@@ -1346,6 +1570,8 @@ def app_allot():
                 booking=booking,
                 rooms=given,
                 members=member_list(given, leader_pid, booking["males"], booking["females"]),
+                live_counter_id=live_cid,
+                live_version=live_ver,
                 request_id=timer.req_id,
                 timing_ms=timer.total_ms(),
             )
@@ -1771,6 +1997,7 @@ def update_allotment_rooms(raw_pid):
 
             given = rooms_of(cur, pid)
             upsert_allotment_log(cur, booking, given, note=note)
+            _sync_counter_display_on_room_change(cur, pid, booking, given)
             bump_allotments_version(cur)
             if sheets_sync.is_configured():
                 sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
@@ -1899,6 +2126,9 @@ def manual_sync():
 @app.post("/api/reset")
 def reset_allotments():
     """Clear all Allocations, allotment_logs, and Merged Into in DB and sync empty state to Sheets."""
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if ident and ident.get("role") != "admin":
+        return jsonify(ok=False, error="Only administrators can reset all allotments."), 403
     def _tx():
         conn = None
         try:
@@ -1913,6 +2143,7 @@ def reset_allotments():
                 'WHERE "Merged Into" IS NOT NULL RETURNING "Payment ID"'
             )
             cleared_merged_pids = [r[0] for r in cur.fetchall()]
+            _clear_all_counter_displays(cur)
             bump_allotments_version(cur)
             if sheets_sync.is_configured():
                 if cleared_merged_pids:
@@ -2166,6 +2397,219 @@ def webhook_sheets_edit():
         timer.log(200 if d_res.get("ok") else 500)
         return jsonify(kind="discover_tabs", **d_res), (200 if d_res.get("ok") else 500)
     return resp
+
+
+def _no_store_response(resp):
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    return resp
+
+
+@app.route("/live/<int:counter_id>/login", methods=["GET", "POST"])
+def live_display_login(counter_id):
+    if counter_id not in VALID_COUNTERS:
+        return ("Counter not found.", 404)
+    allowed, _ = _live_display_auth_status(counter_id)
+    if allowed:
+        return redirect(url_for("live_display_page", counter_id=counter_id))
+    error = None
+    if request.method == "POST":
+        if _is_rate_limited(f"live_login_{counter_id}", max_hits=5, window_sec=300, record_hit=False):
+            return _no_store_response(
+                app.make_response((render_template("live_login.html", counter_id=counter_id, error="Too many failed attempts. Try again in 5 minutes."), 429))
+            )
+        pwd = request.form.get("password", "")
+        if _verify_live_display_password(counter_id, pwd):
+            session["live_display_counter"] = counter_id
+            return redirect(url_for("live_display_page", counter_id=counter_id))
+        _is_rate_limited(f"live_login_{counter_id}", max_hits=5, window_sec=300, record_hit=True)
+        error = f"Incorrect display password for Counter {counter_id}."
+    return _no_store_response(
+        app.make_response(render_template("live_login.html", counter_id=counter_id, error=error))
+    )
+
+
+@app.route("/live/<int:counter_id>/logout", methods=["GET", "POST"])
+def live_display_logout(counter_id):
+    if session.get("live_display_counter") == counter_id:
+        session.pop("live_display_counter", None)
+    return redirect(url_for("live_display_login", counter_id=counter_id))
+
+
+@app.get("/live/<int:counter_id>")
+def live_display_page(counter_id):
+    if counter_id not in VALID_COUNTERS:
+        return ("Counter not found.", 404)
+    allowed, status = _live_display_auth_status(counter_id)
+    if not allowed:
+        if status == 403:
+            return _no_store_response(
+                app.make_response((render_template("live_login.html", counter_id=counter_id, error=f"Authorized for a different counter. Sign in to Counter {counter_id}."), 403))
+            )
+        return redirect(url_for("live_display_login", counter_id=counter_id))
+    return _no_store_response(
+        app.make_response(render_template("live_display.html", counter_id=counter_id))
+    )
+
+
+@app.get("/api/live/<int:counter_id>/state")
+def live_display_state_api(counter_id):
+    allowed, status = _live_display_auth_status(counter_id)
+    if not allowed:
+        return _no_store_response(jsonify(ok=False, error="Unauthorized for this counter display.")), status
+
+    since_raw = request.args.get("since_version")
+    since_ver = None
+    if since_raw is not None and str(since_raw).strip() != "":
+        try:
+            since_ver = int(since_raw)
+        except (TypeError, ValueError):
+            since_ver = None
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT state, payload_json, version, updated_at "
+            "FROM public.counter_displays WHERE counter_id = %s",
+            (counter_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            resp = jsonify(ok=True, counter_id=counter_id, state="WAITING", version=1, allotment=None)
+            return _no_store_response(resp)
+
+        st, payload_json, ver, upd_at = row
+        ver = int(ver or 1)
+        expired = False
+        if st == "ALLOTTED" and upd_at and LIVE_DISPLAY_MAX_AGE_SEC > 0:
+            try:
+                upd_dt = upd_at if hasattr(upd_at, "timestamp") else datetime.fromisoformat(str(upd_at).replace("Z", ""))
+                if upd_dt.tzinfo is not None:
+                    upd_dt = upd_dt.astimezone(timezone.utc).replace(tzinfo=None)
+                age_sec = (datetime.now(timezone.utc).replace(tzinfo=None) - upd_dt).total_seconds()
+                if age_sec > LIVE_DISPLAY_MAX_AGE_SEC:
+                    expired = True
+            except Exception:
+                pass
+
+        effective_state = "WAITING" if expired else str(st or "WAITING")
+        if since_ver is not None and since_ver == ver and not expired:
+            resp = jsonify(ok=True, not_modified=True, counter_id=counter_id, version=ver)
+            return _no_store_response(resp)
+
+        allotment = None
+        if effective_state == "ALLOTTED" and payload_json:
+            try:
+                allotment = json.loads(payload_json)
+            except Exception:
+                allotment = None
+        resp = jsonify(
+            ok=True,
+            counter_id=counter_id,
+            state=effective_state,
+            version=ver,
+            updated_at=_iso_utc(upd_at),
+            allotment=allotment,
+        )
+        return _no_store_response(resp)
+    except Exception as e:
+        app.logger.exception("live_display_state_api(%s) failed", counter_id)
+        return _no_store_response(jsonify(ok=False, error=f"Server error: {e}")), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _clear_counter_display_tx(target_counter_id, expected_version=None):
+    def _tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            lock_for_allotment(cur)
+            cur.execute("SELECT state, version FROM public.counter_displays WHERE counter_id = %s", (target_counter_id,))
+            row = cur.fetchone()
+            cur_ver = int(row[1]) if row else 1
+            if expected_version is not None and cur_ver != int(expected_version):
+                conn.rollback()
+                return jsonify(
+                    ok=True,
+                    cleared=False,
+                    reason="stale_version",
+                    counter_id=target_counter_id,
+                    state=str(row[0]) if row else "WAITING",
+                    version=cur_ver,
+                )
+            cur.execute(
+                "UPDATE public.counter_displays "
+                "SET state = 'WAITING', payment_id = NULL, payload_json = NULL, "
+                "version = COALESCE(version, 1) + 1, updated_at = NOW() "
+                "WHERE counter_id = %s RETURNING version",
+                (target_counter_id,),
+            )
+            nrow = cur.fetchone()
+            new_ver = int(nrow[0]) if nrow else cur_ver + 1
+            conn.commit()
+            return jsonify(
+                ok=True,
+                cleared=True,
+                counter_id=target_counter_id,
+                state="WAITING",
+                version=new_ver,
+            )
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_tx, f"clear_live_display({target_counter_id})")
+
+
+@app.route("/api/live/clear", methods=["POST", "OPTIONS"])
+@app.route("/api/live/<int:counter_id>/clear", methods=["POST", "OPTIONS"])
+def live_display_clear_api(counter_id=None):
+    if request.method == "OPTIONS":
+        return ("", 204)
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if ident is None:
+        return jsonify(ok=False, error="Unauthorized."), 401
+
+    body = request.get_json(silent=True) or {}
+    req_cid = counter_id if counter_id is not None else body.get("counter_id")
+    if ident["role"] == "operator":
+        auth_cid = ident.get("counter_id")
+        if auth_cid not in VALID_COUNTERS:
+            return jsonify(ok=False, error="Operator counter identity missing."), 403
+        if req_cid is not None and int(req_cid) != int(auth_cid):
+            return jsonify(ok=False, error="Cannot clear another counter's live display."), 403
+        target_cid = int(auth_cid)
+    else:
+        if req_cid is None or int(req_cid) not in VALID_COUNTERS:
+            return jsonify(ok=False, error="Valid counter_id (1, 2, or 3) is required."), 400
+        target_cid = int(req_cid)
+
+    exp_raw = body.get("expected_version")
+    exp_ver = None
+    if exp_raw is not None and str(exp_raw).strip() != "":
+        try:
+            exp_ver = int(exp_raw)
+        except (TypeError, ValueError):
+            exp_ver = None
+    return _clear_counter_display_tx(target_cid, expected_version=exp_ver)
 
 
 if __name__ == "__main__":

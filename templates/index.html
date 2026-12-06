@@ -42,6 +42,13 @@
           </div>
         </a>
         <div class="tf-header-right">
+          <span class="tf-btn secondary sm" id="counterIdentityPill">
+            {% if session.get('counter_id') in (1, 2, 3) %}
+              Counter {{ "%02d"|format(session.get('counter_id')) }}
+            {% else %}
+              Admin
+            {% endif %}
+          </span>
           <div id="stats" class="tf-bed-stats">Loading beds…</div>
           <a href="/desk/logout" class="tf-btn secondary sm">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
@@ -349,11 +356,33 @@
         }
         html += `</tbody></table></div>`;
       }
+      lastLiveVersion = d.live_version || null;
       document.getElementById("result").innerHTML = html;
       document.getElementById("resultCard").style.display = "block";
     }
 
-    function next() {
+    let lastLiveVersion = null;
+    const LOGGED_IN_COUNTER_ID = {{ session.get('counter_id') if session.get('counter_id') in (1, 2, 3) else 'null' }};
+
+    async function next() {
+      if (LOGGED_IN_COUNTER_ID) {
+        try {
+          const res = await fetch("/api/live/clear", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expected_version: lastLiveVersion }),
+          });
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok || !d.ok) {
+            alert(d.error || "Could not clear live display. Please retry.");
+            return;
+          }
+        } catch (e) {
+          alert("Network error clearing live display. Please retry.");
+          return;
+        }
+      }
+      lastLiveVersion = null;
       document.getElementById("resultCard").style.display = "none";
       document.getElementById("pid").value = "";
       busy = false;
