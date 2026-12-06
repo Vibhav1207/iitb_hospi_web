@@ -28,6 +28,13 @@ REG_HEADERS = [
     "Total Males", "Total Females", "Ticket Type", "Amount",
     "Status", "Registered At", "QR Generated", "Merged Into",
 ]
+
+
+def registrations_from_csv(cur):
+    """CSV uploads make PostgreSQL authoritative for registration rows."""
+    cur.execute("SELECT value FROM public.app_settings WHERE key = 'registrations_source'")
+    row = cur.fetchone()
+    return bool(row and str(row[0]).strip().lower() == "csv")
 ROOM_HEADERS = [
     "Hostel Name", "Room Number", "Hostel Type", "Capacity",
     "Bed", "Lock Put", "Password", "Cleaning",
@@ -1287,6 +1294,8 @@ def _push_registrations_sync(get_conn, targets, claim_ctx=None):
     try:
         conn = get_conn()
         cur = conn.cursor()
+        if registrations_from_csv(cur):
+            return
         cur.execute(
             'SELECT "Payment ID", "QR Generated", "Merged Into" '
             'FROM Registrations WHERE "Payment ID" = ANY(%s)',
@@ -1991,6 +2000,8 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
         }
 
     if str(tab_name or "").strip().lower() == "registrations":
+        if registrations_from_csv(cur):
+            return {"kind": "ignored", "changed": 0, "reason": "Registrations are managed by CSV upload."}
         changed = 0
         for r in recs:
             pid = str(r.get("Payment ID", "")).strip()
@@ -2038,7 +2049,7 @@ def refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0):
 
 
 def sync_all_to_sheet(conn):
-    """Full DB -> Google Sheet overwrite for Registrations, Rooms, and Allocations."""
+    """Push DB state to Sheets, leaving CSV-managed registrations in PostgreSQL."""
     if not is_configured():
         raise RuntimeError("Google Sheets env vars (GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_JSON) are not set.")
 
@@ -2046,20 +2057,22 @@ def sync_all_to_sheet(conn):
     with _sheet_lock:
         ss = _get_spreadsheet()
 
-        # 1. Registrations
-        cur.execute(
-            'SELECT "Payment ID", "Name", "Email", "Team Name", "Phone", '
-            '"Total Males", "Total Females", "Ticket Type", "Amount", '
-            '"Status", "Registered At", "QR Generated", "Merged Into" '
-            'FROM Registrations ORDER BY "Payment ID"'
-        )
-        reg_rows = [
-            [("" if v is None else str(v)) for v in row]
-            for row in cur.fetchall()
-        ]
-        ws_reg = _get_or_create_tab(ss, "Registrations", REG_HEADERS)
-        ws_reg.clear()
-        ws_reg.update("A1", [REG_HEADERS] + reg_rows, value_input_option="USER_ENTERED")
+        # 1. Registrations (only when Google Sheets remains their source)
+        reg_rows = []
+        if not registrations_from_csv(cur):
+            cur.execute(
+                'SELECT "Payment ID", "Name", "Email", "Team Name", "Phone", '
+                '"Total Males", "Total Females", "Ticket Type", "Amount", '
+                '"Status", "Registered At", "QR Generated", "Merged Into" '
+                'FROM Registrations ORDER BY "Payment ID"'
+            )
+            reg_rows = [
+                [("" if v is None else str(v)) for v in row]
+                for row in cur.fetchall()
+            ]
+            ws_reg = _get_or_create_tab(ss, "Registrations", REG_HEADERS)
+            ws_reg.clear()
+            ws_reg.update("A1", [REG_HEADERS] + reg_rows, value_input_option="USER_ENTERED")
 
         # 2. Rooms
         cur.execute(
@@ -2125,19 +2138,20 @@ def sync_all_to_sheet(conn):
 
 
 def sync_all_from_sheet(conn, include_allocations=True):
-    """Pull Registrations, Rooms, and Allocations from Google Sheets into PostgreSQL."""
+    """Pull Sheet-managed data while preserving CSV-managed registrations."""
     if not is_configured():
         raise RuntimeError("Google Sheets env vars (GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_JSON) are not set.")
 
     cur_pre = conn.cursor()
     pre_outbox_seq = _get_sync_state(cur_pre, "outbox_seq")
+    sheet_registrations = not registrations_from_csv(cur_pre)
     conn.rollback()
 
     with _sheet_lock:
         ss = _get_spreadsheet()
         all_ws = ss.worksheets()
         ws_titles = {str(ws.title).strip(): ws for ws in all_ws}
-        if "Registrations" not in ws_titles:
+        if sheet_registrations and "Registrations" not in ws_titles:
             _get_or_create_tab(ss, "Registrations", REG_HEADERS)
         if ALLOC_TAB not in ws_titles:
             _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
@@ -2145,14 +2159,15 @@ def sync_all_from_sheet(conn, include_allocations=True):
         if not room_ws:
             room_ws = [_get_or_create_tab(ss, "Rooms", ROOM_HEADERS)]
 
-        batch_tabs = ["Registrations", ALLOC_TAB] + [str(ws.title).strip() for ws in room_ws]
+        batch_tabs = (["Registrations"] if sheet_registrations else []) + [ALLOC_TAB] + [str(ws.title).strip() for ws in room_ws]
         batch_res = ss.values_batch_get([f"'{t}'!A:Z" for t in batch_tabs])
         vrs = batch_res.get("valueRanges", [])
 
-        reg_records = _rows_to_records(vrs[0].get("values", [])) if len(vrs) > 0 else []
-        alloc_records = _rows_to_records(vrs[1].get("values", [])) if len(vrs) > 1 else []
+        alloc_index = 1 if sheet_registrations else 0
+        reg_records = _rows_to_records(vrs[0].get("values", [])) if sheet_registrations and vrs else []
+        alloc_records = _rows_to_records(vrs[alloc_index].get("values", [])) if len(vrs) > alloc_index else []
         by_key = {}
-        for ws, vr in zip(room_ws, vrs[2:]):
+        for ws, vr in zip(room_ws, vrs[alloc_index + 1:]):
             tab_name = str(ws.title).strip()
             for row in _rows_to_records(vr.get("values", [])):
                 hostel = str(row.get("Hostel Name") or row.get("Hostel") or "").strip()
@@ -2167,6 +2182,9 @@ def sync_all_from_sheet(conn, include_allocations=True):
 
     cur = conn.cursor()
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+    sheet_registrations = sheet_registrations and not registrations_from_csv(cur)
+    if not sheet_registrations:
+        reg_records = []
 
     with conn.pipeline():
         # 1. Upsert Registrations (first pass without Merged Into to satisfy FK order)
@@ -2240,7 +2258,7 @@ def sync_all_from_sheet(conn, include_allocations=True):
         outbox_changed_mid_pull = (curr_outbox_seq != pre_outbox_seq)
 
         # Second pass: apply Merged Into (skip rows with pending registrations outbox updates)
-        if outbox_changed_mid_pull:
+        if not sheet_registrations or outbox_changed_mid_pull:
             pass
         elif not protected_reg_pids and not pending_alloc_outbox:
             cur.execute('UPDATE Registrations SET "Merged Into" = NULL')

@@ -7,6 +7,8 @@ Run on Render: gunicorn app:app
 
 import hashlib
 import hmac
+import csv
+import io
 import json
 import os
 import random
@@ -15,18 +17,20 @@ import secrets
 import threading
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import psycopg
 try:
     from psycopg_pool import ConnectionPool
 except ImportError:
     ConnectionPool = None
-from flask import Flask, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, Response, g, jsonify, redirect, render_template, request, session, url_for
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash
 
 from allocator import plan_gender
+from registrations_csv import CsvImportError, HEADERS as REG_CSV_HEADERS, MAX_CSV_BYTES, parse_registration_csv, upsert_registrations
 import sheets_sync
 
 # ------------------------------------------------------------------ CONFIG
@@ -789,7 +793,7 @@ def public_home():
 
 @app.route("/desk")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", is_admin=get_auth_identity()["role"] == "admin")
 
 
 def _build_live_display_payload(booking, given):
@@ -1604,6 +1608,118 @@ def _iso_utc(val):
     if s.endswith("Z") or "+" in s[10:] or "-" in s[10:]:
         return s
     return s.replace(" ", "T") + "Z"
+
+
+@app.get("/api/registrations")
+def list_registrations():
+    """Page through the PostgreSQL registration roster for signed-in desk staff."""
+    query = request.args.get("q", "").strip()[:100]
+    page = max(1, request.args.get("page", 1, type=int) or 1)
+    page_size = 50
+    where = ""
+    params = ()
+    if query:
+        pattern = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where = (
+            'WHERE (r."Payment ID" ILIKE %s ESCAPE \'\\\' OR r."Name" ILIKE %s ESCAPE \'\\\' '
+            'OR COALESCE(r."Email", \'\') ILIKE %s ESCAPE \'\\\' '
+            'OR COALESCE(r."Team Name", \'\') ILIKE %s ESCAPE \'\\\')'
+        )
+        params = (pattern,) * 4
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute('SELECT COUNT(*), COALESCE(SUM("Total Males"), 0), '
+                    'COALESCE(SUM("Total Females"), 0) FROM public.registrations')
+        total_bookings, total_males, total_females = cur.fetchone()
+        cur.execute('SELECT COUNT(*) FROM public.registrations r ' + where, params)
+        filtered = cur.fetchone()[0]
+        cur.execute(
+            'SELECT r."Payment ID", r."Name", r."Email", r."Team Name", r."Phone", '
+            'r."Total Males", r."Total Females", r."Ticket Type", r."Status", '
+            'r."Registered At", r."QR Generated", r."Merged Into" '
+            'FROM public.registrations r ' + where +
+            ' ORDER BY r."Registered At" DESC NULLS LAST, r."Payment ID" DESC '
+            'LIMIT %s OFFSET %s',
+            params + (page_size, (page - 1) * page_size),
+        )
+        rows = cur.fetchall()
+        cur.execute(
+            'SELECT DISTINCT member.payment_id FROM public.allocations a '
+            'CROSS JOIN LATERAL unnest(ARRAY[a."Mem 1", a."Mem 2", a."Mem 3", a."Mem 4", a."Mem 5"]) '
+            'AS member(payment_id) WHERE member.payment_id IS NOT NULL'
+        )
+        occupied = {row[0] for row in cur.fetchall()}
+        cur.execute('SELECT "Payment ID", "Merged Into" FROM public.registrations WHERE "Merged Into" IS NOT NULL')
+        merged = {pid: parent for pid, parent in cur.fetchall()}
+        allotted_roots = {merged.get(pid, pid) for pid in occupied}
+        registrations = [{
+            "payment_id": row[0], "name": row[1], "email": row[2], "team": row[3],
+            "phone": row[4], "males": int(row[5]), "females": int(row[6]),
+            "ticket_type": row[7], "status": row[8], "registered_at": _iso_utc(row[9]),
+            "qr_generated": row[10], "merged_into": row[11],
+            "allotted": (merged.get(row[0], row[0]) in allotted_roots),
+        } for row in rows]
+        conn.commit()
+        return jsonify(ok=True, registrations=registrations, page=page, page_size=page_size,
+                       filtered=filtered, total_bookings=total_bookings,
+                       total_males=int(total_males), total_females=int(total_females))
+    except Exception as exc:
+        app.logger.exception("list_registrations failed")
+        return jsonify(ok=False, error=f"Server error: {exc}"), 500
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.get("/api/registrations/template.csv")
+def registration_csv_template():
+    body = io.StringIO()
+    csv.writer(body).writerow(REG_CSV_HEADERS)
+    return Response(body.getvalue(), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="registrations_template.csv"'})
+
+
+@app.post("/api/registrations/upload")
+def upload_registrations_csv():
+    """Admin-only, all-or-nothing CSV upsert into the database."""
+    if g.auth_identity["role"] != "admin":
+        return jsonify(ok=False, error="Administrator access is required to upload registrations."), 403
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc != request.host:
+        return jsonify(ok=False, error="Upload must come from this dashboard."), 403
+    file = request.files.get("file")
+    if file is None or not (file.filename or "").lower().endswith(".csv"):
+        return jsonify(ok=False, error="Choose a UTF-8 .csv file."), 400
+    try:
+        records = parse_registration_csv(file.stream.read(MAX_CSV_BYTES + 1))
+    except CsvImportError as exc:
+        return jsonify(ok=False, error=str(exc), errors=exc.errors), 400
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+        result = upsert_registrations(cur, records)
+        bump_allotments_version(cur)
+        conn.commit()
+        return jsonify(ok=True, rows=len(records), males=sum(r["males"] for r in records),
+                       females=sum(r["females"] for r in records), **result)
+    except CsvImportError as exc:
+        if conn is not None:
+            conn.rollback()
+        return jsonify(ok=False, error=str(exc), errors=exc.errors), 409
+    except Exception as exc:
+        if conn is not None:
+            conn.rollback()
+        app.logger.exception("upload_registrations_csv failed")
+        return jsonify(ok=False, error=f"Import failed. No rows were saved: {exc}"), 500
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @app.get("/api/allotments")

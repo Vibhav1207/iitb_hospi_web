@@ -65,6 +65,7 @@
     <nav class="tf-nav-wrap" aria-label="Hospitality Desk Sections">
       <div class="tf-nav" role="tablist">
         <button class="tf-tab active" id="tabLogsBtn" role="tab" aria-selected="true" onclick="switchTab('logs')">Allotted Rooms / Logs</button>
+        <button class="tf-tab" id="tabRegistrationsBtn" role="tab" aria-selected="false" onclick="switchTab('registrations')">Registrations</button>
         <button class="tf-tab" id="tabHostelsBtn" role="tab" aria-selected="false" onclick="switchTab('hostels')">Hostel Rooms Left</button>
         <button class="tf-tab" id="tabSheetBtn" role="tab" aria-selected="false" onclick="switchTab('sheet')">Live Google Sheet</button>
         <button class="tf-tab" id="tabScanBtn" role="tab" aria-selected="false" onclick="switchTab('scan')">Desk Scanner</button>
@@ -95,7 +96,41 @@
             <div id="logsBody" class="muted">Loading allotted groups…</div>
           </div>
 
-          <!-- 2. HOSTEL ROOMS LEFT -->
+          <!-- 2. REGISTRATIONS -->
+          <div id="registrationsView" style="display:none">
+            <div class="tf-section-head">
+              <div>
+                <h2 class="tf-heading">Registrations</h2>
+                <div class="muted">Bookings in the database, ready for QR lookup and room allotment.</div>
+              </div>
+              <button class="secondary sm" type="button" onclick="loadRegistrations()">Refresh</button>
+            </div>
+            {% if is_admin %}
+            <div class="tf-subpanel">
+              <h3 class="tf-subhead" style="margin-top:0">Upload registrations CSV</h3>
+              <p class="muted" style="margin-top:0">Adds or updates bookings by Payment ID. Bookings absent from the file stay in the database. QR and merge state are kept.</p>
+              <form id="registrationsUploadForm" class="row" enctype="multipart/form-data" style="flex-wrap:wrap" onsubmit="uploadRegistrations(event)">
+                <input id="registrationsCsvFile" type="file" name="file" accept=".csv,text/csv" required aria-label="Registrations CSV file" />
+                <button id="registrationsUploadBtn" type="submit">Upload CSV</button>
+                <a class="tf-btn secondary sm" href="/api/registrations/template.csv">Download CSV template</a>
+              </form>
+              <div id="registrationsUploadMsg" role="status" aria-live="polite" style="display:none;margin-top:10px"></div>
+            </div>
+            {% endif %}
+            <div id="registrationsSummary" class="muted" style="margin:14px 0">Loading registrations…</div>
+            <div class="search-box" style="margin-bottom:12px">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input id="registrationsSearch" aria-label="Search registrations" placeholder="Search Payment ID, name, email, or team..." oninput="searchRegistrations()" />
+            </div>
+            <div id="registrationsBody" class="muted">Loading registrations…</div>
+            <div class="row" style="justify-content:space-between;margin-top:12px">
+              <button class="secondary sm" id="registrationsPrev" type="button" onclick="changeRegistrationsPage(-1)">Previous</button>
+              <span id="registrationsPageInfo" class="muted"></span>
+              <button class="secondary sm" id="registrationsNext" type="button" onclick="changeRegistrationsPage(1)">Next</button>
+            </div>
+          </div>
+
+          <!-- 3. HOSTEL ROOMS LEFT -->
           <div id="hostelsView" style="display:none">
             <div class="tf-section-head">
               <div>
@@ -107,12 +142,12 @@
             <div id="hostelsBody" class="muted">Loading hostel summary…</div>
           </div>
 
-          <!-- 3. LIVE GOOGLE SHEET -->
+          <!-- 4. LIVE GOOGLE SHEET -->
           <div id="sheetView" style="display:none">
             <div class="tf-section-head">
               <div>
                 <h2 class="tf-heading">Live Google Sheet</h2>
-                <div class="muted">Registrations, Hostel tabs, Allotments &amp; Allotted Rooms</div>
+                <div class="muted">Hostel tabs, Allotments &amp; Allotted Rooms. Registrations are managed above.</div>
               </div>
               <div class="row" style="flex-wrap:wrap">
                 <button class="secondary sm" type="button" onclick="syncSheet('pull')">Pull Sheet → DB</button>
@@ -502,9 +537,101 @@
       }
     }
 
+    let registrationsPage = 1;
+    let registrationsPages = 1;
+    let registrationsSearchTimer;
+
+    function searchRegistrations() {
+      clearTimeout(registrationsSearchTimer);
+      registrationsSearchTimer = setTimeout(() => {
+        registrationsPage = 1;
+        loadRegistrations();
+      }, 250);
+    }
+
+    function changeRegistrationsPage(delta) {
+      registrationsPage = Math.max(1, Math.min(registrationsPages, registrationsPage + delta));
+      loadRegistrations();
+    }
+
+    async function loadRegistrations() {
+      const box = document.getElementById("registrationsBody");
+      const q = document.getElementById("registrationsSearch").value.trim();
+      box.innerHTML = '<span class="muted">Loading registrations…</span>';
+      try {
+        const d = await fetchJson(`/api/registrations?${new URLSearchParams({ q, page: registrationsPage })}`);
+        if (!d.ok) throw new Error(d.error || "Failed to load registrations.");
+        const list = d.registrations || [];
+        registrationsPages = Math.max(1, Math.ceil(d.filtered / d.page_size));
+        document.getElementById("registrationsSummary").textContent =
+          `${d.total_bookings} bookings · ${d.total_males + d.total_females} people (${d.total_males} boys, ${d.total_females} girls)`;
+        document.getElementById("registrationsPageInfo").textContent =
+          `${d.filtered} matching · Page ${d.page} of ${registrationsPages}`;
+        document.getElementById("registrationsPrev").disabled = d.page <= 1;
+        document.getElementById("registrationsNext").disabled = d.page >= registrationsPages;
+        if (!list.length) {
+          box.innerHTML = '<div class="banner warn">No matching registrations. Upload a CSV to add bookings.</div>';
+          return;
+        }
+        let html = `<div class="table-scroll"><table><thead><tr>
+          <th>Payment ID</th><th>Name / Team</th><th>Email</th><th>Boys</th><th>Girls</th>
+          <th>QR</th><th>Room status</th>
+        </tr></thead><tbody>`;
+        for (const r of list) {
+          const roomStatus = r.merged_into
+            ? `Merged into ${esc(r.merged_into)}`
+            : (r.allotted ? "Allotted" : "Waiting");
+          html += `<tr>
+            <td class="mono">${esc(r.payment_id)}</td>
+            <td><b>${esc(r.name)}</b><div class="muted">${esc(r.team || "")}</div></td>
+            <td>${esc(r.email || "—")}</td>
+            <td>${r.males}</td><td>${r.females}</td>
+            <td>${esc(r.qr_generated || "No")}</td>
+            <td>${roomStatus}</td>
+          </tr>`;
+        }
+        box.innerHTML = html + '</tbody></table></div>';
+      } catch (e) {
+        box.innerHTML = `<div class="banner err">${esc(e.message || e)}</div>`;
+      }
+    }
+
+    async function uploadRegistrations(event) {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const button = document.getElementById("registrationsUploadBtn");
+      const msg = document.getElementById("registrationsUploadMsg");
+      button.disabled = true;
+      msg.style.display = "block";
+      msg.className = "banner warn";
+      msg.textContent = "Importing registrations…";
+      try {
+        const response = await fetch("/api/registrations/upload", { method: "POST", body: new FormData(form) });
+        if (response.status === 401) {
+          window.location.href = "/desk/login";
+          return;
+        }
+        const d = await response.json();
+        if (!response.ok || !d.ok) {
+          const details = (d.errors || []).slice(0, 8).join(" ");
+          throw new Error(`${d.error || "Import failed."}${details ? " " + details : ""}`);
+        }
+        msg.className = "banner ok";
+        msg.textContent = `Imported ${d.rows} bookings (${d.inserted} new, ${d.updated} updated): ${d.males} boys and ${d.females} girls. No rooms were allotted by this upload.`;
+        form.reset();
+        registrationsPage = 1;
+        await loadRegistrations();
+      } catch (e) {
+        msg.className = "banner err";
+        msg.textContent = e.message || String(e);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
     function switchTab(tab) {
-      const tabs = ["logs", "hostels", "sheet", "scan", "settings"];
-      const map = { logs: ["logsView", "tabLogsBtn"], hostels: ["hostelsView", "tabHostelsBtn"], sheet: ["sheetView", "tabSheetBtn"], scan: ["scanView", "tabScanBtn"], settings: ["settingsView", "tabSettingsBtn"] };
+      const tabs = ["logs", "registrations", "hostels", "sheet", "scan", "settings"];
+      const map = { logs: ["logsView", "tabLogsBtn"], registrations: ["registrationsView", "tabRegistrationsBtn"], hostels: ["hostelsView", "tabHostelsBtn"], sheet: ["sheetView", "tabSheetBtn"], scan: ["scanView", "tabScanBtn"], settings: ["settingsView", "tabSettingsBtn"] };
       for (const t of tabs) {
         const [vid, bid] = map[t];
         document.getElementById(vid).style.display = tab === t ? "block" : "none";
@@ -518,6 +645,7 @@
       } else {
         try { if (scanner && scanner.isScanning) scanner.pause(true); } catch (e) {}
         if (tab === "logs") loadAllotments();
+        if (tab === "registrations") loadRegistrations();
         if (tab === "hostels") loadHostelsSummary();
         if (tab === "sheet") loadSheetView();
         if (tab === "settings") { loadFillOrder(); loadRoomsDirectory(); }
