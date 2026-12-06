@@ -3,6 +3,9 @@ Comprehensive isolated test suite for Techfest Hospitality (app.py, allocator.py
 Uses an in-memory SQLite-backed Postgres shim + fake gspread client so no live DB or Sheet is touched.
 """
 
+import hashlib
+import hmac
+import json
 import os
 import re
 import sqlite3
@@ -281,6 +284,12 @@ def init_schema(db_path):
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         INSERT INTO sync_state (key, version) VALUES ('allotments', 1), ('rooms_config', 1), ('outbox_seq', 1);
+        CREATE TABLE sync_watermarks (
+            key TEXT PRIMARY KEY,
+            value INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO sync_watermarks (key, value) VALUES ('alloc_sheet_edited_ms', 0);
         CREATE TABLE sheet_sync_outbox (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             job_key TEXT NOT NULL,
@@ -1779,6 +1788,436 @@ class TestTechfestHospitality(unittest.TestCase):
                 "LIVE_DISPLAY_1_PASSWORD", "LIVE_DISPLAY_2_PASSWORD", "LIVE_DISPLAY_3_PASSWORD",
             ):
                 os.environ.pop(k, None)
+
+
+    # ------------------------------------------------------------------
+    # Manual Google Sheets allocation transfers (Allocations worksheet)
+    # ------------------------------------------------------------------
+    def _seed_transfer_fixture(self):
+        self._seed_room("Hostel 15A", 101, "Boys", 3, pwd="p15a101")
+        self._seed_room("Hostel 15A", 102, "Boys", 2, pwd="p15a102")
+        self._seed_room("Hostel 16A", 205, "Boys", 3, pwd="p16a205")
+        self._seed_room("Hostel 16A", 206, "Boys", 3, pwd="p16a206")
+        self._seed_room("Hostel 16A", 207, "Boys", 3, cleaning=0, pwd="p16a207")
+        self._seed_room("Hostel 16C", 301, "Girls", 2, pwd="p16c301")
+        self._seed_reg("pay_tr_group", "Group", "g@t.org", 3, 0)
+        self._seed_reg("pay_tr_other", "Other", "o@t.org", 2, 0)
+        self._seed_reg("pay_tr_single", "Single", "s@t.org", 1, 0)
+        self._seed_reg("pay_tr_girl", "Girl", "girl@t.org", 0, 2)
+        sq = sqlite3.connect(self.db_path)
+        sq.execute(
+            'INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1","Mem 2","Mem 3") '
+            'VALUES (?,?,?,?,?)',
+            ("Hostel 15A", 101, "pay_tr_group", "pay_tr_group", "pay_tr_group"),
+        )
+        sq.commit()
+        sq.close()
+
+    def _db_alloc_rows(self):
+        sq = sqlite3.connect(self.db_path)
+        rows = []
+        for row in sq.execute(
+            'SELECT "Hostel Name","Room Number","Mem 1","Mem 2","Mem 3","Mem 4","Mem 5" '
+            'FROM Allocations ORDER BY "Hostel Name", "Room Number"'
+        ).fetchall():
+            rows.append([row[0], row[1], row[2] or "", row[3] or "", row[4] or "", row[5] or "", row[6] or "", ""])
+        sq.close()
+        return rows
+
+    def _install_fake_sheets(self, alloc_rows):
+        sq = sqlite3.connect(self.db_path)
+        room_rows = sq.execute(
+            'SELECT "Hostel Name","Room Number","Hostel Type","Capacity","Bed","Lock Put","Password","Cleaning","edit_frozen" '
+            'FROM Rooms ORDER BY "Hostel Name","Room Number"'
+        ).fetchall()
+        sq.close()
+        by_hostel = {}
+        for h, r, t, cap, bed, lock_put, pwd, cleaning, frozen in room_rows:
+            by_hostel.setdefault(h, []).append([
+                h, r, t, cap, bed, "TRUE" if lock_put else "FALSE", pwd or "",
+                "TRUE" if cleaning else "FALSE", "TRUE" if frozen else "FALSE", "",
+            ])
+        tabs = {
+            "Registrations": FakeWorksheet("Registrations", [sheets_sync.REG_HEADERS]),
+            sheets_sync.ALLOC_TAB: FakeWorksheet(
+                sheets_sync.ALLOC_TAB, [sheets_sync.ALLOC_HEADERS] + [list(r) for r in alloc_rows]
+            ),
+            "Allotted Rooms": FakeWorksheet("Allotted Rooms", [sheets_sync.ALLOTTED_HEADERS]),
+        }
+        room_hdr = [
+            "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed",
+            "Lock Put", "Password", "Cleaning", "Editing", "Sync Status",
+        ]
+        for h, rows in by_hostel.items():
+            tabs[h] = FakeWorksheet(h, [room_hdr] + rows)
+        self.fake_ss = FakeSpreadsheet(tabs)
+        self._orig_get_ss = sheets_sync._get_spreadsheet
+        self._orig_wake = sheets_sync.wake_outbox_worker
+        sheets_sync._get_spreadsheet = lambda: self.fake_ss
+        sheets_sync.wake_outbox_worker = lambda *a, **k: None
+        sheets_sync._last_rooms_pull_ts = 0.0
+        sheets_sync._last_pull_ts = 0.0
+        sheets_sync._invalidate_room_tabs_cache()
+
+    def _restore_fake_sheets(self):
+        sheets_sync._get_spreadsheet = self._orig_get_ss
+        sheets_sync.wake_outbox_worker = self._orig_wake
+
+    def _send_alloc_webhook(self, nonce, ts_ms, rows=None):
+        if rows is not None and getattr(self, "fake_ss", None) is not None:
+            self.fake_ss._tabs[sheets_sync.ALLOC_TAB].rows = [
+                sheets_sync.ALLOC_HEADERS
+            ] + [list(r) for r in rows]
+        payload = {
+            "tab": sheets_sync.ALLOC_TAB,
+            "headers": sheets_sync.ALLOC_HEADERS,
+            "rows": rows or [],
+            "edited_at_ms": ts_ms,
+        }
+        raw = json.dumps(payload)
+        ts = str(int(time.time()))
+        sig = hmac.new(
+            b"test_alloc_secret", f"{ts}.{nonce}.{raw}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return self.client.post(
+            "/api/webhooks/sheets-edit",
+            data=raw,
+            content_type="application/json",
+            headers={
+                "X-Webhook-Timestamp": ts,
+                "X-Webhook-Nonce": nonce,
+                "X-Webhook-Signature": sig,
+            },
+        )
+
+    def _allocation_db(self):
+        sq = sqlite3.connect(self.db_path)
+        rows = sq.execute(
+            'SELECT "Hostel Name","Room Number","Mem 1","Mem 2","Mem 3","Mem 4","Mem 5" '
+            'FROM Allocations ORDER BY "Hostel Name","Room Number"'
+        ).fetchall()
+        sq.close()
+        return rows
+
+    def test_sheet_allocation_transfer_group_and_release(self):
+        import hashlib, hmac, json as _json
+        self._seed_transfer_fixture()
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "test_alloc_secret"
+        sheets_sync.is_configured = lambda: True
+        base_rows = self._db_alloc_rows()
+        # Cut all three beds from 15A/101 and paste them into 16A/205.
+        target_rows = [
+            [r[0], r[1], r[2], r[3], r[4], r[5], r[6], ""] for r in base_rows
+            if not (r[0] == "Hostel 15A" and r[1] == 101)
+        ]
+        target_rows.append(["Hostel 16A", 205, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""])
+        self._install_fake_sheets(target_rows)
+        # Counter 1 is displaying this group before the manual transfer.
+        sq = sqlite3.connect(self.db_path)
+        sq.execute(
+            "UPDATE counter_displays SET state='ALLOTTED', payment_id=?, payload_json=? WHERE counter_id=1",
+            ("pay_tr_group", _json.dumps({"team_name": "Group", "boys_rooms": [{"hostel": "Hostel 15A", "room": 101, "password": "p15a101", "persons": 3}]})),
+        )
+        sq.commit(); sq.close()
+        try:
+            ts = int(time.time() * 1000)
+            r = self._send_alloc_webhook("alloc_n1", ts, target_rows)
+            self.assertEqual(r.status_code, 200)
+            body = r.get_json()
+            self.assertTrue(body["ok"], body)
+            self.assertGreaterEqual(body["changed"], 2)
+            rows = self._allocation_db()
+            self.assertFalse(any(h == "Hostel 15A" and rn == 101 for h, rn, *_ in rows))
+            dest = [row for row in rows if row[0] == "Hostel 16A" and row[1] == 205]
+            self.assertEqual(len(dest), 1)
+            self.assertEqual([m for m in dest[0][2:] if m], ["pay_tr_group"] * 3)
+
+            sq = sqlite3.connect(self.db_path)
+            hist = sq.execute(
+                "SELECT action, rooms_summary FROM allotment_history WHERE payment_id='pay_tr_group'"
+            ).fetchall()
+            log = sq.execute(
+                "SELECT rooms_summary FROM allotment_logs WHERE payment_id='pay_tr_group'"
+            ).fetchone()
+            payload = sq.execute(
+                "SELECT payload_json FROM counter_displays WHERE counter_id=1"
+            ).fetchone()[0]
+            pending = sq.execute(
+                "SELECT kind FROM sheet_sync_outbox WHERE status='pending'"
+            ).fetchall()
+            sq.close()
+            self.assertTrue(any(a == "sheet_transfer" for a, _ in hist))
+            self.assertIn("Hostel 16A - 205", log[0] if log else "")
+            self.assertIn("Hostel 16A", payload or "")
+            self.assertNotIn("Hostel 15A", payload or "")
+            kinds = {k for (k,) in pending}
+            self.assertIn("allocations", kinds)
+            self.assertIn("allotted_rooms", kinds)
+
+            # Released beds are visible to the next allotment decision.
+            conn = web_app.get_conn()
+            cur = conn.cursor()
+            boys = {r["room"]: r for r in web_app.load_rooms(cur, "Boys") if r["hostel"] == "Hostel 15A"}
+            conn.close()
+            self.assertEqual(boys[101]["free"], 3)
+
+            # Duplicate content with a fresh nonce is idempotent; older timestamp is rejected.
+            r_dup = self._send_alloc_webhook("alloc_n2", ts + 10, target_rows)
+            self.assertEqual(r_dup.status_code, 200)
+            self.assertEqual(r_dup.get_json()["changed"], 0)
+            r_old = self._send_alloc_webhook("alloc_n3", ts - 5000, base_rows + [
+                ["Hostel 16A", 205, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]
+            ])
+            self.assertEqual(r_old.status_code, 200)
+            self.assertEqual(r_old.get_json()["skipped_older"], 1)
+            self._assert_invariants()
+        finally:
+            self._restore_fake_sheets()
+            sheets_sync.is_configured = self._orig_is_conf
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_sheet_allocation_cut_without_paste_and_delayed_paste(self):
+        self._seed_transfer_fixture()
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "test_alloc_secret"
+        sheets_sync.is_configured = lambda: True
+        base_rows = self._db_alloc_rows()
+        cut_rows = [r for r in base_rows if not (r[0] == "Hostel 15A" and r[1] == 101)]
+        self._install_fake_sheets(cut_rows)
+        try:
+            ts = int(time.time() * 1000)
+            r_cut = self._send_alloc_webhook("cut_n1", ts, cut_rows)
+            self.assertEqual(r_cut.status_code, 200)
+            body = r_cut.get_json()
+            self.assertEqual(body["changed"], 0)
+            self.assertIn("pay_tr_group", body.get("preserved") or [])
+            self.assertEqual(len(self._allocation_db()), 1)  # not deleted
+            self._assert_invariants()
+
+            paste_rows = cut_rows + [["Hostel 16A", 205, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]]
+            r_paste = self._send_alloc_webhook("paste_n1", ts + 1500, paste_rows)
+            self.assertEqual(r_paste.status_code, 200)
+            self.assertGreater(r_paste.get_json()["changed"], 0)
+            self.assertEqual(len(self._allocation_db()), 1)
+            self._assert_invariants()
+        finally:
+            self._restore_fake_sheets()
+            sheets_sync.is_configured = self._orig_is_conf
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_sheet_allocation_transfer_rejections_preserve_original(self):
+        self._seed_transfer_fixture()
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET edit_frozen=1 WHERE "Hostel Name"="Hostel 16A" AND "Room Number"=206')
+        sq.commit(); sq.close()
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "test_alloc_secret"
+        sheets_sync.is_configured = lambda: True
+        base_rows = self._db_alloc_rows()
+        source_without_group = [r for r in base_rows if not (r[0] == "Hostel 15A" and r[1] == 101)]
+        self._install_fake_sheets(base_rows)
+        try:
+            cases = [
+                ("full", ["Hostel 16A", 205, "pay_tr_group", "pay_tr_group", "pay_tr_group", "pay_tr_other", "pay_tr_single", ""]),
+                ("gender", ["Hostel 16C", 301, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]),
+                ("missing", ["Hostel 16A", 999, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]),
+                ("frozen", ["Hostel 16A", 206, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]),
+                ("ineligible", ["Hostel 16A", 207, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]),
+            ]
+            for idx, (label, dest_row) in enumerate(cases):
+                rows = source_without_group + [dest_row]
+                r = self._send_alloc_webhook("reject_n%d" % idx, int(time.time() * 1000) + idx * 100, rows)
+                self.assertEqual(r.status_code, 200, label)
+                body = r.get_json()
+                self.assertFalse(body["ok"], label)
+                self.assertEqual(body["changed"], 0, label)
+                self.assertTrue(body.get("errors"), label)
+                # Original committed allocation is exactly unchanged.
+                rows_now = self._allocation_db()
+                self.assertEqual(len(rows_now), 1, label)
+                self.assertEqual(rows_now[0][0], "Hostel 15A", label)
+                self.assertEqual(rows_now[0][1], 101, label)
+                self._assert_invariants()
+        finally:
+            self._restore_fake_sheets()
+            sheets_sync.is_configured = self._orig_is_conf
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_sheet_allocation_bulk_individual_and_new_row(self):
+        self._seed_transfer_fixture()
+        # Second source group in 15A/102 so we can move two groups in one edit.
+        sq = sqlite3.connect(self.db_path)
+        sq.execute(
+            'INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1","Mem 2") VALUES (?,?,?,?)',
+            ("Hostel 15A", 102, "pay_tr_other", "pay_tr_other"),
+        )
+        sq.commit(); sq.close()
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "test_alloc_secret"
+        sheets_sync.is_configured = lambda: True
+        base_rows = self._db_alloc_rows()
+        # Individual bed: one of the three group beds moves to 16A/206, two remain.
+        rows = []
+        for r in base_rows:
+            if r[0] == "Hostel 15A" and r[1] == 101:
+                rows.append([r[0], r[1], "pay_tr_group", "pay_tr_group", "", "", "", ""])
+            elif r[0] == "Hostel 15A" and r[1] == 102:
+                continue
+            else:
+                rows.append(r)
+        rows.append(["Hostel 16A", 206, "pay_tr_group", "", "", "", "", ""])
+        rows.append(["Hostel 16A", 205, "pay_tr_other", "pay_tr_other", "", "", "", ""])
+        rows.append(["Hostel 16C", 301, "pay_tr_girl", "pay_tr_girl", "", "", "", ""])
+        self._install_fake_sheets(rows)
+        try:
+            r = self._send_alloc_webhook("bulk_n1", int(time.time() * 1000), rows)
+            self.assertEqual(r.status_code, 200)
+            body = r.get_json()
+            self.assertTrue(body["ok"], body)
+            self.assertGreaterEqual(body["changed"], 3)
+            db = {(h, rn): [m for m in mems if m] for h, rn, *mems in self._allocation_db()}
+            self.assertEqual(db[("Hostel 15A", 101)], ["pay_tr_group", "pay_tr_group"])
+            self.assertEqual(db[("Hostel 16A", 206)], ["pay_tr_group"])
+            self.assertEqual(db[("Hostel 16A", 205)], ["pay_tr_other", "pay_tr_other"])
+            self.assertEqual(db[("Hostel 16C", 301)], ["pay_tr_girl", "pay_tr_girl"])
+            self.assertNotIn(("Hostel 15A", 102), db)
+            self._assert_invariants()
+        finally:
+            self._restore_fake_sheets()
+            sheets_sync.is_configured = self._orig_is_conf
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_sheet_allocation_same_hostel_and_partial_destination(self):
+        self._seed_transfer_fixture()
+        # Destination already has one bed occupied by another group.
+        sq = sqlite3.connect(self.db_path)
+        sq.execute(
+            'INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1") VALUES (?,?,?)',
+            ("Hostel 16A", 205, "pay_tr_single"),
+        )
+        sq.commit(); sq.close()
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "test_alloc_secret"
+        sheets_sync.is_configured = lambda: True
+        base_rows = self._db_alloc_rows()
+        rows = [r for r in base_rows if not (r[0] == "Hostel 15A" and r[1] == 101)]
+        # Two beds move to the partially occupied 16A/205, one stays in 15A/102.
+        rows = [r for r in rows if not (r[0] == "Hostel 16A" and r[1] == 205)]
+        rows.append(["Hostel 16A", 205, "pay_tr_single", "pay_tr_group", "pay_tr_group", "", "", ""])
+        rows.append(["Hostel 15A", 102, "pay_tr_group", "", "", "", "", ""])
+        self._install_fake_sheets(rows)
+        try:
+            r = self._send_alloc_webhook("same_n1", int(time.time() * 1000), rows)
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.get_json()["ok"], r.get_json())
+            db = {(h, rn): [m for m in mems if m] for h, rn, *mems in self._allocation_db()}
+            self.assertEqual(db[("Hostel 16A", 205)], ["pay_tr_single", "pay_tr_group", "pay_tr_group"])
+            self.assertEqual(db[("Hostel 15A", 102)], ["pay_tr_group"])
+            self.assertNotIn(("Hostel 15A", 101), db)
+            self._assert_invariants()
+        finally:
+            self._restore_fake_sheets()
+            sheets_sync.is_configured = self._orig_is_conf
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_sheet_allocation_confirm_delete_only(self):
+        self._seed_transfer_fixture()
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "test_alloc_secret"
+        sheets_sync.is_configured = lambda: True
+        # Explicit delete marker on the source row; the group disappears safely.
+        rows = [["Hostel 15A", 101, "", "", "", "", "", "DELETE"]]
+        self._install_fake_sheets(rows)
+        try:
+            r = self._send_alloc_webhook("del_n1", int(time.time() * 1000), rows)
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.get_json()["ok"], r.get_json())
+            self.assertEqual(self._allocation_db(), [])
+            self._assert_invariants()
+        finally:
+            self._restore_fake_sheets()
+            sheets_sync.is_configured = self._orig_is_conf
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_sheet_allocation_sheet_outage_fails_closed(self):
+        self._seed_transfer_fixture()
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "test_alloc_secret"
+        sheets_sync.is_configured = lambda: True
+        self._orig_get_ss = sheets_sync._get_spreadsheet
+        self._orig_wake = sheets_sync.wake_outbox_worker
+        sheets_sync._get_spreadsheet = lambda: (_ for _ in ()).throw(RuntimeError("Sheets down"))
+        try:
+            r = self._send_alloc_webhook("down_n1", int(time.time() * 1000), self._db_alloc_rows())
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(len(self._allocation_db()), 1)
+            self._assert_invariants()
+        finally:
+            self._restore_fake_sheets()
+            sheets_sync.is_configured = self._orig_is_conf
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_sheet_allocation_concurrent_allotments_and_stale_outbox(self):
+        import hashlib, hmac, json as _json
+        self._seed_transfer_fixture()
+        self._seed_reg("pay_race_a", "RaceA", "ra@t.org", 2, 0)
+        self._seed_reg("pay_race_b", "RaceB", "rb@t.org", 2, 0)
+        self._seed_reg("pay_race_c", "RaceC", "rc@t.org", 2, 0)
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "test_alloc_secret"
+        sheets_sync.is_configured = lambda: True
+        base_rows = self._db_alloc_rows()
+        target_rows = [r for r in base_rows if not (r[0] == "Hostel 15A" and r[1] == 101)]
+        target_rows.append(["Hostel 16A", 205, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""])
+        self._install_fake_sheets(target_rows)
+        toks = [self.client.post("/api/app/desk-login", json={"password": web_app.DESK_PASSWORD}).get_json()["token"] for _ in range(3)]
+        barrier = threading.Barrier(4)
+        codes = []
+
+        def allot_worker(idx, pid):
+            c = web_app.app.test_client()
+            barrier.wait()
+            res = c.post("/api/app/allot", json={"leader_payment_id": pid}, headers={"Authorization": f"Bearer {toks[idx]}"})
+            codes.append(res.status_code)
+
+        def transfer_worker():
+            barrier.wait()
+            res = self._send_alloc_webhook("concurrent_n1", int(time.time() * 1000), target_rows)
+            codes.append(res.status_code)
+
+        threads = [
+            threading.Thread(target=allot_worker, args=(0, "pay_race_a")),
+            threading.Thread(target=allot_worker, args=(1, "pay_race_b")),
+            threading.Thread(target=allot_worker, args=(2, "pay_race_c")),
+            threading.Thread(target=transfer_worker),
+        ]
+        try:
+            for t in threads: t.start()
+            for t in threads: t.join()
+            self.assertNotIn(500, codes)
+            self._assert_invariants()
+
+            # A previously queued allocations outbox job must push the post-transfer
+            # committed state, never the pre-transfer snapshot it was created with.
+            conn = web_app.get_conn()
+            cur = conn.cursor()
+            sheets_sync.enqueue_outbox(cur, "allocations")
+            conn.commit(); conn.close()
+            sheets_sync._push_allocations_sync(web_app.get_conn)
+            written = self.fake_ss._tabs[sheets_sync.ALLOC_TAB].rows
+            joined = _json.dumps(written)
+            self.assertIn("pay_tr_group", joined)
+            db = {(h, rn): [m for m in mems if m] for h, rn, *mems in self._allocation_db()}
+            written_map = {
+                (r[0], int(r[1])): [m for m in r[2:7] if m]
+                for r in written[1:] if str(r[0]).strip()
+            }
+            self.assertEqual(written_map, db)
+            self.assertTrue(all(len(mems) <= 5 for mems in db.values()))
+
+            # A pending outbox job must not overwrite a newer manual worksheet edit.
+            manual = [list(r) for r in written]
+            manual.append(["Hostel 15A", 199, "pay_tr_group", "", "", "", "", ""])
+            self.fake_ss._tabs[sheets_sync.ALLOC_TAB].rows = manual
+            with self.assertRaises(sheets_sync.IncomingAllocationEditPending):
+                sheets_sync._push_allocations_sync(web_app.get_conn)
+        finally:
+            self._restore_fake_sheets()
+            sheets_sync.is_configured = self._orig_is_conf
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
 
 
 if __name__ == "__main__":

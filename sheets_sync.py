@@ -34,8 +34,12 @@ ROOM_HEADERS = [
 ]
 ALLOC_HEADERS = [
     "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5",
+    "Confirm Delete", "Sync Status",
 ]
 ALLOC_TAB = os.environ.get("ALLOC_SHEET_TAB", "Allotments").strip() or "Allotments"
+# Alternate worksheet names accepted for incoming edits. The configured ALLOC_TAB
+# remains the canonical write target unless it does not exist in the spreadsheet.
+ALLOC_TAB_ALIASES = ["Allocations", "Allotments"]
 ALLOTTED_TAB = os.environ.get("ALLOTTED_SHEET_TAB", "Allotted Rooms").strip() or "Allotted Rooms"
 
 ALLOTTED_HEADERS = [
@@ -80,6 +84,10 @@ def ensure_outbox_table(cur):
 
 class StaleOutboxClaimError(RuntimeError):
     """Raised when an outbox worker's claim was superseded before writing to Sheets."""
+
+
+class IncomingAllocationEditPending(RuntimeError):
+    """The worksheet changed since the last committed push; do not overwrite it."""
 
 
 def _bump_sync_state(cur, key):
@@ -339,6 +347,37 @@ def _fail_outbox_job(get_conn, job_id, claim_token, attempts, err_msg):
                 pass
 
 
+def _defer_outbox_job(get_conn, job_id, claim_token, err_msg, delay_sec=1):
+    """Return a job to pending without counting an attempt (incoming edit wins)."""
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        next_run = (
+            datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=delay_sec)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        cur.execute(
+            "UPDATE public.sheet_sync_outbox "
+            "SET status = 'pending', next_run_at = %s, locked_at = NULL, worker_id = NULL, "
+            "claim_token = NULL, last_error = %s, updated_at = NOW() "
+            "WHERE id = %s AND claim_token = %s",
+            (next_run, str(err_msg)[:500], job_id, claim_token),
+        )
+        conn.commit()
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _run_outbox_job(get_conn, job):
     kind = job["kind"]
     claim_ctx = (job["id"], job["claim_token"]) if job.get("id") and job.get("claim_token") else None
@@ -383,6 +422,10 @@ def wake_outbox_worker(get_conn):
                         _complete_outbox_job(get_conn, job["id"], job["claim_token"])
                     except StaleOutboxClaimError:
                         log.warning("Aborted stale outbox claim %s (%s) before Sheet write", job["id"], job["kind"])
+                        break
+                    except IncomingAllocationEditPending as exc:
+                        log.info("Deferred outbox job %s (%s): %s", job["id"], job["kind"], exc)
+                        _defer_outbox_job(get_conn, job["id"], job["claim_token"], exc, delay_sec=1)
                         break
                     except Exception as exc:
                         log.exception("Outbox job %s (%s) failed; scheduling retry", job["id"], job["kind"])
@@ -690,6 +733,8 @@ def flush_retries(get_conn):
             _run_outbox_job(get_conn, job)
             _complete_outbox_job(get_conn, job["id"], job["claim_token"])
             replayed += 1
+        except IncomingAllocationEditPending as exc:
+            _defer_outbox_job(get_conn, job["id"], job["claim_token"], exc, delay_sec=1)
         except Exception as exc:
             _fail_outbox_job(get_conn, job["id"], job["claim_token"], job["attempts"], exc)
             raise
@@ -924,6 +969,387 @@ def _to_float(val):
         return None
 
 
+def allocation_tab_names():
+    """Worksheet titles that may hold the master Allocations rows."""
+    names = []
+    for title in [ALLOC_TAB] + ALLOC_TAB_ALIASES:
+        t = str(title or "").strip()
+        if t and t.lower() not in [n.lower() for n in names]:
+            names.append(t)
+    return names
+
+
+def is_allocation_tab(tab_name, headers=None):
+    """True when this webhook comes from the allocation worksheet."""
+    hdr = {str(h).strip().lower() for h in (headers or [])}
+    if "room number" in hdr and "hostel name" in hdr:
+        has_mem = any(h.startswith("mem ") for h in hdr)
+        if has_mem and "capacity" not in hdr and "payment id" not in hdr:
+            return True
+    name = str(tab_name or "").strip().lower()
+    return bool(name) and name in {n.lower() for n in allocation_tab_names()}
+
+
+def _alloc_worksheet(ss):
+    """Return the existing allocation worksheet, preferring the configured title."""
+    for title in allocation_tab_names():
+        try:
+            return ss.worksheet(title)
+        except Exception:
+            continue
+    return None
+
+
+def _alloc_tab_title(ss):
+    ws = _alloc_worksheet(ss)
+    return str(ws.title).strip() if ws is not None else ALLOC_TAB
+
+
+def read_allocations_snapshot(get_conn=None):
+    """Read the complete allocations worksheet.
+
+    Must be called OUTSIDE a database transaction that holds the allotment lock:
+    it performs an external Google Sheets request. Callers pass the final rows to
+    apply_allocation_sheet_snapshot() inside the protected transaction.
+    """
+    if not is_configured():
+        return {"ok": False, "error": "Google Sheets is not configured."}
+    lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=False) if get_conn else None
+    try:
+        with _sheet_lock:
+            ss = _get_spreadsheet()
+            ws = _alloc_worksheet(ss)
+            if ws is None:
+                return {"ok": False, "error": "Allocations worksheet not found."}
+            values = ws.get_all_values()
+    except Exception as exc:
+        log.exception("Failed to read allocation worksheet")
+        return {"ok": False, "error": f"Cannot read Allocations worksheet: {exc}"}
+    finally:
+        if lock_conn:
+            _release_dist_sheet_lock(lock_conn)
+
+    headers = [str(h).strip() for h in (values[0] if values else [])]
+    records = _rows_to_records(values)
+    if not headers:
+        headers = list(ALLOC_HEADERS)
+    return {"ok": True, "headers": headers, "records": records,
+            "tab": str(getattr(ws, "title", ALLOC_TAB))}
+
+
+def _alloc_watermark_get(cur):
+    try:
+        cur.execute("SELECT value FROM public.sync_watermarks WHERE key = %s", ("alloc_sheet_edited_ms",))
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        return 0
+
+
+def _alloc_watermark_set(cur, edited_at_ms):
+    try:
+        cur.execute(
+            "INSERT INTO public.sync_watermarks (key, value, updated_at) VALUES (%s, %s, NOW()) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+            ("alloc_sheet_edited_ms", int(edited_at_ms)),
+        )
+    except Exception:
+        log.warning("sync_watermarks table unavailable; allocation webhook watermark not persisted")
+
+
+def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
+    """Safely reconcile the full allocation worksheet snapshot into Allocations.
+
+    The workbook is an editor for committed allocations, not the source of truth.
+    Participants that appear in the snapshot are validated and moved. Participants
+    that disappear from the snapshot but have no valid destination are kept in
+    their original room (an unfinished cut) instead of being deleted. Intentional
+    removals require the row's "Confirm Delete" cell to contain DELETE.
+
+    The caller must already hold the hospi_allot advisory lock and own the
+    transaction. No external requests are made here.
+
+    Returns a dict describing changed rooms, moves, preserved (unresolved) pids,
+    validation errors and affected leader pids.
+    """
+    t0 = time.perf_counter()
+    result = {
+        "kind": "allocations", "ok": True, "changed": 0, "skipped_older": 0,
+        "moved": [], "preserved": [], "errors": [], "statuses": [],
+        "affected_leaders": [],
+    }
+    if edited_at_ms:
+        try:
+            wm = _alloc_watermark_get(cur)
+            if int(edited_at_ms) < wm:
+                result["skipped_older"] = 1
+                return result
+        except (TypeError, ValueError):
+            pass
+
+    only_ready = True
+    try:
+        cur.execute("SELECT value FROM public.app_settings WHERE key = 'only_ready_rooms'")
+        row = cur.fetchone()
+        if row is not None:
+            only_ready = str(row[0]).strip().lower() in ("1", "true", "yes")
+    except Exception:
+        pass
+
+    # Room inventory and current committed allocations (authoritative base).
+    cur.execute(
+        'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
+        '"Lock Put", "Cleaning", COALESCE("edit_frozen", FALSE) FROM Rooms'
+    )
+    rooms = {}
+    for row in cur.fetchall():
+        key = (str(row[0]).strip(), _to_int(row[1], default=-1))
+        cap_raw = _to_int(row[3], default=0)
+        bed_raw = _to_int(row[4], default=cap_raw) if row[4] is not None else cap_raw
+        rooms[key] = {
+            "type": str(row[2] or "").strip(),
+            "capacity": cap_raw,
+            "bed": bed_raw,
+            "eff_cap": max(0, min(cap_raw, bed_raw, 5)),
+            "lock_put": bool(row[5]),
+            "cleaning": bool(row[6]),
+            "frozen": bool(row[7]),
+        }
+
+    cur.execute(
+        'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
+        'FROM Allocations'
+    )
+    db_rooms = {}
+    for row in cur.fetchall():
+        key = (str(row[0]).strip(), _to_int(row[1], default=-1))
+        db_rooms[key] = [str(m).strip() if m else None for m in row[2:7]]
+
+    cur.execute(
+        'SELECT "Payment ID", "Total Males", "Total Females", "Merged Into" FROM Registrations'
+    )
+    regs = {}
+    for pid, m, f, merged_into in cur.fetchall():
+        regs[str(pid).strip()] = {
+            "males": max(0, int(m or 0)),
+            "females": max(0, int(f or 0)),
+            "merged_into": str(merged_into).strip() if merged_into else None,
+        }
+
+    errors = []
+    sheet_rooms = {}
+    delete_rooms = set()
+    seen_room_keys = set()
+    for idx, rec in enumerate(records or [], start=2):
+        hostel = str(rec.get("Hostel Name") or rec.get("Hostel") or "").strip()
+        room_no = _to_int(rec.get("Room Number"), default=-1)
+        mems = [str(rec.get(f"Mem {i}") or "").strip() or None for i in range(1, 6)]
+        confirm = " ".join(
+            str(rec.get(k) or "").strip().lower()
+            for k in ("Confirm Delete", "Confirm", "Action")
+        ).strip()
+        if not hostel and room_no < 0 and not any(mems):
+            continue
+        if not hostel or room_no < 0:
+            errors.append({"row": idx, "error": "Hostel Name and Room Number are required"})
+            continue
+        key = (hostel, room_no)
+        if key in seen_room_keys:
+            errors.append({"row": idx, "room": f"{hostel} {room_no}",
+                           "error": "Duplicate row for the same room"})
+            continue
+        seen_room_keys.add(key)
+
+        if confirm in ("delete", "confirm delete", "remove", "confirm remove"):
+            if any(mems):
+                errors.append({"row": idx, "room": f"{hostel} {room_no}",
+                               "error": "Confirm Delete row must not contain members"})
+                continue
+            delete_rooms.add(key)
+            sheet_rooms[key] = []
+            continue
+        sheet_rooms[key] = [m for m in mems if m]
+
+    # Static validation of every explicitly listed participant.
+    target_by_pid = {}
+    for key, mems in sheet_rooms.items():
+        if key not in rooms:
+            errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is not in the validated hostel inventory"})
+            continue
+        meta = rooms[key]
+        if meta["frozen"]:
+            errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is frozen (Editing Mode)"})
+            continue
+        if only_ready and (
+            not meta["cleaning"] or not meta["lock_put"]
+            or meta["bed"] < meta["capacity"]
+        ):
+            errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is not eligible (Cleaning / Lock Put / Bed count)"})
+            continue
+        for pid in mems:
+            if pid not in regs:
+                errors.append({"room": f"{key[0]} {key[1]}", "error": f"Unknown participant '{pid}'"})
+                continue
+            # A registration may legitimately hold beds in more than one room
+            # (one group split across rooms), so only the registered bed counts
+            # and room capacities below are used for duplicate prevention.
+            target_by_pid.setdefault(pid, set()).add(key)
+
+    if errors:
+        result["ok"] = False
+        result["errors"] = errors
+        result["statuses"] = [
+            {"room": e.get("room", ""), "sync_status": f"Error: {e['error']}"}
+            for e in errors if e.get("room")
+        ]
+        return result
+
+    moved_pids = set(target_by_pid.keys())
+    # Preserve every currently committed participant who is absent from the
+    # complete snapshot (unfinished cut) unless the row explicitly confirms a delete.
+    preserved = set()
+    deleted_pids = set()
+    for key, mems in db_rooms.items():
+        for pid in mems:
+            if not pid or pid in moved_pids:
+                continue
+            if key in delete_rooms:
+                deleted_pids.add(pid)
+            else:
+                preserved.add(pid)
+
+    # Build the desired final state. Unmoved participants stay in their room.
+    desired = {}
+    all_keys = set(db_rooms.keys()) | set(sheet_rooms.keys())
+    for key in all_keys:
+        adding = list(sheet_rooms.get(key) or [])
+        adding_set = set(adding)
+        base = [
+            m for m in (db_rooms.get(key) or [])
+            if m and m not in moved_pids and m not in deleted_pids
+            and key not in delete_rooms and m not in adding_set
+        ]
+        final = base + adding
+        if final:
+            desired[key] = final
+
+    # Gender / registered-bed duplicate protection and destination capacity.
+    bed_counts = {}
+    for key, mems in desired.items():
+        meta = rooms.get(key)
+        if not meta:
+            errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is not in the validated hostel inventory"})
+            continue
+        if len(mems) > meta["eff_cap"]:
+            errors.append({"room": f"{key[0]} {key[1]}",
+                           "error": f"Room would hold {len(mems)} beds but effective capacity is {meta['eff_cap']}"})
+        for pid in mems:
+            bed_counts.setdefault(pid, {"Boys": 0, "Girls": 0})
+            if meta["type"] in ("Boys", "Girls"):
+                bed_counts[pid][meta["type"]] += 1
+
+    allowed = {}
+    for pid, info in regs.items():
+        allowed[pid] = {"Boys": info["males"], "Girls": info["females"]}
+    for pid, info in regs.items():
+        leader = info.get("merged_into")
+        if leader and leader in regs:
+            allowed[leader]["Boys"] += info["males"]
+            allowed[leader]["Girls"] += info["females"]
+
+    for pid, counts in bed_counts.items():
+        al = allowed.get(pid)
+        if not al:
+            errors.append({"error": f"Unknown participant '{pid}'"})
+            continue
+        for gender in ("Boys", "Girls"):
+            if counts[gender] > al[gender]:
+                errors.append({"error": f"Participant '{pid}' exceeds registered {gender.lower()} bed count "
+                                        f"({counts[gender]} > {al[gender]})"})
+
+    if errors:
+        result["ok"] = False
+        result["errors"] = errors
+        result["statuses"] = [
+            {"room": e.get("room", ""), "sync_status": f"Error: {e['error']}"}
+            for e in errors if e.get("room")
+        ]
+        return result
+
+    # Determine actual room changes (slot order is preserved for stable rows).
+    def _norm(mems):
+        return [m for m in (mems or []) if m]
+
+    changed_keys = [
+        key for key in all_keys
+        if _norm(db_rooms.get(key)) != _norm(desired.get(key))
+    ]
+    if not changed_keys:
+        result["preserved"] = sorted(preserved)
+        pending_rooms = set()
+        for key, mems in db_rooms.items():
+            if any(m in preserved for m in mems if m):
+                pending_rooms.add(key)
+        result["statuses"] = [
+            {"room": f"{h} {r}",
+             "sync_status": "Pending transfer: original allocation kept"}
+            for h, r in sorted(pending_rooms)
+        ]
+        if edited_at_ms:
+            _alloc_watermark_set(cur, edited_at_ms)
+        return result
+
+    # Build move metadata before writing.
+    old_locations = {}
+    for key, mems in db_rooms.items():
+        for pid in mems:
+            if pid:
+                old_locations.setdefault(pid, []).append(key)
+    for pid in moved_pids:
+        new_keys = sorted(target_by_pid.get(pid) or [])
+        old = old_locations.get(pid, [])
+        if set(old) != set(new_keys):
+            result["moved"].append({
+                "payment_id": pid,
+                "from": [f"{h} {r}" for h, r in old],
+                "to": ", ".join(f"{h} {r}" for h, r in new_keys) or None,
+            })
+
+    # Atomic replacement of the allocation rows inside the caller's transaction.
+    cur.execute("DELETE FROM Allocations")
+    insert_rows = []
+    for key, mems in desired.items():
+        slots = list(mems[:5]) + [None] * max(0, 5 - len(mems[:5]))
+        insert_rows.append((key[0], key[1], *slots))
+    if insert_rows:
+        cur.executemany(
+            'INSERT INTO Allocations ("Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5") '
+            'VALUES (%s, %s, %s, %s, %s, %s, %s)',
+            insert_rows,
+        )
+
+    leaders = set()
+    for pid in (moved_pids | preserved | deleted_pids):
+        info = regs.get(pid) or {}
+        leaders.add(info.get("merged_into") or pid)
+    result["affected_leaders"] = sorted(p for p in leaders if p)
+    result["preserved"] = sorted(preserved)
+    result["deleted"] = sorted(deleted_pids)
+    result["changed"] = len(changed_keys)
+    result["changed_rooms"] = [f"{h} {r}" for h, r in changed_keys]
+    result["statuses"] = [
+        {"room": f"{h} {r}", "sync_status": "Synced"} for h, r in changed_keys
+    ]
+    if edited_at_ms:
+        _alloc_watermark_set(cur, edited_at_ms)
+    log.info(
+        "TIMING_SYNC op=sheet_allocation_transfer rows=%d changed=%d moved=%d preserved=%d db_ms=%.2f",
+        len(records or []), result["changed"], len(result["moved"]), len(preserved),
+        (time.perf_counter() - t0) * 1000,
+    )
+    return result
+
+
 _alloc_state_lock = threading.Lock()
 _alloc_running = False
 _alloc_dirty = False
@@ -1030,9 +1456,9 @@ def _sync_room_full_colors(ss, full_rooms):
         log.debug("Failed to update hostel tab full-room colors", exc_info=True)
 
 
-def _push_allocations_sync(get_conn, claim_ctx=None):
+def _read_allocation_state(get_conn):
+    """Read current allocation rows plus the allotments sync version."""
     conn = None
-    full_rooms = set()
     try:
         conn = get_conn()
         cur = conn.cursor()
@@ -1040,7 +1466,108 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
             'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
             'FROM Allocations ORDER BY "Hostel Name", "Room Number"'
         )
-        alloc_rows = [[("" if v is None else v) for v in row] for row in cur.fetchall()]
+        rows = [[("" if v is None else v) for v in row] for row in cur.fetchall()]
+        cur.execute("SELECT version FROM public.sync_state WHERE key = 'allotments'")
+        version_row = cur.fetchone()
+        version = int(version_row[0]) if version_row else 1
+        return rows, version
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _pushed_allocation_version_get(cur):
+    try:
+        cur.execute("SELECT value FROM public.sync_watermarks WHERE key = %s", ("alloc_pushed_version",))
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        return 0
+
+
+def _pushed_allocation_version_set(cur, version):
+    try:
+        cur.execute(
+            "INSERT INTO public.sync_watermarks (key, value, updated_at) VALUES (%s, %s, NOW()) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+            ("alloc_pushed_version", int(version)),
+        )
+    except Exception:
+        pass
+
+
+def _normalized_allocation_map(rows):
+    """Normalize raw allocation rows/records to {(hostel, room): (members...)}."""
+    out = {}
+    for row in rows or []:
+        if isinstance(row, dict):
+            hostel = str(row.get("Hostel Name") or "").strip()
+            room_no = _to_int(row.get("Room Number"), default=-1)
+            mems = [str(row.get(f"Mem {i}") or "").strip() or None for i in range(1, 6)]
+        else:
+            if not row:
+                continue
+            hostel = str(row[0] or "").strip()
+            room_no = _to_int(row[1], default=-1)
+            mems = [str(m or "").strip() or None for m in list(row)[2:7]]
+        if not hostel or room_no < 0:
+            continue
+        out[(hostel, room_no)] = tuple(m for m in mems if m)
+    return out
+
+
+def _read_allotments_version(get_conn):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT version FROM public.sync_state WHERE key = 'allotments'")
+        row = cur.fetchone()
+        return int(row[0]) if row else 1
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _enqueue_corrective_allocation_push(get_conn):
+    """A newer committed allocation appeared while we wrote: push again."""
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        enqueue_outbox(cur, "allocations")
+        conn.commit()
+        wake_outbox_worker(get_conn)
+    except Exception:
+        log.exception("Could not enqueue corrective allocation push")
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _push_allocations_sync(get_conn, claim_ctx=None):
+    alloc_rows, ver_before = _read_allocation_state(get_conn)
+    full_rooms = set()
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
         full_rooms = _compute_full_rooms(cur)
     finally:
         if conn is not None:
@@ -1049,17 +1576,71 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
             except Exception:
                 pass
     lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=False)
+    ver_written = ver_before
     try:
         with _sheet_lock:
             if not _verify_active_claim(get_conn, claim_ctx):
                 raise StaleOutboxClaimError("Allocations outbox claim expired or superseded")
+            # Never write a snapshot that a manual spreadsheet transfer has already
+            # superseded while this job was waiting for the Sheets lock.
+            current_ver = _read_allotments_version(get_conn)
+            if current_ver is not None and current_ver != ver_before:
+                alloc_rows, ver_before = _read_allocation_state(get_conn)
+            ver_written = ver_before
             ss = _get_spreadsheet()
-            ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
+            title = _alloc_tab_title(ss)
+            ws = _get_or_create_tab(ss, title, ALLOC_HEADERS)
+            db_map = _normalized_allocation_map(alloc_rows)
+            try:
+                sheet_map = _normalized_allocation_map(_rows_to_records(ws.get_all_values()))
+            except Exception:
+                sheet_map = db_map
+            conn_v = None
+            try:
+                conn_v = get_conn()
+                cur_v = conn_v.cursor()
+                last_pushed = _pushed_allocation_version_get(cur_v)
+                conn_v.rollback()
+            finally:
+                if conn_v is not None:
+                    try:
+                        conn_v.close()
+                    except Exception:
+                        pass
+            # If the DB has not changed since our last successful push, any
+            # difference in the worksheet is an unprocessed organizer edit.
+            # Never clear it; let the webhook apply it first and then push back.
+            if sheet_map != db_map and int(last_pushed or 0) == int(ver_before):
+                raise IncomingAllocationEditPending(
+                    "Allocations worksheet has an unprocessed manual edit; push deferred"
+                )
+            padded = [list(r) + [""] * max(0, len(ALLOC_HEADERS) - len(r)) for r in alloc_rows]
             ws.clear()
-            ws.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
+            ws.update("A1", [ALLOC_HEADERS] + padded, value_input_option="USER_ENTERED")
             _sync_room_full_colors(ss, full_rooms)
     finally:
         _release_dist_sheet_lock(lock_conn)
+    after_ver = _read_allotments_version(get_conn)
+    if after_ver is not None and after_ver != ver_written:
+        _enqueue_corrective_allocation_push(get_conn)
+    conn_mark = None
+    try:
+        conn_mark = get_conn()
+        cur_mark = conn_mark.cursor()
+        _pushed_allocation_version_set(cur_mark, ver_written)
+        conn_mark.commit()
+    except Exception:
+        if conn_mark is not None:
+            try:
+                conn_mark.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn_mark is not None:
+            try:
+                conn_mark.close()
+            except Exception:
+                pass
 
 
 def push_allocations_updates(get_conn, touched_rooms):
@@ -1086,6 +1667,8 @@ def push_allocations_updates(get_conn, touched_rooms):
                     _alloc_dirty = False
                 try:
                     _push_allocations_sync(get_conn)
+                except IncomingAllocationEditPending:
+                    log.info("Allocation push deferred: worksheet has an unprocessed manual edit")
                 except Exception as exc:
                     log.exception("Failed to push allocations to Google Sheets; queuing retry")
                     _record_failed_push("allocations", None, exc, get_conn=get_conn)
@@ -2103,9 +2686,11 @@ def sync_all_to_sheet(conn):
             [("" if v is None else str(v)) for v in row]
             for row in cur.fetchall()
         ]
-        ws_alloc = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
+        title = _alloc_tab_title(ss)
+        ws_alloc = _get_or_create_tab(ss, title, ALLOC_HEADERS)
+        padded = [list(r) + [""] * max(0, len(ALLOC_HEADERS) - len(r)) for r in alloc_rows]
         ws_alloc.clear()
-        ws_alloc.update("A1", [ALLOC_HEADERS] + alloc_rows, value_input_option="USER_ENTERED")
+        ws_alloc.update("A1", [ALLOC_HEADERS] + padded, value_input_option="USER_ENTERED")
 
         # 4. Allotted summary tab (Allotted Rooms)
         allotted_rows = _build_allotted_rows(cur)
@@ -2139,13 +2724,16 @@ def sync_all_from_sheet(conn, include_allocations=True):
         ws_titles = {str(ws.title).strip(): ws for ws in all_ws}
         if "Registrations" not in ws_titles:
             _get_or_create_tab(ss, "Registrations", REG_HEADERS)
-        if ALLOC_TAB not in ws_titles:
-            _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
+        alloc_title = next(
+            (t for t in allocation_tab_names() if t in ws_titles), ALLOC_TAB
+        )
+        if alloc_title not in ws_titles:
+            _get_or_create_tab(ss, alloc_title, ALLOC_HEADERS)
         room_ws = _rooms_worksheets(ss, all_ws=all_ws)
         if not room_ws:
             room_ws = [_get_or_create_tab(ss, "Rooms", ROOM_HEADERS)]
 
-        batch_tabs = ["Registrations", ALLOC_TAB] + [str(ws.title).strip() for ws in room_ws]
+        batch_tabs = ["Registrations", alloc_title] + [str(ws.title).strip() for ws in room_ws]
         batch_res = ss.values_batch_get([f"'{t}'!A:Z" for t in batch_tabs])
         vrs = batch_res.get("valueRanges", [])
 

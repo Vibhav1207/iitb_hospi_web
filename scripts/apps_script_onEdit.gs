@@ -4,6 +4,8 @@
  * Script Properties:
  * WEBHOOK_URL = https://iitb-hospi-web.onrender.com/api/webhooks/sheets-edit
  * SHEETS_WEBHOOK_SECRET = Same secret as Render
+ * ALLOC_TAB_NAME = Optional. Master allocation worksheet title (default "Allocations").
+ *                  "Allotments" is also recognised, so either name works.
  *
  * Trigger:
  * Function: onSheetEdit
@@ -18,13 +20,28 @@ function onSheetEdit(e) {
   var sheet = e.range.getSheet();
   var tabName = sheet.getName();
 
-  // Ignore backend-generated output tabs
-  if (tabName === "Allotments" || tabName === "Allotted Rooms") {
+  // "Allotted Rooms" is a backend-generated, read-only summary tab. The
+  // allocation worksheet ("Allocations" or legacy "Allotments") is editable by
+  // organizers and must send its changes to the backend.
+  if (tabName === "Allotted Rooms") {
     return;
   }
 
   var startRow = e.range.getRow();
   var numRows = e.range.getNumRows();
+
+  // The master allocation worksheet is an editor, not a backend-only output tab.
+  // Manual transfers (cut/paste, room changes, bulk moves) must reach the backend.
+  var props = PropertiesService.getScriptProperties();
+  var configuredAllocTab = String(props.getProperty("ALLOC_TAB_NAME") || "Allocations").trim();
+  var allocTabNames = [configuredAllocTab, "Allocations", "Allotments"];
+  var isAllocTab = false;
+  for (var a = 0; a < allocTabNames.length; a++) {
+    if (allocTabNames[a] && tabName === allocTabNames[a]) {
+      isAllocTab = true;
+      break;
+    }
+  }
 
   // Ignore header-only edits
   if (startRow <= 1 && numRows <= 1) return;
@@ -36,9 +53,11 @@ function onSheetEdit(e) {
 
   if (numRows <= 0) return;
 
-  // Large edits are handled by reconciliation
-  if (numRows > 50) {
-    console.warn("Bulk edit skipped: " + numRows + " rows");
+  // Room tabs are reconciled from a full read for large edits. The allocation
+  // worksheet is always sent because the backend re-reads the complete tab and
+  // safely compares it with the committed allocation state.
+  if (numRows > 50 && !isAllocTab) {
+    console.warn("Bulk edit skipped: " + numRows + " rows | Tab: " + tabName);
     return;
   }
 
@@ -51,13 +70,18 @@ function onSheetEdit(e) {
 
   var syncStatusCol = 0;
   var roomCol = 0;
+  var hostelCol = 0;
   for (var c = 0; c < headers.length; c++) {
     var hLower = String(headers[c] || "").trim().toLowerCase();
     if (hLower === "sync status") syncStatusCol = c + 1;
     if (hLower === "room number" || hLower === "room no") roomCol = c + 1;
+    if (hLower === "hostel name" || hLower === "hostel") hostelCol = c + 1;
   }
 
-  // Loop prevention: ignore edits strictly to the backend-managed Sync Status column
+  // Loop prevention: ignore edits strictly to the backend-managed Sync Status column.
+  // Google Sheets does not fire onEdit for API/script writes, and the backend
+  // writes the allocation tab only with its committed state, so a no-op webhook
+  // produces no further write.
   if (
     syncStatusCol > 0 &&
     e.range.getColumn() === syncStatusCol &&
@@ -72,7 +96,6 @@ function onSheetEdit(e) {
   var tReadEnd = Date.now();
 
   // Load webhook configuration
-  var props = PropertiesService.getScriptProperties();
   var url = props.getProperty("WEBHOOK_URL");
   var secret = props.getProperty("SHEETS_WEBHOOK_SECRET");
 
@@ -94,6 +117,10 @@ function onSheetEdit(e) {
     edited_at_ms: Date.now()
   };
 
+  // The backend re-reads the full allocation worksheet for this tab, so a cut
+  // whose paste has not landed yet cannot delete committed allocations. The
+  // edited rows are still sent for observability and per-room statuses.
+
   var rawBody = JSON.stringify(payloadObj);
   var sigInput = ts + "." + nonce + "." + rawBody;
 
@@ -113,19 +140,30 @@ function onSheetEdit(e) {
   // Send webhook to Render backend
   var startTime = Date.now();
 
-  var response = UrlFetchApp.fetch(url, {
-    method: "post",
-    contentType: "application/json",
-    payload: rawBody,
-    headers: {
-      "X-Webhook-Timestamp": ts,
-      "X-Webhook-Nonce": nonce,
-      "X-Webhook-Signature": sigHex
-    },
-    muteHttpExceptions: true
-  });
-
-  var status = response.getResponseCode();
+  var response = null;
+  var status = 0;
+  // Allocation edits can be deferred when a concurrent allotment changed the
+  // committed state while the full worksheet was being read. Retry the same
+  // signed request briefly; the nonce is not consumed for a deferred attempt.
+  for (var attempt = 0; attempt < 3; attempt++) {
+    response = UrlFetchApp.fetch(url, {
+      method: "post",
+      contentType: "application/json",
+      payload: rawBody,
+      headers: {
+        "X-Webhook-Timestamp": ts,
+        "X-Webhook-Nonce": nonce,
+        "X-Webhook-Signature": sigHex
+      },
+      muteHttpExceptions: true
+    });
+    status = response.getResponseCode();
+    if (isAllocTab && (status === 409 || status === 503) && attempt < 2) {
+      Utilities.sleep(350 + attempt * 300);
+      continue;
+    }
+    break;
+  }
   var duration = Date.now() - startTime;
 
   // Detect failed webhook requests
@@ -152,8 +190,12 @@ function onSheetEdit(e) {
         }
         for (var i = 0; i < values.length; i++) {
           var rmKey = roomCol > 0 ? String(values[i][roomCol - 1]).trim() : "";
-          if (rmKey && statusByRoom[rmKey] !== undefined) {
-            var nextStatus = statusByRoom[rmKey];
+          var hostelKey = hostelCol > 0 ? String(values[i][hostelCol - 1]).trim() : "";
+          var combinedKey = hostelKey && rmKey ? (hostelKey + " " + rmKey) : rmKey;
+          var nextStatus = statusByRoom[combinedKey] !== undefined
+            ? statusByRoom[combinedKey]
+            : statusByRoom[rmKey];
+          if (rmKey && nextStatus !== undefined) {
             if (String(values[i][syncStatusCol - 1] || "").trim() !== nextStatus) {
               sheet.getRange(startRow + i, syncStatusCol).setValue(nextStatus);
             }

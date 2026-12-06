@@ -1,2 +1,7 @@
 # Local Netlify folder
 .netlify
+
+# Local dependencies and bytecode
+.venv/
+__pycache__/
+*.pyc

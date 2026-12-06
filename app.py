@@ -867,6 +867,50 @@ def _sync_counter_display_on_room_change(cur, pid, booking, given):
             )
 
 
+def _apply_allocation_transfer_tx(cur, snapshot, edited_at_ms, timer=None):
+    """Apply a complete Allocations-worksheet transfer inside the caller's lock/tx.
+
+    The snapshot was fetched outside this transaction (no DB lock is held during
+    the Google Sheets request). Every occupancy, log, history and display update
+    below commits atomically with the allocation rows.
+    """
+    res = sheets_sync.apply_allocation_sheet_snapshot(
+        cur, snapshot.get("records") or [], edited_at_ms=edited_at_ms
+    )
+    if timer is not None:
+        timer.mark("apply_alloc_snapshot")
+    if res.get("skipped_older") or not res.get("changed"):
+        return res
+
+    for leader_pid in res.get("affected_leaders") or []:
+        booking = find_booking(cur, leader_pid)
+        if not booking:
+            continue
+        given = rooms_of(cur, leader_pid)
+        upsert_allotment_log(cur, booking, given, note="Manual spreadsheet transfer")
+        _sync_counter_display_on_room_change(cur, leader_pid, booking, given)
+
+    for move in res.get("moved") or []:
+        summary = ", ".join(move.get("from") or []) or "(new)"
+        cur.execute(
+            "INSERT INTO public.allotment_history (payment_id, action, rooms_summary, note) "
+            "VALUES (%s, %s, %s, %s)",
+            (
+                move.get("payment_id"),
+                "sheet_transfer",
+                f"{summary} -> {move.get('to') or ''}",
+                "Manual spreadsheet transfer",
+            ),
+        )
+
+    bump_allotments_version(cur)
+    if sheets_sync.is_configured():
+        sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
+    if timer is not None:
+        timer.mark("alloc_logs_display_outbox")
+    return res
+
+
 def _clear_all_counter_displays(cur):
     cur.execute(
         "UPDATE public.counter_displays "
@@ -2333,10 +2377,34 @@ def webhook_sheets_edit():
     timer.mark("auth_parse")
 
     is_discover = str(body.get("action") or "").strip().lower() == "discover_tabs"
+    is_allocation = sheets_sync.is_allocation_tab(body.get("tab"), body.get("headers"))
 
     def _run_webhook_tx():
         conn = None
+        alloc_snapshot = None
+        alloc_pre_version = None
         try:
+            if is_allocation and not is_discover:
+                # Validate inventory and read the complete allocation tab BEFORE
+                # taking the DB advisory lock: no lock is held across Sheets I/O.
+                val_res = sheets_sync.validate_rooms_from_sheet(
+                    get_conn, max_age=3.0, total_timeout=8.0
+                )
+                timer.mark("alloc_sheet_validation")
+                if not val_res.get("ok", True):
+                    timer.log(503)
+                    return jsonify(
+                        ok=False, retryable=True,
+                        error=val_res.get("error") or "Cannot verify room inventory with Google Sheets.",
+                    ), 503
+                alloc_pre_version = sheets_sync._read_allotments_version(get_conn)
+                alloc_snapshot = sheets_sync.read_allocations_snapshot(get_conn)
+                timer.mark("alloc_snapshot")
+                if not alloc_snapshot.get("ok"):
+                    timer.log(503)
+                    return jsonify(
+                        ok=False, retryable=True, error=alloc_snapshot.get("error") or "Cannot read Allocations worksheet."
+                    ), 503
             conn = get_conn()
             cur = conn.cursor()
             timer.mark("db_conn")
@@ -2344,6 +2412,20 @@ def webhook_sheets_edit():
             timer.mark("lock_wait")
             ensure_phase3_schema(cur)
             ensure_sync_state_table(cur)
+
+            if is_allocation and not is_discover:
+                # Optimistic concurrency: the worksheet was read without holding
+                # the lock. If allocations changed while reading it, do not apply
+                # the stale snapshot; ask Apps Script to resend after a short delay.
+                current_version = sheets_sync._get_sync_state(cur, "allotments")
+                if alloc_pre_version is not None and current_version != alloc_pre_version:
+                    conn.rollback()
+                    timer.mark("alloc_version_conflict")
+                    timer.log(409)
+                    return jsonify(
+                        ok=False, retryable=True, deferred=True,
+                        error="Allocation state changed while reading the worksheet. Retrying.",
+                    ), 409
 
             # Persistent replay protection in 1 round trip
             from datetime import datetime, timedelta, timezone
@@ -2363,6 +2445,20 @@ def webhook_sheets_edit():
             if is_discover:
                 conn.commit()
                 return None
+
+            if is_allocation:
+                res = _apply_allocation_transfer_tx(
+                    cur, alloc_snapshot or {}, body.get("edited_at_ms"), timer=timer
+                )
+                timer.mark("apply_rows")
+                conn.commit()
+                timer.mark("commit")
+                if res.get("changed"):
+                    sheets_sync.wake_outbox_worker(get_conn)
+                timer.log(200)
+                payload = {"ok": bool(res.get("ok", True))}
+                payload.update({k: v for k, v in res.items() if k != "ok"})
+                return jsonify(payload)
 
             res = sheets_sync.apply_webhook_rows(
                 cur,

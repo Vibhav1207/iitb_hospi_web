@@ -70,7 +70,7 @@ class TestRealPostgresAndSheetsIntegration(unittest.TestCase):
             conn.execute(ddl)
             mig_sql = open(os.path.join(WEB_DIR, "migrate_allotment_history.sql"), encoding="utf-8").read()
             conn.execute(mig_sql)
-            for extra in ("migrate_performance_indexes.sql", "migrate_outbox_and_sync_state.sql", "migrate_phase3_consistency.sql"):
+            for extra in ("migrate_performance_indexes.sql", "migrate_outbox_and_sync_state.sql", "migrate_phase3_consistency.sql", "migrate_runtime_tables.sql", "migrate_allocation_transfer.sql"):
                 ep = os.path.join(WEB_DIR, extra)
                 if os.path.exists(ep):
                     conn.execute(open(ep, encoding="utf-8").read())
