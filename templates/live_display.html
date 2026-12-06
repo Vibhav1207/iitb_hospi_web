@@ -131,7 +131,7 @@
       }
       let html = `
         <section class="gender-section">
-          <h2 class="gender-heading ${cls}">${iconSvg} <span>${esc(label)} — ${totalPersons} ${totalPersons === 1 ? 'PERSON' : 'PERSONS'}</span></h2>
+          <h2 class="gender-heading ${cls}">${iconSvg} <span>${esc(label)} — ${totalPersons} PERSONS</span></h2>
       `;
       for (const [hostel, list] of byHostel.entries()) {
         html += `<div class="hostel-group"><h3 class="hostel-title">${esc(hostel)}</h3><div class="rooms-grid">`;
