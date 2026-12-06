@@ -30,6 +30,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash
 
 from allocator import plan_gender
+import allocation_emails
 from registrations_csv import CsvImportError, HEADERS as REG_CSV_HEADERS, MAX_CSV_BYTES, parse_registration_csv, upsert_registrations
 import sheets_sync
 
@@ -255,6 +256,7 @@ def protect_desk_routes():
             return jsonify(ok=False, error="Unauthorized. Please sign in."), 401
         return redirect(url_for("desk_login"))
     g.auth_identity = ident
+    allocation_emails.wake_worker(get_conn)
     return None
 
 PAY_ID_RE = re.compile(r"pay_[A-Za-z0-9_.-]+", re.IGNORECASE)
@@ -561,9 +563,11 @@ def upsert_allotment_log(cur, booking, rooms, note=None):
         """
         INSERT INTO public.allotment_history (payment_id, action, rooms_summary, note)
         VALUES (%s, %s, %s, %s)
+        RETURNING id
         """,
         (booking["payment_id"], "update", rooms_summary, note),
     )
+    return cur.fetchone()[0]
 
 
 def _build_booking(cur, row):
@@ -1037,7 +1041,8 @@ def scan():
             for gender, p in plans:
                 write_group_plan(cur, p, booking, gender)
             given = rooms_of(cur, pid)
-            upsert_allotment_log(cur, booking, given)
+            history_id = upsert_allotment_log(cur, booking, given)
+            allocation_emails.enqueue(cur, booking, given, history_id)
             bump_allotments_version(cur)
             ident = getattr(g, "auth_identity", None) or get_auth_identity()
             live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
@@ -1050,6 +1055,7 @@ def scan():
             timer.log(200)
 
             sheets_sync.wake_outbox_worker(get_conn)
+            allocation_emails.wake_worker(get_conn)
 
             occupant_details(cur, given)
             return jsonify(ok=True, booking=booking, rooms=given,
@@ -1550,7 +1556,8 @@ def app_allot():
 
             given = rooms_of(cur, leader_pid)
             occupant_details(cur, given)
-            upsert_allotment_log(cur, booking, given, note=note)
+            history_id = upsert_allotment_log(cur, booking, given, note=note)
+            allocation_emails.enqueue(cur, booking, given, history_id)
             bump_allotments_version(cur)
             ident = getattr(g, "auth_identity", None) or get_auth_identity()
             live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
@@ -1567,6 +1574,7 @@ def app_allot():
             timer.mark("commit")
 
             sheets_sync.wake_outbox_worker(get_conn)
+            allocation_emails.wake_worker(get_conn)
             timer.mark("response_prep")
             timer.log(200)
             return jsonify(
@@ -1655,17 +1663,30 @@ def list_registrations():
         cur.execute('SELECT "Payment ID", "Merged Into" FROM public.registrations WHERE "Merged Into" IS NOT NULL')
         merged = {pid: parent for pid, parent in cur.fetchall()}
         allotted_roots = {merged.get(pid, pid) for pid in occupied}
+        email_enabled = allocation_emails.configured()
+        email_statuses = {}
+        if email_enabled and rows:
+            roots = list({merged.get(row[0], row[0]) for row in rows})
+            cur.execute(
+                'SELECT DISTINCT ON (payment_id) payment_id, status '
+                'FROM public.allocation_email_outbox WHERE payment_id = ANY(%s) '
+                'ORDER BY payment_id, id DESC', (roots,),
+            )
+            email_statuses = dict(cur.fetchall())
         registrations = [{
             "payment_id": row[0], "name": row[1], "email": row[2], "team": row[3],
             "phone": row[4], "males": int(row[5]), "females": int(row[6]),
             "ticket_type": row[7], "status": row[8], "registered_at": _iso_utc(row[9]),
             "qr_generated": row[10], "merged_into": row[11],
             "allotted": (merged.get(row[0], row[0]) in allotted_roots),
+            "email_notice": email_statuses.get(merged.get(row[0], row[0]))
+            if email_enabled else None,
         } for row in rows]
         conn.commit()
         return jsonify(ok=True, registrations=registrations, page=page, page_size=page_size,
                        filtered=filtered, total_bookings=total_bookings,
-                       total_males=int(total_males), total_females=int(total_females))
+                       total_males=int(total_males), total_females=int(total_females),
+                       email_configured=email_enabled)
     except Exception as exc:
         app.logger.exception("list_registrations failed")
         return jsonify(ok=False, error=f"Server error: {exc}"), 500

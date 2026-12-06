@@ -7,3 +7,21 @@ Sign in as an administrator at `/desk`, open **Registrations**, and use **Downlo
 The upload validates the entire file before saving. It adds new bookings and updates existing bookings with the same Payment ID. Bookings omitted from a later file remain in the database. QR generation and merge state are managed by the server and cannot be changed by CSV. Male/female counts of an allotted booking cannot be changed through an upload.
 
 After the first successful upload, PostgreSQL becomes the registration source. Subsequent Google Sheets pulls and webhooks skip registration rows, and pushes do not create or update a Registrations tab. Room and allotment Sheet sync continues. This source setting is stored in `public.app_settings`; existing installations should run `migrate_runtime_tables.sql` before enabling the feature.
+
+## Allocation emails
+
+Apply `migrate_allocation_emails.sql` before enabling email. Configure these environment variables on the web service:
+
+| Variable | Purpose |
+| --- | --- |
+| `SMTP_HOST` | SMTP submission host from your email provider |
+| `SMTP_PORT` | Port; defaults to 587 for STARTTLS or 465 for SSL |
+| `SMTP_SECURITY` | `starttls` (default) or `ssl` |
+| `SMTP_USERNAME` | SMTP login, if required |
+| `SMTP_PASSWORD` | SMTP password or provider API key, if required |
+| `ALLOCATION_EMAIL_FROM` | Verified sender email address |
+| `ALLOCATION_EMAIL_FROM_NAME` | Sender name; defaults to Techfest Hospitality |
+
+When both `SMTP_HOST` and `ALLOCATION_EMAIL_FROM` are present, each successful new room allotment through the desk scanner or mobile app queues one email to the booking lead's `Email` address. The queue entry is committed with the room assignment. A background worker attempts delivery immediately, retries temporary failures with exponential delays, and records `pending`, `sending`, `sent`, or `failed` in `public.allocation_email_outbox`. The Registrations tab displays the latest status. `sent` means the SMTP server accepted the message; it does not prove delivery to the recipient's inbox. Use the email provider's delivery logs and the recipient's message headers for downstream delays.
+
+No real emails are sent until the SMTP settings are configured. If a booking lacks a valid lead email, the allocation still succeeds and no notice is queued. New allocations do not wait for SMTP, and rescanning an already allotted booking does not create another email.

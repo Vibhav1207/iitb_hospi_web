@@ -118,6 +118,7 @@
             </div>
             {% endif %}
             <div id="registrationsSummary" class="muted" style="margin:14px 0">Loading registrations…</div>
+            <div id="registrationsEmailNotice" class="banner warn" style="display:none;margin-bottom:12px"></div>
             <div class="search-box" style="margin-bottom:12px">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
               <input id="registrationsSearch" aria-label="Search registrations" placeholder="Search Payment ID, name, email, or team..." oninput="searchRegistrations()" />
@@ -565,6 +566,9 @@
         registrationsPages = Math.max(1, Math.ceil(d.filtered / d.page_size));
         document.getElementById("registrationsSummary").textContent =
           `${d.total_bookings} bookings · ${d.total_males + d.total_females} people (${d.total_males} boys, ${d.total_females} girls)`;
+        const emailNotice = document.getElementById("registrationsEmailNotice");
+        emailNotice.style.display = d.email_configured ? "none" : "block";
+        if (!d.email_configured) emailNotice.textContent = "Allocation emails are not configured yet. Add SMTP settings and run the email migration before sending live notices.";
         document.getElementById("registrationsPageInfo").textContent =
           `${d.filtered} matching · Page ${d.page} of ${registrationsPages}`;
         document.getElementById("registrationsPrev").disabled = d.page <= 1;
@@ -575,12 +579,18 @@
         }
         let html = `<div class="table-scroll"><table><thead><tr>
           <th>Payment ID</th><th>Name / Team</th><th>Email</th><th>Boys</th><th>Girls</th>
-          <th>QR</th><th>Room status</th>
+          <th>QR</th><th>Room status</th><th>Email notice</th>
         </tr></thead><tbody>`;
         for (const r of list) {
           const roomStatus = r.merged_into
             ? `Merged into ${esc(r.merged_into)}`
             : (r.allotted ? "Allotted" : "Waiting");
+          const emailStatus = !r.allotted ? "—" : !d.email_configured ? "Not configured"
+            : r.email_notice === "sent" ? "Accepted by mail server"
+            : r.email_notice === "sending" ? "Sending"
+            : r.email_notice === "pending" ? "Queued"
+            : r.email_notice === "failed" ? "Failed"
+            : !r.email ? "No lead email" : "Not queued";
           html += `<tr>
             <td class="mono">${esc(r.payment_id)}</td>
             <td><b>${esc(r.name)}</b><div class="muted">${esc(r.team || "")}</div></td>
@@ -588,6 +598,7 @@
             <td>${r.males}</td><td>${r.females}</td>
             <td>${esc(r.qr_generated || "No")}</td>
             <td>${roomStatus}</td>
+            <td>${esc(emailStatus)}</td>
           </tr>`;
         }
         box.innerHTML = html + '</tbody></table></div>';
