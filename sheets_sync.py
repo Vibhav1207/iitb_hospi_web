@@ -1435,6 +1435,7 @@ def _get_editing_flag(rec):
 
 def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_details=False):
     """Upsert room rows into DB only when values actually changed; handles Editing Mode safely."""
+    t0 = time.perf_counter()
     cur.execute(
         'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
         '"Lock Put", "Password", "Cleaning", COALESCE("edit_frozen", FALSE), "sheet_updated_at" '
@@ -1453,6 +1454,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
             "frozen": bool(row[8]),
             "sheet_updated_at": row[9],
         }
+    t_rooms = time.perf_counter()
 
     cur.execute(
         'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
@@ -1463,6 +1465,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         key = (str(row[0]).strip(), _to_int(row[1], default=-1))
         cnt = sum(1 for m in row[2:] if m and str(m).strip())
         occupied[key] = occupied.get(key, 0) + cnt
+    t_allocs = time.perf_counter()
 
     edited_dt = None
     if edited_at_ms:
@@ -1644,6 +1647,12 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
             )
 
     total_changed = len(changed_params) + len(freeze_params)
+    t_end = time.perf_counter()
+    log.info(
+        "TIMING_SYNC op=upsert_rooms rows=%d changed=%d rooms_ms=%.2f allocs_ms=%.2f write_ms=%.2f",
+        len(room_records), total_changed,
+        (t_rooms - t0) * 1000, (t_allocs - t_rooms) * 1000, (t_end - t_allocs) * 1000,
+    )
     if return_details:
         return total_changed, skipped_older, statuses, errors
     return total_changed, skipped_older
@@ -1692,19 +1701,23 @@ def validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5):
                     break
                 conn = None
                 try:
+                    t_v0 = time.perf_counter()
                     conn = get_conn()
                     cur = conn.cursor()
                     pre_ver = _get_sync_state(cur, "rooms_config")
                     conn.rollback()
                     conn.close()
                     conn = None
+                    t_pre_db = time.perf_counter()
 
                     ss = _get_spreadsheet()
                     room_records = read_room_records(ss, use_cache=(attempt == 0))
+                    t_sheets = time.perf_counter()
 
                     conn = get_conn()
                     cur = conn.cursor()
                     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+                    t_lock = time.perf_counter()
                     curr_ver = _get_sync_state(cur, "rooms_config")
                     if curr_ver != pre_ver:
                         conn.rollback()
@@ -1716,6 +1729,13 @@ def validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5):
                         _bump_sync_state(cur, "rooms_config")
                         _bump_sync_state(cur, "allotments")
                     conn.commit()
+                    t_commit = time.perf_counter()
+                    log.info(
+                        "TIMING_SYNC op=validate_rooms attempt=%d pre_db_ms=%.2f sheets_ms=%.2f lock_ms=%.2f upsert_commit_ms=%.2f total_ms=%.2f",
+                        attempt + 1,
+                        (t_pre_db - t_v0) * 1000, (t_sheets - t_pre_db) * 1000,
+                        (t_lock - t_sheets) * 1000, (t_commit - t_lock) * 1000, (t_commit - t_v0) * 1000,
+                    )
                     _last_rooms_pull_ts = time.monotonic()
                     result = {"ok": True, "synced": True, "changed": changed}
                     return result

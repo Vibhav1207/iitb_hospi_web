@@ -764,13 +764,16 @@ def public_my_room():
 
 @app.post("/api/scan")
 def scan():
+    timer = _RequestTimer("scan")
     pid = normalize_pid((request.get_json(silent=True) or {}).get("payment_id", ""))
     if not pid:
         return jsonify(ok=False, error="No Payment ID in QR."), 400
 
     # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 1.5s.
     val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5)
+    timer.mark("sheet_val")
     if not val_res.get("ok", True):
+        timer.log(503)
         return jsonify(ok=False, retryable=True, error=val_res.get("error") or "Cannot verify room status with Google Sheets."), 503
 
     def _tx():
@@ -778,9 +781,12 @@ def scan():
         try:
             conn = get_conn()
             cur = conn.cursor()
+            timer.mark("db_conn")
             lock_for_allotment(cur)
+            timer.mark("lock_wait")
 
             booking = find_booking(cur, pid)
+            timer.mark("lookup")
             if not booking:
                 conn.rollback()
                 return jsonify(ok=False, error=f"Payment ID '{pid}' not found in Registrations.")
@@ -834,7 +840,10 @@ def scan():
             if sheets_sync.is_configured():
                 sheets_sync.enqueue_outbox(cur, "allocations")
                 sheets_sync.enqueue_outbox(cur, "allotted_rooms")
+            timer.mark("db_write")
             conn.commit()
+            timer.mark("commit")
+            timer.log(200)
 
             sheets_sync.wake_outbox_worker(get_conn)
 
@@ -1201,7 +1210,9 @@ def app_allot():
 
     # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 1.5s.
     val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5)
+    timer.mark("sheet_val")
     if not val_res.get("ok", True):
+        timer.log(503)
         return jsonify(ok=False, retryable=True, error=val_res.get("error") or "Cannot verify room status with Google Sheets."), 503
 
     def _tx():
@@ -2049,6 +2060,7 @@ def unfreeze_rooms_api():
 @app.post("/api/webhooks/sheets-edit")
 def webhook_sheets_edit():
     """Authenticated Google Apps Script onEdit webhook with replay protection."""
+    timer = _RequestTimer("webhook_sheets_edit")
     secret = os.environ.get("SHEETS_WEBHOOK_SECRET", "").strip()
     if not secret:
         return jsonify(ok=False, error="Webhook secret is not configured."), 503
@@ -2075,13 +2087,16 @@ def webhook_sheets_edit():
         return jsonify(ok=False, error="Invalid webhook signature."), 401
 
     body = request.get_json(silent=True) or {}
+    timer.mark("auth_parse")
 
     def _run_webhook_tx():
         conn = None
         try:
             conn = get_conn()
             cur = conn.cursor()
+            timer.mark("db_conn")
             lock_for_allotment(cur)
+            timer.mark("lock_wait")
             ensure_phase3_schema(cur)
             ensure_sync_state_table(cur)
 
@@ -2089,6 +2104,8 @@ def webhook_sheets_edit():
             cur.execute("SELECT 1 FROM public.webhook_nonces WHERE nonce = %s", (nonce,))
             if cur.fetchone() is not None:
                 conn.rollback()
+                timer.mark("nonce_check")
+                timer.log(401)
                 return jsonify(ok=False, error="Replayed webhook nonce."), 401
             from datetime import datetime, timedelta, timezone
             exp_str = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
@@ -2096,6 +2113,7 @@ def webhook_sheets_edit():
                 "INSERT INTO public.webhook_nonces (nonce, expires_at) VALUES (%s, %s)",
                 (nonce, exp_str),
             )
+            timer.mark("nonce_write")
 
             res = sheets_sync.apply_webhook_rows(
                 cur,
@@ -2104,7 +2122,10 @@ def webhook_sheets_edit():
                 body.get("rows") or [],
                 edited_at_ms=body.get("edited_at_ms"),
             )
+            timer.mark("apply_rows")
             conn.commit()
+            timer.mark("commit")
+            timer.log(200)
             return jsonify(ok=True, **res)
         except Exception:
             if conn is not None:

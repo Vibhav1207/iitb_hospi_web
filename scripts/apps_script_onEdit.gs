@@ -14,6 +14,7 @@
 function onSheetEdit(e) {
   if (!e || !e.range) return;
 
+  var tStart = Date.now();
   var sheet = e.range.getSheet();
   var tabName = sheet.getName();
 
@@ -68,6 +69,7 @@ function onSheetEdit(e) {
   var values = sheet
     .getRange(startRow, 1, numRows, lastCol)
     .getValues();
+  var tReadEnd = Date.now();
 
   // Load webhook configuration
   var props = PropertiesService.getScriptProperties();
@@ -136,6 +138,7 @@ function onSheetEdit(e) {
   }
 
   // Write per-room Sync Status ("Safe to edit", "Synced", or "Error: ...") back to the Sheet
+  var tWriteStart = Date.now();
   if (syncStatusCol > 0) {
     try {
       var resData = JSON.parse(response.getContentText() || "{}");
@@ -161,13 +164,17 @@ function onSheetEdit(e) {
       console.warn("Could not parse Sync Status from webhook response: " + parseErr);
     }
   }
+  var tWriteEnd = Date.now();
 
-  // Log successful synchronization request
+  // Log successful synchronization request with stage breakdown (no PII)
   console.log(
     "Webhook successful" +
     " | HTTP: " + status +
     " | Tab: " + tabName +
     " | Rows: " + numRows +
-    " | Duration: " + duration + " ms"
+    " | Read: " + (tReadEnd - tStart) + " ms" +
+    " | Webhook: " + duration + " ms" +
+    " | WriteStatus: " + (tWriteEnd - tWriteStart) + " ms" +
+    " | Total: " + (tWriteEnd - tStart) + " ms"
   );
 }
