@@ -236,6 +236,10 @@ def init_schema(db_path):
             "Lock Put" INTEGER NOT NULL DEFAULT 1,
             "Password" TEXT,
             "Cleaning" INTEGER NOT NULL DEFAULT 1,
+            "edit_frozen" INTEGER NOT NULL DEFAULT 0,
+            "config_version" INTEGER NOT NULL DEFAULT 1,
+            "last_config_source" TEXT NOT NULL DEFAULT 'sheet',
+            "sheet_updated_at" TEXT,
             PRIMARY KEY ("Hostel Name", "Room Number")
         );
         CREATE TABLE Allocations (
@@ -263,6 +267,12 @@ class TestTechfestHospitality(unittest.TestCase):
         web_app.DATABASE_URL = self.db_path
         web_app._logs_table_ensured = False
         web_app._settings_table_ensured = False
+        web_app._sync_state_ensured = False
+        web_app._phase3_schema_ensured = False
+        sheets_sync._outbox_table_ensured = False
+        sheets_sync._last_rooms_pull_ts = 0.0
+        sheets_sync._last_pull_ts = 0.0
+        sheets_sync._invalidate_room_tabs_cache()
         web_app._rl_buckets.clear()
         web_app.ONLY_READY_ROOMS = True
         with sheets_sync._retry_lock:
@@ -282,6 +292,7 @@ class TestTechfestHospitality(unittest.TestCase):
 
     def tearDown(self):
         sheets_sync.is_configured = self._orig_is_conf
+        sheets_sync._outbox_wakeup.set()
         with sheets_sync._retry_lock:
             sheets_sync._retry_queue.clear()
         try:
@@ -677,7 +688,7 @@ class TestTechfestHospitality(unittest.TestCase):
         self.assertGreater(full_count, 0)
         self._assert_invariants()
 
-    def test_sheets_outage_does_not_break_allotment(self):
+    def test_sheets_outage_fails_closed_with_retryable_503(self):
         self._seed_room("Hostel 16A", 101, "Boys", 3)
         self._seed_reg("pay_out_1", "Out1", "o1@t.org", 2, 0)
 
@@ -688,7 +699,12 @@ class TestTechfestHospitality(unittest.TestCase):
         sheets_sync._get_spreadsheet = boom
         try:
             r = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_out_1"}})
-            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.status_code, 503)
+            js = r.get_json()
+            self.assertFalse(js["ok"])
+            self.assertTrue(js.get("retryable"))
+            # Verify nothing was allotted in DB
+            self.assertEqual(len(self.client.get("/api/allotments").get_json()["allotments"]), 0)
             self._assert_invariants()
         finally:
             sheets_sync._get_spreadsheet = orig_get_ss
@@ -753,7 +769,220 @@ class TestTechfestHospitality(unittest.TestCase):
         r6 = anon.post("/api/app/desk-login", json={"password": "bad"})
         self.assertEqual(r6.status_code, 429)
 
+    def test_phase1_sql_aggregation_etag_and_phase2_outbox(self):
+        # 1. Verify SQL aggregation in /api/stats and /api/hostels/summary matches Python load_rooms()
+        self._seed_room("Hostel 16A", 101, "Boys", 3, cleaning=1, lock_put=1, pwd="p1")
+        self._seed_room("Hostel 16A", 102, "Boys", 3, cleaning=0, lock_put=1, pwd="p2")  # dirty
+        self._seed_room("Hostel 15A", 201, "Boys", 2, cleaning=1, lock_put=1, pwd="p3")
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET "Bed" = 1 WHERE "Hostel Name" = "Hostel 15A" AND "Room Number" = 201')  # Bed < Cap
+        sq.commit(); sq.close()
+        self._seed_room("H10", 301, "Girls", 3, cleaning=1, lock_put=1, pwd="p4")
+        self._seed_reg("pay_p1_a", "A", "a@t.org", 2, 0)
+        self._seed_reg("pay_p1_b", "B", "b@t.org", 1, 0)
+        self.assertEqual(self.client.post("/api/app/allot", json={"leader_payment_id": "pay_p1_a"}).status_code, 200)
 
+        conn = web_app.get_conn()
+        cur = conn.cursor()
+        expected_stats = {}
+        for g in ("Boys", "Girls"):
+            rms = web_app.load_rooms(cur, g)
+            expected_stats[g] = {"total_beds": sum(r["cap"] for r in rms), "free_beds": sum(r["free"] for r in rms)}
+        conn.close()
+
+        got_stats = self.client.get("/api/stats").get_json()
+        self.assertEqual(got_stats, expected_stats)
+        summary = self.client.get("/api/hostels/summary").get_json()["hostels"]
+        self.assertEqual(summary["Boys"][0]["hostel"], "Hostel 16A")
+        self.assertEqual(summary["Boys"][0]["partial_rooms"], 1)
+        self.assertEqual(summary["Boys"][0]["free_beds"], 1)
+
+        # 2. Verify with_occupants=0 skips occupants while default includes them
+        r_no_occ = self.client.get("/api/rooms/available?with_occupants=0").get_json()["rooms"]
+        self.assertTrue(all(rm["occupants"] == [] for rm in r_no_occ))
+        r_with_occ = self.client.get("/api/rooms/available").get_json()["rooms"]
+        self.assertTrue(any(len(rm["occupants"]) > 0 for rm in r_with_occ))
+
+        # 3. Verify ETag / 304 Not Modified and invalidation on mutations
+        res1 = self.client.get("/api/allotments")
+        self.assertEqual(res1.status_code, 200)
+        etag1 = res1.headers.get("ETag")
+        self.assertTrue(etag1)
+        res_304 = self.client.get("/api/allotments", headers={"If-None-Match": etag1})
+        self.assertEqual(res_304.status_code, 304)
+
+        # 4. Verify transactional outbox, expired claim safety, and stale-reconciliation protection
+        sheets_sync.is_configured = lambda: True
+        orig_get_ss = sheets_sync._get_spreadsheet
+        # Pre-allot validation succeeds via fake_ss_valid, then outbox push fails on 429 outage
+        fake_ss_valid = FakeSpreadsheet({
+            "Hostel 16A": FakeWorksheet("Hostel 16A", [
+                ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "p1", "TRUE"],
+            ]),
+            "Registrations": FakeWorksheet("Registrations", [sheets_sync.REG_HEADERS]),
+            "Allotments": FakeWorksheet("Allotments", [sheets_sync.ALLOC_HEADERS]),
+            "Allotted Rooms": FakeWorksheet("Allotted Rooms", [sheets_sync.ALLOTTED_HEADERS]),
+        })
+        sheets_sync._get_spreadsheet = lambda: fake_ss_valid
+        try:
+            # Make outbox worker fail on push after allot commits by switching _get_spreadsheet to boom
+            sheets_sync._last_rooms_pull_ts = time.monotonic()  # fresh within 0.5s cache for allot
+            sheets_sync._get_spreadsheet = lambda: (_ for _ in ()).throw(RuntimeError("429 outage"))
+            r_allot = self.client.post("/api/app/allot", json={
+                "leader_payment_id": "pay_p1_b",
+                "members": [],
+            })
+            self.assertEqual(r_allot.status_code, 200)
+            res2 = self.client.get("/api/allotments", headers={"If-None-Match": etag1})
+            self.assertEqual(res2.status_code, 200)
+            self.assertNotEqual(res2.headers.get("ETag"), etag1)
+
+            st = self.client.get("/api/sync/status").get_json()
+            self.assertGreaterEqual(st["pending"], 1)
+
+            # Simulate expired worker claim: old claim_token cannot delete a reclaimed job
+            sq = sqlite3.connect(self.db_path)
+            sq.execute("UPDATE sheet_sync_outbox SET status='processing', locked_at='2020-01-01 00:00:00', claim_token='old_tok'")
+            sq.commit(); sq.close()
+            reclaimed = sheets_sync._claim_next_outbox_job(web_app.get_conn)
+            self.assertIsNotNone(reclaimed)
+            self.assertNotEqual(reclaimed["claim_token"], "old_tok")
+            sheets_sync._complete_outbox_job(web_app.get_conn, reclaimed["id"], "old_tok")  # Must NOT delete!
+            st_after = sheets_sync.get_retry_status(web_app.get_conn)
+            self.assertGreaterEqual(st_after["pending"], 1)
+
+            # Stale Sheet reconciliation must NOT overwrite DB Allocations while outbox jobs are pending
+            fake_ss_empty = FakeSpreadsheet({
+                "Registrations": FakeWorksheet("Registrations", [sheets_sync.REG_HEADERS]),
+                "Hostel 16A": FakeWorksheet("Hostel 16A", [
+                    ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                    ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "p1_new", "TRUE"],
+                ]),
+                "Allotments": FakeWorksheet("Allotments", [sheets_sync.ALLOC_HEADERS]),
+                "Allotted Rooms": FakeWorksheet("Allotted Rooms", [sheets_sync.ALLOTTED_HEADERS]),
+            })
+            sheets_sync._get_spreadsheet = lambda: fake_ss_empty
+            conn2 = web_app.get_conn()
+            sheets_sync.sync_all_from_sheet(conn2, include_allocations=True)
+            conn2.close()
+            # Live DB allotments must still exist!
+            self.assertEqual(len(self.client.get("/api/allotments").get_json()["allotments"]), 2)
+
+            # Expire the test claim so flush_retries reclaims and replays all pending jobs
+            sq = sqlite3.connect(self.db_path)
+            sq.execute("UPDATE sheet_sync_outbox SET locked_at='2020-01-01 00:00:00' WHERE id=?", (reclaimed["id"],))
+            sq.commit(); sq.close()
+
+            # Flush outbox -> writes to fake_ss_empty and clears pending jobs
+            replayed = sheets_sync.flush_retries(web_app.get_conn)
+            self.assertGreaterEqual(replayed, 1)
+            self.assertEqual(sheets_sync.get_retry_status(web_app.get_conn)["pending"], 0)
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+
+    def test_phase3_freeze_webhook_replay_stale_snapshot_and_claim_abort(self):
+        import hashlib, hmac, json as _json
+        self._seed_room("Hostel 16A", 101, "Boys", 3, cleaning=1, lock_put=1, pwd="pw1")
+        self._seed_room("Hostel 16A", 102, "Boys", 3, cleaning=1, lock_put=1, pwd="pw2")
+        self._seed_reg("pay_p3_1", "P3 User", "p3@t.org", 2, 0)
+
+        # 1. Freeze room 101 -> excluded from stats & allotment; picks 102 instead
+        rf = self.client.post("/api/rooms/freeze", json={"hostel": "Hostel 16A", "room": 101})
+        self.assertEqual(rf.status_code, 200)
+        stats = self.client.get("/api/stats").get_json()
+        self.assertEqual(stats["Boys"]["free_beds"], 3)
+
+        # 2. Webhook auth, replay protection, out-of-order rejection, and frozen preservation
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "test_secret_123"
+        try:
+            def send_wh(payload_dict, ts_offset=0, nonce="n1", bad_sig=False):
+                raw = _json.dumps(payload_dict)
+                ts = str(int(time.time()) + ts_offset)
+                sig = hmac.new(b"test_secret_123", f"{ts}.{nonce}.{raw}".encode("utf-8"), hashlib.sha256).hexdigest()
+                if bad_sig:
+                    sig = "0" * 64
+                return self.client.post(
+                    "/api/webhooks/sheets-edit",
+                    data=raw,
+                    content_type="application/json",
+                    headers={"X-Webhook-Timestamp": ts, "X-Webhook-Nonce": nonce, "X-Webhook-Signature": sig},
+                )
+
+            base_ms = int(time.time() * 1000)
+            wh_payload = {
+                "tab": "Hostel 16A",
+                "headers": ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                "rows": [["Hostel 16A", "101", "Boys", "3", "2", "TRUE", "pw1", "TRUE"]],
+                "edited_at_ms": base_ms,
+            }
+            # Bad signature -> 401
+            self.assertEqual(send_wh(wh_payload, nonce="n_bad", bad_sig=True).status_code, 401)
+            # Valid webhook -> 200, updates Bed=2 but keeps edit_frozen=TRUE
+            r_wh = send_wh(wh_payload, nonce="n_ok_1")
+            self.assertEqual(r_wh.status_code, 200)
+            self.assertEqual(r_wh.get_json()["changed"], 1)
+            # Replayed nonce -> 401
+            self.assertEqual(send_wh(wh_payload, nonce="n_ok_1").status_code, 401)
+            # Out-of-order older edited_at_ms -> skipped_older == 1
+            older_payload = dict(wh_payload, rows=[["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "pw1", "TRUE"]], edited_at_ms=base_ms - 5000)
+            r_old = send_wh(older_payload, nonce="n_older")
+            self.assertEqual(r_old.status_code, 200)
+            self.assertEqual(r_old.get_json()["skipped_older"], 1)
+
+            # Room 101 must STILL be frozen!
+            sq = sqlite3.connect(self.db_path)
+            frozen_val = sq.execute('SELECT "edit_frozen" FROM Rooms WHERE "Room Number"=101').fetchone()[0]
+            sq.close()
+            self.assertEqual(frozen_val, 1)
+
+            # 3. Unfreeze fails closed (503) if Sheets is configured and unreachable
+            sheets_sync.is_configured = lambda: True
+            orig_get_ss = sheets_sync._get_spreadsheet
+            sheets_sync._get_spreadsheet = lambda: (_ for _ in ()).throw(RuntimeError("Sheets down"))
+            try:
+                r_unf_fail = self.client.post("/api/rooms/unfreeze", json={"hostel": "Hostel 16A", "room": 101})
+                self.assertEqual(r_unf_fail.status_code, 503)
+
+                # Once Sheets responds, unfreeze succeeds
+                fake_ss = FakeSpreadsheet({
+                    "Hostel 16A": FakeWorksheet("Hostel 16A", [
+                        ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                        ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "pw1", "TRUE"],
+                        ["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "pw2", "TRUE"],
+                    ]),
+                    "Registrations": FakeWorksheet("Registrations", [sheets_sync.REG_HEADERS]),
+                    "Allotments": FakeWorksheet("Allotments", [sheets_sync.ALLOC_HEADERS]),
+                    "Allotted Rooms": FakeWorksheet("Allotted Rooms", [sheets_sync.ALLOTTED_HEADERS]),
+                })
+                sheets_sync._get_spreadsheet = lambda: fake_ss
+                r_unf_ok = self.client.post("/api/rooms/unfreeze", json={"hostel": "Hostel 16A", "room": 101})
+                self.assertEqual(r_unf_ok.status_code, 200)
+                self.assertEqual(self.client.get("/api/stats").get_json()["Boys"]["free_beds"], 6)
+
+                # Unchanged Sheet pull must NOT bump allotments ETag
+                etag_before = self.client.get("/api/allotments").headers.get("ETag")
+                sheets_sync._last_rooms_pull_ts = 0.0
+                sheets_sync.validate_rooms_from_sheet(web_app.get_conn, max_age=0.0, total_timeout=1.5)
+                etag_after = self.client.get("/api/allotments").headers.get("ETag")
+                self.assertEqual(etag_before, etag_after)
+
+                # 4. Expired outbox worker claim aborts BEFORE external Sheet write
+                conn = web_app.get_conn()
+                cur = conn.cursor()
+                sheets_sync.enqueue_outbox(cur, "allocations")
+                conn.commit()
+                conn.close()
+                job = sheets_sync._claim_next_outbox_job(web_app.get_conn)
+                sq = sqlite3.connect(self.db_path)
+                sq.execute("UPDATE sheet_sync_outbox SET claim_token='newer_tok' WHERE id=?", (job["id"],))
+                sq.commit(); sq.close()
+                with self.assertRaises(sheets_sync.StaleOutboxClaimError):
+                    sheets_sync._run_outbox_job(web_app.get_conn, job)
+            finally:
+                sheets_sync._get_spreadsheet = orig_get_ss
+        finally:
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
 
 
 if __name__ == "__main__":

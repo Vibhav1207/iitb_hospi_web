@@ -6,6 +6,7 @@ Run on Render: gunicorn app:app
 """
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -55,6 +56,7 @@ PUBLIC_PREFIXES = (
     "/desk/logout",
     "/api/app/desk-login",
     "/api/public/",
+    "/api/webhooks/",
     "/static/",
 )
 OPERATOR_TOKEN_MAX_AGE = 7 * 24 * 60 * 60
@@ -317,6 +319,8 @@ def lock_for_allotment(cur):
 
 _logs_table_ensured = False
 _settings_table_ensured = False
+_sync_state_ensured = False
+_phase3_schema_ensured = False
 
 
 def ensure_allotment_logs_table(cur):
@@ -355,6 +359,71 @@ def ensure_allotment_logs_table(cur):
         """
     )
     _logs_table_ensured = True
+
+
+def ensure_sync_state_table(cur):
+    """Create sync_state table on demand for exact ETag invalidation."""
+    global _sync_state_ensured
+    if _sync_state_ensured:
+        return
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS public.sync_state (
+            key VARCHAR(64) PRIMARY KEY,
+            version INT NOT NULL DEFAULT 1,
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+    for k in ("allotments", "rooms_config", "outbox_seq"):
+        cur.execute(
+            "INSERT INTO public.sync_state (key, version) VALUES (%s, 1) "
+            "ON CONFLICT (key) DO NOTHING",
+            (k,),
+        )
+    _sync_state_ensured = True
+
+
+def ensure_phase3_schema(cur):
+    """Ensure Phase 3 room-freeze columns and webhook_nonces table exist."""
+    global _phase3_schema_ensured
+    if _phase3_schema_ensured:
+        return
+    for stmt in (
+        'ALTER TABLE public.rooms ADD COLUMN IF NOT EXISTS edit_frozen BOOLEAN NOT NULL DEFAULT FALSE',
+        'ALTER TABLE public.rooms ADD COLUMN IF NOT EXISTS config_version INT NOT NULL DEFAULT 1',
+        'ALTER TABLE public.rooms ADD COLUMN IF NOT EXISTS last_config_source VARCHAR(16) NOT NULL DEFAULT \'sheet\'',
+        'ALTER TABLE public.rooms ADD COLUMN IF NOT EXISTS sheet_updated_at TIMESTAMP NULL',
+    ):
+        try:
+            cur.execute(stmt)
+        except Exception:
+            pass
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS public.webhook_nonces (
+            nonce VARCHAR(128) PRIMARY KEY,
+            expires_at TIMESTAMP NOT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+    _phase3_schema_ensured = True
+
+
+def get_allotments_version(cur):
+    ensure_sync_state_table(cur)
+    cur.execute("SELECT version FROM public.sync_state WHERE key = 'allotments'")
+    row = cur.fetchone()
+    return int(row[0]) if row else 1
+
+
+def bump_allotments_version(cur):
+    ensure_sync_state_table(cur)
+    cur.execute(
+        "UPDATE public.sync_state SET version = version + 1, updated_at = NOW() "
+        "WHERE key = 'allotments'"
+    )
 
 
 def ensure_settings_table(cur):
@@ -592,7 +661,11 @@ def load_rooms(cur, gender):
         'WHERE r."Hostel Type" = %s'
     )
     if only_ready:
-        sql += ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE AND COALESCE(r."Bed", r."Capacity") >= r."Capacity"'
+        sql += (
+            ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
+            'AND COALESCE(r."Bed", r."Capacity") >= r."Capacity" '
+            'AND COALESCE(r."edit_frozen", FALSE) = FALSE'
+        )
     cur.execute(sql, (gender,))
     rooms = []
     for row in cur.fetchall():
@@ -757,8 +830,10 @@ def scan():
     if not pid:
         return jsonify(ok=False, error="No Payment ID in QR."), 400
 
-    # Pull fresh Room eligibility (Bed/Capacity/Cleaning/Lock) before locking, capped at 2s.
-    sheets_sync.refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0)
+    # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 1.5s.
+    val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5)
+    if not val_res.get("ok", True):
+        return jsonify(ok=False, retryable=True, error=val_res.get("error") or "Cannot verify room status with Google Sheets."), 503
 
     conn = None
     try:
@@ -816,11 +891,13 @@ def scan():
             write_group_plan(cur, p, booking, gender)
         given = rooms_of(cur, pid)
         upsert_allotment_log(cur, booking, given)
+        bump_allotments_version(cur)
+        if sheets_sync.is_configured():
+            sheets_sync.enqueue_outbox(cur, "allocations")
+            sheets_sync.enqueue_outbox(cur, "allotted_rooms")
         conn.commit()
 
-        touched_rooms = [(room["hostel"], room["room"]) for _, p in plans for room, _ in p]
-        sheets_sync.push_allocations_updates(get_conn, touched_rooms)
-        sheets_sync.push_allotted_rooms(get_conn)
+        sheets_sync.wake_outbox_worker(get_conn)
 
         occupant_details(cur, given)
         return jsonify(ok=True, booking=booking, rooms=given,
@@ -844,17 +921,50 @@ def scan():
 @app.get("/api/stats")
 def stats():
     sheets_sync.pull_sheet_to_db(get_conn)
+    sheets_sync.load_persisted_retries(get_conn)
+    if sheets_sync.is_configured():
+        sheets_sync.wake_outbox_worker(get_conn)
     conn = None
     try:
         conn = get_conn()
         cur = conn.cursor()
         ensure_performance_indexes(cur)
-        sheets_sync.load_persisted_retries(get_conn)
-        out = {}
-        for gender in ("Boys", "Girls"):
-            rooms = load_rooms(cur, gender)
-            out[gender] = {"total_beds": sum(r["cap"] for r in rooms),
-                           "free_beds": sum(r["free"] for r in rooms)}
+        only_ready = ONLY_READY_ROOMS
+        try:
+            only_ready = get_app_settings(cur)["only_ready_rooms"]
+        except Exception:
+            pass
+        where_ready = (
+            ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
+            'AND COALESCE(r."Bed", r."Capacity") >= r."Capacity" '
+            'AND COALESCE(r."edit_frozen", FALSE) = FALSE'
+            if only_ready else ""
+        )
+        cap_expr = (
+            'CASE WHEN r."Capacity" <= COALESCE(r."Bed", r."Capacity") AND r."Capacity" <= 5 '
+            'THEN (CASE WHEN r."Capacity" < 0 THEN 0 ELSE r."Capacity" END) '
+            'WHEN COALESCE(r."Bed", r."Capacity") <= 5 '
+            'THEN (CASE WHEN COALESCE(r."Bed", r."Capacity") < 0 THEN 0 ELSE COALESCE(r."Bed", r."Capacity") END) '
+            'ELSE 5 END'
+        )
+        used_expr = (
+            '(CASE WHEN a."Mem 1" IS NOT NULL AND a."Mem 1" <> \'\' THEN 1 ELSE 0 END '
+            '+ CASE WHEN a."Mem 2" IS NOT NULL AND a."Mem 2" <> \'\' THEN 1 ELSE 0 END '
+            '+ CASE WHEN a."Mem 3" IS NOT NULL AND a."Mem 3" <> \'\' THEN 1 ELSE 0 END '
+            '+ CASE WHEN a."Mem 4" IS NOT NULL AND a."Mem 4" <> \'\' THEN 1 ELSE 0 END '
+            '+ CASE WHEN a."Mem 5" IS NOT NULL AND a."Mem 5" <> \'\' THEN 1 ELSE 0 END)'
+        )
+        cur.execute(
+            f'SELECT htype, COALESCE(SUM(eff_cap), 0), COALESCE(SUM(CASE WHEN eff_cap > used_cnt THEN eff_cap - used_cnt ELSE 0 END), 0) '
+            f'FROM (SELECT r."Hostel Type" AS htype, ({cap_expr}) AS eff_cap, ({used_expr}) AS used_cnt '
+            f'FROM Rooms r LEFT JOIN Allocations a '
+            f'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
+            f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\'){where_ready}) sub '
+            f'GROUP BY htype'
+        )
+        out = {"Boys": {"total_beds": 0, "free_beds": 0}, "Girls": {"total_beds": 0, "free_beds": 0}}
+        for htype, total_beds, free_beds in cur.fetchall():
+            out[htype] = {"total_beds": int(total_beds or 0), "free_beds": int(free_beds or 0)}
         return jsonify(out)
     except Exception as e:
         app.logger.exception("stats failed")
@@ -878,8 +988,8 @@ def add_app_cors(resp):
     """Allow mobile app / WebView builds to call /api/* endpoints and attach timing headers."""
     if request.path.startswith("/api/"):
         resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Request-ID"
-        resp.headers["Access-Control-Expose-Headers"] = "X-Request-ID, X-Response-Time-Ms"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Request-ID, If-None-Match"
+        resp.headers["Access-Control-Expose-Headers"] = "X-Request-ID, X-Response-Time-Ms, ETag"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     timer = getattr(g, "req_timer", None)
     if timer is not None:
@@ -951,8 +1061,10 @@ def app_login():
             (booking["payment_id"],),
         )
         if cur.rowcount > 0:
+            if sheets_sync.is_configured():
+                sheets_sync.enqueue_outbox(cur, "registrations", [booking["payment_id"]])
             conn.commit()
-            sheets_sync.push_registration_updates(get_conn, [booking["payment_id"]])
+            sheets_sync.wake_outbox_worker(get_conn)
         return _app_booking_payload(cur, booking)
     except Exception as e:
         app.logger.exception("app_login failed for %s", email)
@@ -1048,8 +1160,11 @@ def app_merge():
             (leader_pid, member_pid, member_pid),
         )
         affected_pids = [r[0] for r in cur.fetchall()]
+        bump_allotments_version(cur)
+        if affected_pids and sheets_sync.is_configured():
+            sheets_sync.enqueue_outbox(cur, "registrations", affected_pids)
         conn.commit()
-        sheets_sync.push_registration_updates(get_conn, affected_pids)
+        sheets_sync.wake_outbox_worker(get_conn)
 
         updated_leader = find_booking(cur, leader_pid)
         return jsonify(ok=True, booking=updated_leader,
@@ -1142,8 +1257,10 @@ def app_allot():
     members_input = body.get("members") or []
     note = str(body.get("note") or "").strip() or None
 
-    # Pull fresh Room eligibility (Bed/Capacity/Cleaning/Lock) before locking, capped at 2s.
-    sheets_sync.refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0)
+    # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 1.5s.
+    val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5)
+    if not val_res.get("ok", True):
+        return jsonify(ok=False, retryable=True, error=val_res.get("error") or "Cannot verify room status with Google Sheets."), 503
 
     conn = None
     try:
@@ -1252,15 +1369,17 @@ def app_allot():
 
         given = rooms_of(cur, leader_pid)
         upsert_allotment_log(cur, booking, given, note=note)
+        bump_allotments_version(cur)
+        if sheets_sync.is_configured():
+            if affected_pids:
+                sheets_sync.enqueue_outbox(cur, "registrations", affected_pids)
+            sheets_sync.enqueue_outbox(cur, "allocations")
+            sheets_sync.enqueue_outbox(cur, "allotted_rooms")
         timer.mark("db_write")
         conn.commit()
         timer.mark("commit")
 
-        touched_rooms = [(room["hostel"], room["room"]) for _, p in plans for room, _ in p]
-        if affected_pids:
-            sheets_sync.push_registration_updates(get_conn, affected_pids)
-        sheets_sync.push_allocations_updates(get_conn, touched_rooms)
-        sheets_sync.push_allotted_rooms(get_conn)
+        sheets_sync.wake_outbox_worker(get_conn)
 
         occupant_details(cur, given)
         timer.mark("response_prep")
@@ -1311,7 +1430,11 @@ def list_allotments():
         conn = get_conn()
         cur = conn.cursor()
         ensure_allotment_logs_table(cur)
-        conn.commit()
+        ver = get_allotments_version(cur)
+        etag = f'"v{ver}"'
+        if request.headers.get("If-None-Match") == etag:
+            conn.commit()
+            return ("", 304, {"ETag": etag, "Cache-Control": "no-cache"})
 
         cur.execute(
             'SELECT "Payment ID", "Merged Into" FROM Registrations WHERE "Merged Into" IS NOT NULL'
@@ -1409,7 +1532,11 @@ def list_allotments():
             })
 
         out.sort(key=lambda x: (x["updated_at"] or x["allotted_at"] or "", x["payment_id"]), reverse=True)
-        return jsonify(ok=True, allotments=out)
+        conn.commit()
+        resp = jsonify(ok=True, allotments=out)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
     except Exception as e:
         app.logger.exception("list_allotments failed")
         return jsonify(ok=False, error=f"Server error: {e}"), 500
@@ -1424,40 +1551,75 @@ def list_allotments():
 @app.get("/api/hostels/summary")
 def hostels_summary():
     """Return per-hostel room and bed availability grouped by Boys and Girls in fill order."""
+    sheets_sync.load_persisted_retries(get_conn)
     conn = None
     try:
         conn = get_conn()
         cur = conn.cursor()
         ensure_performance_indexes(cur)
-        sheets_sync.load_persisted_retries(get_conn)
+        if sheets_sync.is_configured():
+            sheets_sync.wake_outbox_worker(get_conn)
+        only_ready = ONLY_READY_ROOMS
+        order = FILL_ORDER
+        try:
+            settings = get_app_settings(cur)
+            only_ready = settings["only_ready_rooms"]
+            order = settings["fill_order"]
+        except Exception:
+            pass
+        where_ready = (
+            ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
+            'AND COALESCE(r."Bed", r."Capacity") >= r."Capacity" '
+            'AND COALESCE(r."edit_frozen", FALSE) = FALSE'
+            if only_ready else ""
+        )
+        cap_expr = (
+            'CASE WHEN r."Capacity" <= COALESCE(r."Bed", r."Capacity") AND r."Capacity" <= 5 '
+            'THEN (CASE WHEN r."Capacity" < 0 THEN 0 ELSE r."Capacity" END) '
+            'WHEN COALESCE(r."Bed", r."Capacity") <= 5 '
+            'THEN (CASE WHEN COALESCE(r."Bed", r."Capacity") < 0 THEN 0 ELSE COALESCE(r."Bed", r."Capacity") END) '
+            'ELSE 5 END'
+        )
+        used_expr = (
+            '(CASE WHEN a."Mem 1" IS NOT NULL AND a."Mem 1" <> \'\' THEN 1 ELSE 0 END '
+            '+ CASE WHEN a."Mem 2" IS NOT NULL AND a."Mem 2" <> \'\' THEN 1 ELSE 0 END '
+            '+ CASE WHEN a."Mem 3" IS NOT NULL AND a."Mem 3" <> \'\' THEN 1 ELSE 0 END '
+            '+ CASE WHEN a."Mem 4" IS NOT NULL AND a."Mem 4" <> \'\' THEN 1 ELSE 0 END '
+            '+ CASE WHEN a."Mem 5" IS NOT NULL AND a."Mem 5" <> \'\' THEN 1 ELSE 0 END)'
+        )
+        free_expr = f'(CASE WHEN ({cap_expr}) > ({used_expr}) THEN ({cap_expr}) - ({used_expr}) ELSE 0 END)'
+        cur.execute(
+            f'SELECT htype, hname, '
+            f'COUNT(*), '
+            f'SUM(CASE WHEN free_beds = eff_cap THEN 1 ELSE 0 END), '
+            f'SUM(CASE WHEN free_beds > 0 AND free_beds < eff_cap THEN 1 ELSE 0 END), '
+            f'SUM(CASE WHEN free_beds = 0 THEN 1 ELSE 0 END), '
+            f'SUM(CASE WHEN free_beds > 0 THEN 1 ELSE 0 END), '
+            f'COALESCE(SUM(eff_cap), 0), '
+            f'COALESCE(SUM(free_beds), 0) '
+            f'FROM (SELECT r."Hostel Type" AS htype, r."Hostel Name" AS hname, ({cap_expr}) AS eff_cap, ({free_expr}) AS free_beds '
+            f'FROM Rooms r LEFT JOIN Allocations a '
+            f'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
+            f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\'){where_ready}) sub '
+            f'GROUP BY htype, hname'
+        )
+        grouped = {"Boys": [], "Girls": []}
+        for htype, hname, total_rooms, empty_rooms, partial_rooms, full_rooms, rooms_with_free, total_beds, free_beds in cur.fetchall():
+            g_order = order.get(htype, [])
+            grouped[htype].append({
+                "hostel": hname,
+                "horder": g_order.index(hname) if hname in g_order else len(g_order),
+                "total_rooms": int(total_rooms or 0),
+                "empty_rooms": int(empty_rooms or 0),
+                "partial_rooms": int(partial_rooms or 0),
+                "full_rooms": int(full_rooms or 0),
+                "rooms_with_free": int(rooms_with_free or 0),
+                "total_beds": int(total_beds or 0),
+                "free_beds": int(free_beds or 0),
+            })
         out = {}
         for gender in ("Boys", "Girls"):
-            rooms = load_rooms(cur, gender)
-            by_h = {}
-            for r in rooms:
-                h = by_h.setdefault(r["hostel"], {
-                    "hostel": r["hostel"],
-                    "horder": r["horder"],
-                    "total_rooms": 0,
-                    "empty_rooms": 0,
-                    "partial_rooms": 0,
-                    "full_rooms": 0,
-                    "rooms_with_free": 0,
-                    "total_beds": 0,
-                    "free_beds": 0,
-                })
-                h["total_rooms"] += 1
-                h["total_beds"] += r["cap"]
-                h["free_beds"] += r["free"]
-                if r["free"] == r["cap"]:
-                    h["empty_rooms"] += 1
-                    h["rooms_with_free"] += 1
-                elif r["free"] > 0:
-                    h["partial_rooms"] += 1
-                    h["rooms_with_free"] += 1
-                else:
-                    h["full_rooms"] += 1
-            items = sorted(by_h.values(), key=lambda x: (x["horder"], x["hostel"]))
+            items = sorted(grouped[gender], key=lambda x: (x["horder"], x["hostel"]))
             for idx, item in enumerate(items, start=1):
                 item["fill_rank"] = idx
             out[gender] = items
@@ -1481,10 +1643,12 @@ def list_available_rooms():
         sheets_sync.pull_sheet_to_db(get_conn)
         conn = get_conn()
         cur = conn.cursor()
+        with_occupants = str(request.args.get("with_occupants", "1")).strip() != "0"
         out = []
         for gender in ("Boys", "Girls"):
             rooms = load_rooms(cur, gender)
-            occupant_details(cur, rooms)
+            if with_occupants:
+                occupant_details(cur, rooms)
             for r in rooms:
                 used = sum(1 for m in r["members"] if m)
                 out.append({
@@ -1525,8 +1689,10 @@ def update_allotment_rooms(raw_pid):
     if not pid:
         return jsonify(ok=False, error="Payment ID is required."), 400
 
-    # Pull fresh Room eligibility (Bed/Capacity/Cleaning/Lock) before locking, capped at 2s.
-    sheets_sync.refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0)
+    # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 1.5s.
+    val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5)
+    if not val_res.get("ok", True):
+        return jsonify(ok=False, retryable=True, error=val_res.get("error") or "Cannot verify room status with Google Sheets."), 503
 
     conn = None
     try:
@@ -1640,10 +1806,13 @@ def update_allotment_rooms(raw_pid):
 
         given = rooms_of(cur, pid)
         upsert_allotment_log(cur, booking, given, note=note)
+        bump_allotments_version(cur)
+        if sheets_sync.is_configured():
+            sheets_sync.enqueue_outbox(cur, "allocations")
+            sheets_sync.enqueue_outbox(cur, "allotted_rooms")
         conn.commit()
 
-        sheets_sync.push_allocations_updates(get_conn, list(touched_rooms))
-        sheets_sync.push_allotted_rooms(get_conn)
+        sheets_sync.wake_outbox_worker(get_conn)
 
         occupant_details(cur, given)
         return jsonify(
@@ -1747,7 +1916,7 @@ def sheet_info():
 
 @app.get("/api/sync/status")
 def sync_status():
-    return jsonify(ok=True, **sheets_sync.get_retry_status())
+    return jsonify(ok=True, **sheets_sync.get_retry_status(get_conn))
 
 
 @app.route("/api/sync", methods=["GET", "POST"])
@@ -1774,9 +1943,15 @@ def reset_allotments():
             'WHERE "Merged Into" IS NOT NULL RETURNING "Payment ID"'
         )
         cleared_merged_pids = [r[0] for r in cur.fetchall()]
+        bump_allotments_version(cur)
+        if sheets_sync.is_configured():
+            if cleared_merged_pids:
+                sheets_sync.enqueue_outbox(cur, "registrations", cleared_merged_pids)
+            sheets_sync.enqueue_outbox(cur, "allocations")
+            sheets_sync.enqueue_outbox(cur, "allotted_rooms")
         conn.commit()
         if sheets_sync.is_configured():
-            sheets_sync.push_reset_updates(get_conn, cleared_merged_pids)
+            sheets_sync.wake_outbox_worker(get_conn)
         return jsonify(ok=True, message="All allotments and group merges cleared to 0.")
     except Exception as e:
         if conn is not None:
@@ -1804,6 +1979,183 @@ def manual_push():
         return jsonify(ok=True, **counts)
     except Exception as e:
         app.logger.exception("manual_push failed")
+        return jsonify(ok=False, error=str(e)), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.post("/api/rooms/freeze")
+def freeze_rooms_api():
+    """Freeze a room or entire hostel (edit_frozen = TRUE) before manual Google Sheets edits."""
+    body = request.get_json(silent=True) or {}
+    hostel = str(body.get("hostel") or "").strip()
+    room_no = body.get("room")
+    if not hostel:
+        return jsonify(ok=False, error="Hostel name is required."), 400
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        ensure_phase3_schema(cur)
+        lock_for_allotment(cur)
+        if room_no is not None and str(room_no).strip() != "":
+            cur.execute(
+                'UPDATE Rooms SET "edit_frozen" = TRUE, "config_version" = COALESCE("config_version", 1) + 1 '
+                'WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                (hostel, int(room_no)),
+            )
+        else:
+            cur.execute(
+                'UPDATE Rooms SET "edit_frozen" = TRUE, "config_version" = COALESCE("config_version", 1) + 1 '
+                'WHERE "Hostel Name" = %s',
+                (hostel,),
+            )
+        affected = cur.rowcount
+        sheets_sync._bump_sync_state(cur, "rooms_config")
+        bump_allotments_version(cur)
+        conn.commit()
+        return jsonify(ok=True, frozen=affected, hostel=hostel, room=room_no)
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return jsonify(ok=False, error=str(e)), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.post("/api/rooms/unfreeze")
+def unfreeze_rooms_api():
+    """Verify updated Google Sheets room config first, then unfreeze (edit_frozen = FALSE)."""
+    body = request.get_json(silent=True) or {}
+    hostel = str(body.get("hostel") or "").strip()
+    room_no = body.get("room")
+    if not hostel:
+        return jsonify(ok=False, error="Hostel name is required."), 400
+
+    # Never auto-unfreeze without verifying latest Google Sheets configuration when configured.
+    if sheets_sync.is_configured():
+        val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.0, total_timeout=2.0)
+        if not val_res.get("ok", False):
+            return jsonify(
+                ok=False,
+                retryable=True,
+                error=val_res.get("error") or "Cannot verify updated Sheet configuration before unfreezing.",
+            ), 503
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        ensure_phase3_schema(cur)
+        lock_for_allotment(cur)
+        if room_no is not None and str(room_no).strip() != "":
+            cur.execute(
+                'UPDATE Rooms SET "edit_frozen" = FALSE, "config_version" = COALESCE("config_version", 1) + 1 '
+                'WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                (hostel, int(room_no)),
+            )
+        else:
+            cur.execute(
+                'UPDATE Rooms SET "edit_frozen" = FALSE, "config_version" = COALESCE("config_version", 1) + 1 '
+                'WHERE "Hostel Name" = %s',
+                (hostel,),
+            )
+        affected = cur.rowcount
+        sheets_sync._bump_sync_state(cur, "rooms_config")
+        bump_allotments_version(cur)
+        conn.commit()
+        return jsonify(ok=True, unfrozen=affected, hostel=hostel, room=room_no)
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return jsonify(ok=False, error=str(e)), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.post("/api/webhooks/sheets-edit")
+def webhook_sheets_edit():
+    """Authenticated Google Apps Script onEdit webhook with replay protection."""
+    secret = os.environ.get("SHEETS_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        return jsonify(ok=False, error="Webhook secret is not configured."), 503
+
+    ts_raw = (request.headers.get("X-Webhook-Timestamp") or "").strip()
+    nonce = (request.headers.get("X-Webhook-Nonce") or "").strip()
+    sig = (request.headers.get("X-Webhook-Signature") or "").strip().lower()
+    raw_body = request.get_data(as_text=True) or ""
+
+    try:
+        ts_val = int(ts_raw)
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="Invalid webhook timestamp."), 401
+    now_sec = int(time.time())
+    if abs(now_sec - ts_val) > 60 or not nonce or not sig:
+        return jsonify(ok=False, error="Expired or incomplete webhook headers."), 401
+
+    expected = hmac.new(
+        secret.encode("utf-8"),
+        f"{ts_raw}.{nonce}.{raw_body}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest().lower()
+    if not hmac.compare_digest(expected, sig):
+        return jsonify(ok=False, error="Invalid webhook signature."), 401
+
+    body = request.get_json(silent=True) or {}
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        ensure_phase3_schema(cur)
+        ensure_sync_state_table(cur)
+        lock_for_allotment(cur)
+
+        # Persistent replay protection
+        cur.execute("SELECT 1 FROM public.webhook_nonces WHERE nonce = %s", (nonce,))
+        if cur.fetchone() is not None:
+            conn.rollback()
+            return jsonify(ok=False, error="Replayed webhook nonce."), 401
+        from datetime import datetime, timedelta, timezone
+        exp_str = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+        cur.execute(
+            "INSERT INTO public.webhook_nonces (nonce, expires_at) VALUES (%s, %s)",
+            (nonce, exp_str),
+        )
+
+        res = sheets_sync.apply_webhook_rows(
+            cur,
+            body.get("tab"),
+            body.get("headers") or [],
+            body.get("rows") or [],
+            edited_at_ms=body.get("edited_at_ms"),
+        )
+        conn.commit()
+        return jsonify(ok=True, **res)
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        app.logger.exception("webhook_sheets_edit failed")
         return jsonify(ok=False, error=str(e)), 500
     finally:
         if conn is not None:

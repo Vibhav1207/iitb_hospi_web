@@ -10,8 +10,10 @@ Required environment variables (sync is a no-op if not set):
 import json
 import logging
 import os
+import secrets
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import gspread
 from gspread.utils import rowcol_to_a1
@@ -59,6 +61,318 @@ _pending_pushes = 0
 _retry_lock = threading.Lock()
 _retry_queue = []  # list of dicts: {"kind": str, "payload": any, "attempts": int, "last_error": str}
 _retry_worker_running = False
+_outbox_table_ensured = False
+_outbox_worker_lock = threading.Lock()
+_outbox_worker_running = False
+_outbox_wakeup = threading.Event()
+_WORKER_ID = f"w_{os.getpid()}_{secrets.token_hex(3)}"
+
+
+def _is_postgres_conn(conn):
+    return hasattr(conn, "_conn") or "psycopg" in type(conn).__module__
+
+
+def ensure_outbox_table(cur):
+    """Create sheet_sync_outbox on demand (PostgreSQL & SQLite compatible)."""
+    global _outbox_table_ensured
+    if _outbox_table_ensured:
+        return
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS public.sheet_sync_outbox (
+            id SERIAL PRIMARY KEY,
+            job_key VARCHAR(120) NOT NULL,
+            kind VARCHAR(32) NOT NULL,
+            payload TEXT,
+            status VARCHAR(16) NOT NULL DEFAULT 'pending',
+            attempts INT NOT NULL DEFAULT 0,
+            next_run_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            locked_at TIMESTAMP,
+            worker_id VARCHAR(64),
+            claim_token VARCHAR(64),
+            last_error TEXT,
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+    _outbox_table_ensured = True
+
+
+class StaleOutboxClaimError(RuntimeError):
+    """Raised when an outbox worker's claim was superseded before writing to Sheets."""
+
+
+def _bump_sync_state(cur, key):
+    try:
+        cur.execute(
+            "UPDATE public.sync_state SET version = version + 1, updated_at = NOW() WHERE key = %s",
+            (key,),
+        )
+    except Exception:
+        pass
+
+
+def _get_sync_state(cur, key):
+    try:
+        cur.execute("SELECT version FROM public.sync_state WHERE key = %s", (key,))
+        row = cur.fetchone()
+        return int(row[0]) if row else 1
+    except Exception:
+        return 1
+
+
+def _verify_active_claim(get_conn, claim_ctx):
+    if not claim_ctx or get_conn is None:
+        return True
+    job_id, claim_token = claim_ctx
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT 1 FROM public.sheet_sync_outbox "
+            "WHERE id = %s AND claim_token = %s AND status = 'processing'",
+            (job_id, claim_token),
+        )
+        return cur.fetchone() is not None
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def enqueue_outbox(cur, kind, payload=None):
+    """Insert or coalesce a durable outbox job inside the caller's DB transaction."""
+    ensure_outbox_table(cur)
+    _bump_sync_state(cur, "outbox_seq")
+    job_key = kind
+    cur.execute(
+        "SELECT id, status, payload FROM public.sheet_sync_outbox "
+        "WHERE job_key = %s AND status IN ('pending', 'failed') "
+        "ORDER BY id DESC LIMIT 1",
+        (job_key,),
+    )
+    existing = cur.fetchone()
+    if existing:
+        ex_id, _, ex_payload = existing
+        if kind == "registrations" and payload:
+            prev_list = json.loads(ex_payload) if ex_payload else []
+            merged = list(dict.fromkeys((prev_list or []) + list(payload)))
+            cur.execute(
+                "UPDATE public.sheet_sync_outbox "
+                "SET payload = %s, status = 'pending', next_run_at = NOW(), updated_at = NOW() "
+                "WHERE id = %s",
+                (json.dumps(merged), ex_id),
+            )
+        else:
+            cur.execute(
+                "UPDATE public.sheet_sync_outbox "
+                "SET status = 'pending', next_run_at = NOW(), updated_at = NOW() "
+                "WHERE id = %s",
+                (ex_id,),
+            )
+        return ex_id
+
+    cur.execute(
+        "INSERT INTO public.sheet_sync_outbox (job_key, kind, payload, status) "
+        "VALUES (%s, %s, %s, 'pending')",
+        (job_key, kind, json.dumps(payload) if payload is not None else None),
+    )
+    return None
+
+
+def _claim_next_outbox_job(get_conn, ignore_backoff=False):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        ensure_outbox_table(cur)
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        stale_cutoff = (now_utc - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+        now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+        skip_locked = " FOR UPDATE SKIP LOCKED" if _is_postgres_conn(conn) else ""
+        failed_cond = "status = 'failed'" if ignore_backoff else "status = 'failed' AND next_run_at <= %s"
+        params = (stale_cutoff,) if ignore_backoff else (now_str, stale_cutoff)
+        cur.execute(
+            "SELECT id, kind, payload, attempts FROM public.sheet_sync_outbox "
+            f"WHERE (status = 'pending' OR ({failed_cond}) OR (status = 'processing' AND locked_at <= %s)) "
+            f"ORDER BY id ASC LIMIT 1{skip_locked}",
+            params,
+        )
+        row = cur.fetchone()
+        if not row:
+            conn.commit()
+            return None
+        job_id, kind, raw_payload, attempts = row
+        claim_token = secrets.token_hex(8)
+        cur.execute(
+            "UPDATE public.sheet_sync_outbox "
+            "SET status = 'processing', locked_at = %s, worker_id = %s, claim_token = %s, updated_at = %s "
+            "WHERE id = %s",
+            (now_str, _WORKER_ID, claim_token, now_str, job_id),
+        )
+        conn.commit()
+        return {
+            "id": job_id,
+            "kind": kind,
+            "payload": json.loads(raw_payload) if raw_payload else None,
+            "attempts": int(attempts or 0),
+            "claim_token": claim_token,
+        }
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _complete_outbox_job(get_conn, job_id, claim_token):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            "DELETE FROM public.sheet_sync_outbox WHERE id = %s AND claim_token = %s",
+            (job_id, claim_token),
+        )
+        if cur.rowcount > 0:
+            _bump_sync_state(cur, "outbox_seq")
+        conn.commit()
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _fail_outbox_job(get_conn, job_id, claim_token, attempts, err_msg):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        next_attempts = int(attempts or 0) + 1
+        delay = min(30, 2 ** min(next_attempts, 5))
+        next_run = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=delay)).strftime("%Y-%m-%d %H:%M:%S")
+        cur.execute(
+            "UPDATE public.sheet_sync_outbox "
+            "SET status = 'failed', attempts = %s, next_run_at = %s, last_error = %s, updated_at = NOW() "
+            "WHERE id = %s AND claim_token = %s",
+            (next_attempts, next_run, str(err_msg)[:500], job_id, claim_token),
+        )
+        conn.commit()
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _run_outbox_job(get_conn, job):
+    kind = job["kind"]
+    claim_ctx = (job["id"], job["claim_token"]) if job.get("id") and job.get("claim_token") else None
+    if kind == "allocations":
+        _push_allocations_sync(get_conn, claim_ctx=claim_ctx)
+    elif kind == "allotted_rooms":
+        _push_allotted_sync(get_conn, claim_ctx=claim_ctx)
+    elif kind == "registrations":
+        _push_registrations_sync(get_conn, job.get("payload") or [], claim_ctx=claim_ctx)
+
+
+def wake_outbox_worker(get_conn):
+    """Start the outbox worker if needed and wake it immediately."""
+    global _outbox_worker_running
+    if not is_configured():
+        return
+    with _outbox_worker_lock:
+        if _outbox_worker_running:
+            _outbox_wakeup.set()
+            return
+        _outbox_worker_running = True
+
+    def _worker():
+        global _outbox_worker_running
+        try:
+            while True:
+                _outbox_wakeup.clear()
+                if not is_configured():
+                    return
+                processed_any = False
+                while True:
+                    job = _claim_next_outbox_job(get_conn)
+                    if not job:
+                        break
+                    processed_any = True
+                    try:
+                        _begin_push()
+                        try:
+                            _run_outbox_job(get_conn, job)
+                        finally:
+                            _end_push()
+                        _complete_outbox_job(get_conn, job["id"], job["claim_token"])
+                    except StaleOutboxClaimError:
+                        log.warning("Aborted stale outbox claim %s (%s) before Sheet write", job["id"], job["kind"])
+                        break
+                    except Exception as exc:
+                        log.exception("Outbox job %s (%s) failed; scheduling retry", job["id"], job["kind"])
+                        _fail_outbox_job(get_conn, job["id"], job["claim_token"], job["attempts"], exc)
+                        break
+                if not processed_any:
+                    _outbox_wakeup.wait(2.0)
+                    if not _outbox_wakeup.is_set():
+                        if not _claim_check_pending(get_conn):
+                            return
+                else:
+                    _outbox_wakeup.wait(0.1)
+        finally:
+            with _outbox_worker_lock:
+                _outbox_worker_running = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _claim_check_pending(get_conn):
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        ensure_outbox_table(cur)
+        cur.execute("SELECT 1 FROM public.sheet_sync_outbox LIMIT 1")
+        return cur.fetchone() is not None
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _record_failed_push(kind, payload, err, get_conn=None):
@@ -290,19 +604,35 @@ def _start_retry_worker(get_conn):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def get_retry_status():
+def get_retry_status(get_conn=None):
+    jobs = []
     with _retry_lock:
-        return {
-            "pending": len(_retry_queue),
-            "jobs": [
-                {"kind": j["kind"], "attempts": j["attempts"], "last_error": j["last_error"]}
-                for j in _retry_queue
-            ],
-        }
+        jobs.extend(
+            {"kind": j["kind"], "attempts": j["attempts"], "last_error": j["last_error"]}
+            for j in _retry_queue
+        )
+    if get_conn is not None:
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            ensure_outbox_table(cur)
+            cur.execute("SELECT kind, attempts, last_error FROM public.sheet_sync_outbox ORDER BY id ASC")
+            for kind, attempts, last_error in cur.fetchall():
+                jobs.append({"kind": kind, "attempts": int(attempts or 0), "last_error": last_error or ""})
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return {"pending": len(jobs), "jobs": jobs}
 
 
 def flush_retries(get_conn):
-    """Synchronously replay any queued failed Google Sheets writes (used on recovery)."""
+    """Synchronously replay any queued failed Google Sheets writes and pending outbox jobs."""
     replayed = 0
     while True:
         with _retry_lock:
@@ -321,6 +651,17 @@ def flush_retries(get_conn):
         replayed += 1
     if replayed:
         _clear_persisted_retries(get_conn)
+    while True:
+        job = _claim_next_outbox_job(get_conn, ignore_backoff=True)
+        if not job:
+            break
+        try:
+            _run_outbox_job(get_conn, job)
+            _complete_outbox_job(get_conn, job["id"], job["claim_token"])
+            replayed += 1
+        except Exception as exc:
+            _fail_outbox_job(get_conn, job["id"], job["claim_token"], job["attempts"], exc)
+            raise
     return replayed
 
 
@@ -432,11 +773,32 @@ def _forced_room_tabs():
     return [t.strip() for t in os.environ.get("ROOM_SHEET_TABS", "").split(",") if t.strip()]
 
 
-def _rooms_worksheets(ss, all_ws=None):
+_room_tabs_cache_lock = threading.Lock()
+_room_tabs_cache_key = None
+_room_tabs_cache_titles = None
+_room_tabs_cache_ts = 0.0
+
+
+def _invalidate_room_tabs_cache():
+    global _room_tabs_cache_key, _room_tabs_cache_titles, _room_tabs_cache_ts
+    with _room_tabs_cache_lock:
+        _room_tabs_cache_key = None
+        _room_tabs_cache_titles = None
+        _room_tabs_cache_ts = 0.0
+
+
+def _rooms_worksheets(ss, all_ws=None, use_cache=False):
     """The tabs that hold room rows, using 1 batch_get for all row-1 headers."""
+    global _room_tabs_cache_key, _room_tabs_cache_titles, _room_tabs_cache_ts
     forced = _forced_room_tabs()
     if forced:
         return [_get_or_create_tab(ss, title, ROOM_HEADERS) for title in forced]
+
+    ss_key = getattr(ss, "id", id(ss))
+    if use_cache:
+        with _room_tabs_cache_lock:
+            if _room_tabs_cache_key == ss_key and _room_tabs_cache_titles and (time.monotonic() - _room_tabs_cache_ts) < 60.0:
+                return [ss.worksheet(t) for t in _room_tabs_cache_titles]
 
     worksheets = all_ws if all_ws is not None else ss.worksheets()
     if not worksheets:
@@ -452,12 +814,17 @@ def _rooms_worksheets(ss, all_ws=None):
         if _looks_like_rooms_tab(headers):
             found.append(ws)
     per_hostel = [ws for ws in found if str(ws.title).strip().lower() != "rooms"]
-    return per_hostel or found
+    result = per_hostel or found
+    with _room_tabs_cache_lock:
+        _room_tabs_cache_key = ss_key
+        _room_tabs_cache_titles = [str(ws.title).strip() for ws in result]
+        _room_tabs_cache_ts = time.monotonic()
+    return result
 
 
-def read_room_records(ss):
+def read_room_records(ss, use_cache=False):
     """Room rows from the single 'Rooms' tab OR one tab per hostel, in 1 batch_get."""
-    room_ws = _rooms_worksheets(ss)
+    room_ws = _rooms_worksheets(ss, use_cache=use_cache)
     if not room_ws:
         return []
     ranges = [f"'{ws.title}'!A:Z" for ws in room_ws]
@@ -621,7 +988,7 @@ def _sync_room_full_colors(ss, full_rooms):
         log.debug("Failed to update hostel tab full-room colors", exc_info=True)
 
 
-def _push_allocations_sync(get_conn):
+def _push_allocations_sync(get_conn, claim_ctx=None):
     conn = None
     full_rooms = set()
     try:
@@ -642,6 +1009,8 @@ def _push_allocations_sync(get_conn):
     lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=False)
     try:
         with _sheet_lock:
+            if not _verify_active_claim(get_conn, claim_ctx):
+                raise StaleOutboxClaimError("Allocations outbox claim expired or superseded")
             ss = _get_spreadsheet()
             ws = _get_or_create_tab(ss, ALLOC_TAB, ALLOC_HEADERS)
             ws.clear()
@@ -795,7 +1164,7 @@ _allotted_running = False
 _allotted_dirty = False
 
 
-def _push_allotted_sync(get_conn):
+def _push_allotted_sync(get_conn, claim_ctx=None):
     conn = None
     try:
         conn = get_conn()
@@ -810,6 +1179,8 @@ def _push_allotted_sync(get_conn):
     lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=False)
     try:
         with _sheet_lock:
+            if not _verify_active_claim(get_conn, claim_ctx):
+                raise StaleOutboxClaimError("Allotted Rooms outbox claim expired or superseded")
             ss = _get_spreadsheet()
             ws = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
             ws.clear()
@@ -869,7 +1240,7 @@ def push_allotted_rooms(get_conn):
     _run_push(_run)
 
 
-def _push_registrations_sync(get_conn, targets):
+def _push_registrations_sync(get_conn, targets, claim_ctx=None):
     conn = None
     try:
         conn = get_conn()
@@ -897,6 +1268,8 @@ def _push_registrations_sync(get_conn, targets):
         return
 
     with _sheet_lock:
+        if not _verify_active_claim(get_conn, claim_ctx):
+            raise StaleOutboxClaimError("Registrations outbox claim expired or superseded")
         ss = _get_spreadsheet()
         ws = _get_or_create_tab(ss, "Registrations", REG_HEADERS)
         all_vals = ws.get_all_values()
@@ -1042,93 +1415,243 @@ _last_rooms_pull_ts = 0.0
 _rooms_pull_lock = threading.Lock()
 
 
-def refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0):
-    """Fast Rooms-only Sheet -> DB pull before allotment so Bed/Cleaning/Lock edits apply immediately."""
+def _upsert_room_records_diff(cur, room_records, edited_at_ms=None):
+    """Upsert room rows into DB only when values actually changed; preserves edit_frozen."""
+    cur.execute(
+        'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
+        '"Lock Put", "Password", "Cleaning", COALESCE("edit_frozen", FALSE), "sheet_updated_at" '
+        'FROM Rooms'
+    )
+    existing = {}
+    for row in cur.fetchall():
+        key = (str(row[0]).strip(), _to_int(row[1], default=-1))
+        existing[key] = {
+            "type": row[2],
+            "cap": int(row[3]),
+            "bed": int(row[4]),
+            "lock_put": bool(row[5]),
+            "pwd": row[6],
+            "cleaning": bool(row[7]),
+            "frozen": bool(row[8]),
+            "sheet_updated_at": row[9],
+        }
+
+    edited_dt = None
+    if edited_at_ms:
+        edited_dt = datetime.fromtimestamp(float(edited_at_ms) / 1000.0, tz=timezone.utc).replace(tzinfo=None)
+
+    changed_params = []
+    skipped_older = 0
+    for rm in room_records:
+        hostel = str(rm.get("Hostel Name", "")).strip()
+        room_no = _to_int(rm.get("Room Number"), default=-1)
+        if not hostel or room_no < 0:
+            continue
+        prev = existing.get((hostel, room_no))
+        if edited_dt and prev and prev["sheet_updated_at"]:
+            try:
+                prev_dt = prev["sheet_updated_at"]
+                if not hasattr(prev_dt, "timestamp"):
+                    prev_dt = datetime.fromisoformat(str(prev_dt).replace("Z", ""))
+                if edited_dt < prev_dt:
+                    skipped_older += 1
+                    continue
+            except Exception:
+                pass
+        cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
+        cap = _to_int(cap_raw, default=1)
+        bed = _to_int(rm.get("Bed"), default=cap)
+        raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
+        if raw_type in ("girls", "girl", "female", "f"):
+            htype = "Girls"
+        elif raw_type in ("boys", "boy", "male", "m"):
+            htype = "Boys"
+        else:
+            htype = (prev["type"] if prev else None) or "Boys"
+        pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
+        cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
+        lock_put = _to_bool(rm.get("Lock Put"))
+        if prev and (
+            prev["type"] == htype
+            and prev["cap"] == cap
+            and prev["bed"] == bed
+            and prev["lock_put"] == lock_put
+            and prev["pwd"] == pwd
+            and prev["cleaning"] == cleaning
+        ):
+            continue
+        changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, edited_dt))
+
+    if changed_params:
+        if edited_dt:
+            cur.executemany(
+                'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
+                '"Bed", "Lock Put", "Password", "Cleaning", "sheet_updated_at", "config_version") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1) '
+                'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
+                '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
+                '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
+                '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning", '
+                '"sheet_updated_at" = EXCLUDED."sheet_updated_at", '
+                '"config_version" = COALESCE(Rooms."config_version", 1) + 1',
+                changed_params,
+            )
+        else:
+            cur.executemany(
+                'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
+                '"Bed", "Lock Put", "Password", "Cleaning", "config_version") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1) '
+                'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
+                '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
+                '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
+                '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning", '
+                '"config_version" = COALESCE(Rooms."config_version", 1) + 1',
+                [p[:-1] for p in changed_params],
+            )
+    return len(changed_params), skipped_older
+
+
+def validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5):
+    """Fail-closed pre-allotment room validation with bounded timeout and stale-snapshot guard."""
     global _last_rooms_pull_ts
     if not is_configured():
-        return {"synced": False, "reason": "Google Sheets not configured."}
+        return {"ok": True, "synced": False, "reason": "Google Sheets not configured."}
     now = time.monotonic()
     if max_age > 0 and ((now - _last_rooms_pull_ts) < max_age or (now - _last_pull_ts) < max_age):
-        return {"synced": False, "reason": "Rooms data is already fresh."}
-    deadline = time.monotonic() + wait_seconds
+        return {"ok": True, "synced": False, "reason": "Rooms data is already fresh."}
+
+    deadline = time.monotonic() + total_timeout
     with _push_cond:
         while _pending_pushes > 0:
             left = deadline - time.monotonic()
             if left <= 0:
-                return {"synced": False, "reason": "Sheet push in progress."}
+                return {"ok": False, "retryable": True, "error": "Sheet sync in progress; please retry."}
             _push_cond.wait(left)
+
     with _rooms_pull_lock:
         now = time.monotonic()
         if max_age > 0 and ((now - _last_rooms_pull_ts) < max_age or (now - _last_pull_ts) < max_age):
-            return {"synced": False, "reason": "Rooms data is already fresh."}
-        lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=True)
-        if lock_conn is False:
-            return {"synced": False, "reason": "Another worker is syncing Sheets."}
-        conn = None
-        try:
-            with _sheet_lock:
-                ss = _get_spreadsheet()
-                room_records = read_room_records(ss)
-            if not room_records:
-                return {"synced": True, "rooms": 0}
-            conn = get_conn()
-            cur = conn.cursor()
-            cur.execute('SELECT "Hostel Name", "Room Number", "Hostel Type" FROM Rooms')
-            existing_types = {
-                (str(h).strip(), _to_int(r, default=-1)): t
-                for h, r, t in cur.fetchall()
-            }
-            room_params = []
-            for rm in room_records:
-                hostel = str(rm.get("Hostel Name", "")).strip()
-                room_no = _to_int(rm.get("Room Number"), default=-1)
-                if not hostel or room_no < 0:
-                    continue
-                cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
-                cap = _to_int(cap_raw, default=1)
-                bed = _to_int(rm.get("Bed"), default=cap)
-                raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
-                if raw_type in ("girls", "girl", "female", "f"):
-                    htype = "Girls"
-                elif raw_type in ("boys", "boy", "male", "m"):
-                    htype = "Boys"
-                else:
-                    htype = existing_types.get((hostel, room_no)) or "Boys"
-                pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
-                cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
-                room_params.append((
-                    hostel, room_no, htype, cap, bed,
-                    _to_bool(rm.get("Lock Put")), pwd, cleaning,
-                ))
-            if room_params:
-                cur.executemany(
-                    'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
-                    '"Bed", "Lock Put", "Password", "Cleaning") '
-                    'VALUES (%s, %s, %s, %s, %s, %s, %s, %s) '
-                    'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
-                    '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
-                    '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
-                    '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning"',
-                    room_params,
-                )
-            conn.commit()
-            _last_rooms_pull_ts = time.monotonic()
-            return {"synced": True, "rooms": len(room_params)}
-        except Exception as e:
-            if conn is not None:
-                try:
+            return {"ok": True, "synced": False, "reason": "Rooms data is already fresh."}
+
+        last_err = None
+        for attempt in range(2):
+            if time.monotonic() >= deadline:
+                break
+            conn = None
+            try:
+                conn = get_conn()
+                cur = conn.cursor()
+                pre_ver = _get_sync_state(cur, "rooms_config")
+                conn.rollback()
+                conn.close()
+                conn = None
+
+                with _sheet_lock:
+                    ss = _get_spreadsheet()
+                    room_records = read_room_records(ss, use_cache=(attempt == 0))
+
+                conn = get_conn()
+                cur = conn.cursor()
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+                curr_ver = _get_sync_state(cur, "rooms_config")
+                if curr_ver != pre_ver:
                     conn.rollback()
-                except Exception:
-                    pass
-            log.warning("Fast rooms refresh failed (using DB state): %s", e)
-            return {"synced": False, "error": str(e)}
-        finally:
-            _release_dist_sheet_lock(lock_conn)
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                    last_err = "Concurrent room configuration update detected."
+                    continue
+
+                changed, _ = _upsert_room_records_diff(cur, room_records)
+                if changed > 0:
+                    _bump_sync_state(cur, "rooms_config")
+                    _bump_sync_state(cur, "allotments")
+                conn.commit()
+                _last_rooms_pull_ts = time.monotonic()
+                return {"ok": True, "synced": True, "changed": changed}
+            except Exception as e:
+                last_err = str(e)
+                _invalidate_room_tabs_cache()
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return {
+            "ok": False,
+            "retryable": True,
+            "error": f"Cannot verify live room status with Google Sheets ({last_err or 'timeout'}). Please retry.",
+        }
+
+
+def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
+    """Apply incremental Google Apps Script onEdit rows inside caller's hospi_allot transaction."""
+    clean_hdr = [str(h).strip() for h in (headers or [])]
+    vals = [clean_hdr] + [list(r) for r in (rows or [])]
+    recs = _rows_to_records(vals)
+    if not recs:
+        return {"kind": "noop", "changed": 0}
+
+    if _looks_like_rooms_tab(clean_hdr):
+        tname = str(tab_name or "").strip()
+        for rec in recs:
+            h = str(rec.get("Hostel Name") or rec.get("Hostel") or "").strip()
+            if not h and tname.lower() not in ("rooms", "room", "all rooms"):
+                rec["Hostel Name"] = tname
+        changed, skipped = _upsert_room_records_diff(cur, recs, edited_at_ms=edited_at_ms)
+        if changed > 0:
+            _bump_sync_state(cur, "rooms_config")
+            _bump_sync_state(cur, "allotments")
+        return {"kind": "rooms", "changed": changed, "skipped_older": skipped}
+
+    if str(tab_name or "").strip().lower() == "registrations":
+        changed = 0
+        for r in recs:
+            pid = str(r.get("Payment ID", "")).strip()
+            if not pid:
+                continue
+            m_cnt = _to_int(r.get("Total Males"))
+            f_cnt = _to_int(r.get("Total Females"))
+            if m_cnt < 0 or f_cnt < 0:
+                continue
+            cur.execute(
+                'INSERT INTO Registrations ("Payment ID", "Name", "Email", "Team Name", "Phone", '
+                '"Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) '
+                'ON CONFLICT ("Payment ID") DO UPDATE SET '
+                '"Name" = EXCLUDED."Name", "Email" = EXCLUDED."Email", "Team Name" = EXCLUDED."Team Name", '
+                '"Phone" = EXCLUDED."Phone", "Total Males" = EXCLUDED."Total Males", '
+                '"Total Females" = EXCLUDED."Total Females", "Ticket Type" = EXCLUDED."Ticket Type", '
+                '"Amount" = EXCLUDED."Amount", "Status" = EXCLUDED."Status", '
+                '"Registered At" = EXCLUDED."Registered At"',
+                (
+                    pid,
+                    str(r.get("Name", "")).strip() or pid,
+                    str(r.get("Email", "")).strip() or None,
+                    str(r.get("Team Name", "")).strip() or None,
+                    str(r.get("Phone", "")).strip() or None,
+                    m_cnt, f_cnt,
+                    str(r.get("Ticket Type", "")).strip() or None,
+                    _to_float(r.get("Amount")),
+                    str(r.get("Status", "")).strip() or None,
+                    str(r.get("Registered At", "")).strip() or None,
+                    str(r.get("QR Generated", "")).strip() or None,
+                ),
+            )
+            changed += 1
+        if changed > 0:
+            _bump_sync_state(cur, "allotments")
+        return {"kind": "registrations", "changed": changed}
+
+    return {"kind": "ignored", "changed": 0}
+
+
+def refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0):
+    """Backward-compatible wrapper around validate_rooms_from_sheet."""
+    return validate_rooms_from_sheet(get_conn, max_age=max_age, total_timeout=wait_seconds)
 
 
 def sync_all_to_sheet(conn):
@@ -1223,6 +1746,10 @@ def sync_all_from_sheet(conn, include_allocations=True):
     if not is_configured():
         raise RuntimeError("Google Sheets env vars (GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_JSON) are not set.")
 
+    cur_pre = conn.cursor()
+    pre_outbox_seq = _get_sync_state(cur_pre, "outbox_seq")
+    conn.rollback()
+
     with _sheet_lock:
         ss = _get_spreadsheet()
         all_ws = ss.worksheets()
@@ -1307,13 +1834,47 @@ def sync_all_from_sheet(conn, include_allocations=True):
                 reg_params,
             )
 
-        # Second pass: apply Merged Into
-        cur.execute('UPDATE Registrations SET "Merged Into" = NULL')
-        if merges:
-            cur.executemany(
-                'UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s',
-                merges,
+        # Protect DB Registrations ("Merged Into" / "QR Generated") & Allocations when outbox jobs are pending
+        pending_alloc_outbox = False
+        protected_reg_pids = set()
+        try:
+            ensure_outbox_table(cur)
+            cur.execute(
+                "SELECT kind, payload FROM public.sheet_sync_outbox "
+                "WHERE status IN ('pending', 'processing', 'failed')"
             )
+            for ob_kind, ob_payload in cur.fetchall():
+                if ob_kind in ("allocations", "allotted_rooms"):
+                    pending_alloc_outbox = True
+                elif ob_kind == "registrations" and ob_payload:
+                    for p in (json.loads(ob_payload) or []):
+                        protected_reg_pids.add(str(p).strip())
+        except Exception:
+            pass
+
+        # Abort stale allocation/merge reconciliation if outbox changed while reading Sheets
+        curr_outbox_seq = _get_sync_state(cur, "outbox_seq")
+        outbox_changed_mid_pull = (curr_outbox_seq != pre_outbox_seq)
+
+        # Second pass: apply Merged Into (skip rows with pending registrations outbox updates)
+        if outbox_changed_mid_pull:
+            pass
+        elif not protected_reg_pids and not pending_alloc_outbox:
+            cur.execute('UPDATE Registrations SET "Merged Into" = NULL')
+            if merges:
+                cur.executemany(
+                    'UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s',
+                    merges,
+                )
+        elif not pending_alloc_outbox:
+            merge_targets = {pid for _, pid in merges}
+            cur.execute('SELECT "Payment ID" FROM Registrations WHERE "Merged Into" IS NOT NULL')
+            for (pid_row,) in cur.fetchall():
+                if pid_row not in protected_reg_pids and pid_row not in merge_targets:
+                    cur.execute('UPDATE Registrations SET "Merged Into" = NULL WHERE "Payment ID" = %s', (pid_row,))
+            for leader_p, mem_p in merges:
+                if mem_p not in protected_reg_pids:
+                    cur.execute('UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s', (leader_p, mem_p))
 
         # 2. Upsert Rooms
         # A per-hostel tab may leave out Hostel Type / Capacity; keep the type already
@@ -1366,15 +1927,16 @@ def sync_all_from_sheet(conn, include_allocations=True):
             ]
             if stale_rooms:
                 cur.executemany(
-                    'DELETE FROM Rooms r WHERE r."Hostel Name" = %s AND r."Room Number" = %s '
+                    'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
                     'AND NOT EXISTS (SELECT 1 FROM Allocations a '
-                    'WHERE a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number")',
+                    'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
                     stale_rooms,
                 )
 
-        # 3. Upsert Allocations (only on explicit/forced Pull Sheet -> DB)
+        # 3. Upsert Allocations (skip if outbox has pending DB -> Sheet updates or changed mid-pull)
         alloc_count = 0
-        if include_allocations:
+        stale_allocs = []
+        if include_allocations and not pending_alloc_outbox and not outbox_changed_mid_pull:
             cur.execute('SELECT "Payment ID" FROM Registrations')
             valid_pids = {r[0] for r in cur.fetchall()}
             cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
@@ -1453,12 +2015,15 @@ def sync_all_from_sheet(conn, include_allocations=True):
                 )
             if room_params and stale_rooms:
                 cur.executemany(
-                    'DELETE FROM Rooms r WHERE r."Hostel Name" = %s AND r."Room Number" = %s '
+                    'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
                     'AND NOT EXISTS (SELECT 1 FROM Allocations a '
-                    'WHERE a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number")',
+                    'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
                     stale_rooms,
                 )
 
+    # Only bump allotments ETag when actual allocations/merges/stale changes occurred
+    if alloc_count > 0 or stale_allocs or (not outbox_changed_mid_pull and merges):
+        _bump_sync_state(cur, "allotments")
     conn.commit()
     return {
         "registrations": reg_count,

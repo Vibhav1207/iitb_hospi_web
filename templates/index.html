@@ -373,14 +373,32 @@
       } catch (e) {}
     }
 
+    let allotmentsEtag = "";
+    let lastLogsRenderKey = "";
+
+    async function fetchAllotmentsConditional() {
+      const headers = {};
+      if (allotmentsEtag) headers["If-None-Match"] = allotmentsEtag;
+      const res = await fetch("/api/allotments", { headers });
+      if (res.status === 401) { window.location.href = "/desk/login"; throw new Error("Unauthorized"); }
+      if (res.status === 304) return { notModified: true };
+      const etag = res.headers.get("ETag");
+      if (etag) allotmentsEtag = etag;
+      const text = await res.text();
+      try {
+        return JSON.parse(text);
+      } catch (e) {
+        return { ok: false, error: `Server answered HTTP ${res.status} with non-JSON reply.` };
+      }
+    }
+
     setInterval(() => {
       if (document.hidden) return;
       loadStats();
       const logsVisible = document.getElementById("logsView").style.display !== "none";
       const modalOpen = document.getElementById("editModal").classList.contains("open");
       if (logsVisible && !modalOpen) {
-        fetch("/api/allotments")
-          .then(r => r.ok ? r.json() : null)
+        fetchAllotmentsConditional()
           .then(d => {
             if (d && d.ok) {
               allotmentsCache = d.allotments || [];
@@ -545,7 +563,8 @@
       const box = document.getElementById("logsBody");
       if (!allotmentsCache.length) box.innerHTML = '<span class="muted">Loading allotted groups…</span>';
       try {
-        const d = await fetchJson("/api/allotments");
+        const d = await fetchAllotmentsConditional();
+        if (d.notModified) return;
         if (!d.ok) {
           box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load logs.")}</div>`;
           return;
@@ -940,7 +959,7 @@
       const box = document.getElementById("roomsDirBody");
       if (!silent) box.innerHTML = '<span class="muted">Loading rooms…</span>';
       try {
-        const d = await fetchJson("/api/rooms/available?include_unready=1");
+        const d = await fetchJson("/api/rooms/available?include_unready=1&with_occupants=0");
         if (!d.ok) {
           if (!silent) box.innerHTML = `<div class="banner err">${esc(d.error || "Failed to load rooms.")}</div>`;
           return;
