@@ -1459,6 +1459,141 @@ class TestTechfestHospitality(unittest.TestCase):
         finally:
             os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
 
+    def test_new_hostel_discovery_and_fill_order(self):
+        import hashlib, hmac, json as _json
+        self._seed_room("Hostel 16A", 101, "Boys", 3)
+        self._seed_room("Hostel 15A", 101, "Boys", 3)
+        self._seed_room("Hostel 16C", 101, "Girls", 3)
+        self._seed_reg("pay_disc_1", "Disc1", "d1@t.org", 2, 0)
+
+        # Manually configure Fill Order (must be preserved, never rearranged or reset)
+        with self.client.session_transaction() as sess:
+            sess["desk_auth"] = True
+        r_save = self.client.post("/api/settings/fill-order", json={
+            "fill_order": {"Boys": ["Hostel 15A", "Hostel 16A"], "Girls": ["Hostel 16C"]},
+            "only_ready_rooms": True,
+        })
+        self.assertEqual(r_save.status_code, 200)
+
+        HDR = ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning", "Editing", "Sync Status"]
+        fake_ss = FakeSpreadsheet({
+            "Hostel 16A": FakeWorksheet("Hostel 16A", [HDR, ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "pw", "TRUE", "FALSE", "Synced"]]),
+            "Hostel 15A": FakeWorksheet("Hostel 15A", [HDR, ["Hostel 15A", "101", "Boys", "3", "3", "TRUE", "pw", "TRUE", "FALSE", "Synced"]]),
+            "Hostel 16C": FakeWorksheet("Hostel 16C", [HDR, ["Hostel 16C", "101", "Girls", "3", "3", "TRUE", "pw", "TRUE", "FALSE", "Synced"]]),
+            # New Boys hostel (Hostel 17), new Girls hostel (Hostel 18G), multiple new Boys (Hostel 19, Hostel 20)
+            "Hostel 17": FakeWorksheet("Hostel 17", [HDR, ["Hostel 17", "201", "Boys", "3", "3", "TRUE", "p17", "TRUE", "FALSE", "Synced"]]),
+            "Hostel 18G": FakeWorksheet("Hostel 18G", [HDR, ["Hostel 18G", "301", "Girls", "2", "2", "TRUE", "p18", "TRUE", "FALSE", "Synced"]]),
+            "Hostel 20": FakeWorksheet("Hostel 20", [HDR, ["Hostel 20", "101", "Boys", "3", "3", "TRUE", "p20", "TRUE", "FALSE", "Synced"]]),
+            "Hostel 19": FakeWorksheet("Hostel 19", [HDR, ["Hostel 19", "101", "Boys", "3", "3", "TRUE", "p19", "TRUE", "FALSE", "Synced"]]),
+            # Incomplete / invalid hostel tab & non-hostel tab -> must be ignored
+            "Hostel Incomplete": FakeWorksheet("Hostel Incomplete", [HDR, ["Hostel Incomplete", "101", "", "0", "0", "TRUE", "pw", "TRUE", "FALSE", ""]]),
+            "Status": FakeWorksheet("Status", [["Key", "Value"], ["OK", "1"]]),
+            "Registrations": FakeWorksheet("Registrations", [sheets_sync.REG_HEADERS]),
+            "Allotments": FakeWorksheet("Allotments", [sheets_sync.ALLOC_HEADERS]),
+            "Allotted Rooms": FakeWorksheet("Allotted Rooms", [sheets_sync.ALLOTTED_HEADERS]),
+        })
+
+        sheets_sync.is_configured = lambda: True
+        orig_get_ss = sheets_sync._get_spreadsheet
+        sheets_sync._get_spreadsheet = lambda: fake_ss
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "disc_sec"
+        try:
+            # Trigger discover_tabs webhook (as onSheetChange INSERT_GRID sends)
+            payload = _json.dumps({"action": "discover_tabs", "edited_at_ms": int(time.time() * 1000)})
+            ts = str(int(time.time()))
+            sig = hmac.new(b"disc_sec", f"{ts}.dn1.{payload}".encode(), hashlib.sha256).hexdigest()
+            r_wh = self.client.post(
+                "/api/webhooks/sheets-edit",
+                data=payload,
+                content_type="application/json",
+                headers={"X-Webhook-Timestamp": ts, "X-Webhook-Nonce": "dn1", "X-Webhook-Signature": sig},
+            )
+            self.assertEqual(r_wh.status_code, 200)
+            d_wh = r_wh.get_json()
+            self.assertTrue(d_wh["ok"])
+
+            # Verify Fill Order: existing manual order preserved, new Boys & Girls appended deterministically, invalid ignored
+            r_fo = self.client.get("/api/settings/fill-order").get_json()
+            self.assertEqual(r_fo["fill_order"]["Boys"], ["Hostel 15A", "Hostel 16A", "Hostel 17", "Hostel 19", "Hostel 20"])
+            self.assertEqual(r_fo["fill_order"]["Girls"], ["Hostel 16C", "Hostel 18G"])
+            self.assertNotIn("Hostel Incomplete", r_fo["known_hostels"]["Boys"])
+            self.assertNotIn("Status", r_fo["known_hostels"]["Boys"])
+
+            # Repeat discovery -> no duplicates!
+            sheets_sync.discover_new_hostels_from_sheet(web_app.get_conn, force=True)
+            r_fo2 = self.client.get("/api/settings/fill-order").get_json()
+            self.assertEqual(r_fo2["fill_order"]["Boys"], ["Hostel 15A", "Hostel 16A", "Hostel 17", "Hostel 19", "Hostel 20"])
+
+            # Add new room to existing hostel worksheet & temporarily remove Hostel 19 tab -> Hostel 19 rooms & Fill Order preserved!
+            fake_ss._tabs["Hostel 17"].rows.append(["Hostel 17", "202", "Boys", "2", "2", "TRUE", "p17b", "TRUE", "FALSE", "Synced"])
+            del fake_ss._tabs["Hostel 19"]
+            pull_res = sheets_sync.pull_sheet_to_db(web_app.get_conn, force=True)
+            self.assertTrue(pull_res["synced"])
+            sq = sqlite3.connect(self.db_path)
+            cnt_17 = sq.execute('SELECT COUNT(*) FROM Rooms WHERE "Hostel Name"=?', ("Hostel 17",)).fetchone()[0]
+            cnt_19 = sq.execute('SELECT COUNT(*) FROM Rooms WHERE "Hostel Name"=?', ("Hostel 19",)).fetchone()[0]
+            sq.close()
+            self.assertEqual(cnt_17, 2)
+            self.assertEqual(cnt_19, 1)
+
+            # Concurrent discovery + active allotment + manual fill-order update
+            errs = []
+            def run_allot():
+                c = web_app.app.test_client()
+                with c.session_transaction() as s: s["desk_auth"] = True
+                res = c.post("/api/app/allot", json={"leader_payment_id": "pay_disc_1"})
+                if res.status_code != 200: errs.append(("allot", res.status_code))
+            def run_disc():
+                res = sheets_sync.discover_new_hostels_from_sheet(web_app.get_conn, force=True)
+                if not res.get("ok"): errs.append(("disc", res))
+            def run_fo():
+                c = web_app.app.test_client()
+                with c.session_transaction() as s: s["desk_auth"] = True
+                res = c.post("/api/settings/fill-order", json={"fill_order": {"Boys": ["Hostel 15A", "Hostel 16A", "Hostel 17", "Hostel 19", "Hostel 20"], "Girls": ["Hostel 16C", "Hostel 18G"]}, "only_ready_rooms": True})
+                if res.status_code != 200: errs.append(("fo", res.status_code))
+            th = [threading.Thread(target=run_allot), threading.Thread(target=run_disc), threading.Thread(target=run_fo)]
+            for t in th: t.start()
+            for t in th: t.join()
+            self.assertEqual(errs, [])
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_hostels_summary_remaining_beds(self):
+        # Hostel 15A: 1 empty room (3 beds) + 1 partial room (3 beds cap, 1 used = 2 free) => Rooms Left=2, Beds Left=5
+        self._seed_room("Hostel 15A", 101, "Boys", 3, cleaning=1, lock_put=1, pwd="p1")
+        self._seed_room("Hostel 15A", 102, "Boys", 3, cleaning=1, lock_put=1, pwd="p2")
+        # Hostel 16A: 1 frozen, 1 uncleaned, 1 unlocked, 1 Bed<Capacity mismatch => Rooms Left=0, Beds Left=0
+        self._seed_room("Hostel 16A", 201, "Boys", 3, cleaning=1, lock_put=1, pwd="p3")
+        self._seed_room("Hostel 16A", 202, "Boys", 3, cleaning=0, lock_put=1, pwd="p4")
+        self._seed_room("Hostel 16A", 203, "Boys", 3, cleaning=1, lock_put=0, pwd="p5")
+        self._seed_room("Hostel 16A", 204, "Boys", 3, cleaning=1, lock_put=1, pwd="p6")
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET "edit_frozen"=1 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 201))
+        sq.execute('UPDATE Rooms SET "Bed"=2 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 204))
+        sq.commit(); sq.close()
+
+        # Allot 1 bed into Hostel 15A
+        self._seed_reg("pay_sum_1", "Sum1", "s1@t.org", 1, 0)
+        with self.client.session_transaction() as sess:
+            sess["desk_auth"] = True
+        self.assertEqual(self.client.post("/api/app/allot", json={"leader_payment_id": "pay_sum_1"}).status_code, 200)
+
+        sum1 = self.client.get("/api/hostels/summary").get_json()["hostels"]["Boys"]
+        by_h = {h["hostel"]: h for h in sum1}
+        self.assertEqual(by_h["Hostel 15A"]["rooms_with_free"], 2)
+        self.assertEqual(by_h["Hostel 15A"]["free_beds"], 5)
+        self.assertEqual(by_h["Hostel 16A"]["rooms_with_free"], 0)
+        self.assertEqual(by_h["Hostel 16A"]["free_beds"], 0)
+
+        # Room change from 15A -> reset -> counts update back to 2 rooms, 6 beds
+        r_rst = self.client.post("/api/reset", json={"confirm": "RESET"})
+        self.assertEqual(r_rst.status_code, 200)
+        sum2 = self.client.get("/api/hostels/summary").get_json()["hostels"]["Boys"]
+        by_h2 = {h["hostel"]: h for h in sum2}
+        self.assertEqual(by_h2["Hostel 15A"]["rooms_with_free"], 2)
+        self.assertEqual(by_h2["Hostel 15A"]["free_beds"], 6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -83,10 +83,18 @@ class StaleOutboxClaimError(RuntimeError):
 
 
 def _bump_sync_state(cur, key):
+    _bump_sync_states(cur, key)
+
+
+def _bump_sync_states(cur, *keys):
+    clean = [str(k).strip() for k in keys if str(k).strip()]
+    if not clean:
+        return
     try:
+        ph = ", ".join(["%s"] * len(clean))
         cur.execute(
-            "UPDATE public.sync_state SET version = version + 1, updated_at = NOW() WHERE key = %s",
-            (key,),
+            f"UPDATE public.sync_state SET version = version + 1, updated_at = NOW() WHERE key IN ({ph})",
+            tuple(clean),
         )
     except Exception:
         pass
@@ -127,42 +135,73 @@ def _verify_active_claim(get_conn, claim_ctx):
 
 def enqueue_outbox(cur, kind, payload=None):
     """Insert or coalesce a durable outbox job inside the caller's DB transaction."""
+    return enqueue_outbox_batch(cur, [(kind, payload)])
+
+
+def enqueue_outbox_batch(cur, jobs):
+    """Insert or coalesce multiple durable outbox jobs in minimal round trips inside caller's tx."""
+    clean_jobs = [(str(k).strip(), p) for k, p in (jobs or []) if str(k).strip()]
+    if not clean_jobs:
+        return None
     ensure_outbox_table(cur)
     _bump_sync_state(cur, "outbox_seq")
-    job_key = kind
+    job_keys = list(dict.fromkeys(k for k, _ in clean_jobs))
+    ph = ", ".join(["%s"] * len(job_keys))
     cur.execute(
-        "SELECT id, status, payload FROM public.sheet_sync_outbox "
-        "WHERE job_key = %s AND status IN ('pending', 'failed') "
-        "ORDER BY id DESC LIMIT 1",
-        (job_key,),
+        f"SELECT id, job_key, status, payload FROM public.sheet_sync_outbox "
+        f"WHERE job_key IN ({ph}) AND status IN ('pending', 'failed') "
+        f"ORDER BY id DESC",
+        tuple(job_keys),
     )
-    existing = cur.fetchone()
-    if existing:
-        ex_id, _, ex_payload = existing
-        if kind == "registrations" and payload:
-            prev_list = json.loads(ex_payload) if ex_payload else []
-            merged = list(dict.fromkeys((prev_list or []) + list(payload)))
-            cur.execute(
-                "UPDATE public.sheet_sync_outbox "
-                "SET payload = %s, status = 'pending', next_run_at = NOW(), updated_at = NOW() "
-                "WHERE id = %s",
-                (json.dumps(merged), ex_id),
-            )
-        else:
-            cur.execute(
-                "UPDATE public.sheet_sync_outbox "
-                "SET status = 'pending', next_run_at = NOW(), updated_at = NOW() "
-                "WHERE id = %s",
-                (ex_id,),
-            )
-        return ex_id
+    existing_by_key = {}
+    for ex_id, jk, _, ex_payload in cur.fetchall():
+        if jk not in existing_by_key:
+            existing_by_key[jk] = (ex_id, ex_payload)
 
-    cur.execute(
-        "INSERT INTO public.sheet_sync_outbox (job_key, kind, payload, status) "
-        "VALUES (%s, %s, %s, 'pending')",
-        (job_key, kind, json.dumps(payload) if payload is not None else None),
-    )
-    return None
+    last_id = None
+    reg_updates = []
+    simple_update_ids = []
+    inserts = []
+    for kind, payload in clean_jobs:
+        ex = existing_by_key.get(kind)
+        if ex:
+            ex_id, ex_payload = ex
+            last_id = ex_id
+            if kind == "registrations" and payload:
+                prev_list = json.loads(ex_payload) if ex_payload else []
+                merged = list(dict.fromkeys((prev_list or []) + list(payload)))
+                merged_json = json.dumps(merged)
+                existing_by_key[kind] = (ex_id, merged_json)
+                reg_updates.append((merged_json, ex_id))
+            else:
+                simple_update_ids.append(ex_id)
+        else:
+            p_json = json.dumps(payload) if payload is not None else None
+            inserts.append((kind, kind, p_json))
+
+    if reg_updates:
+        cur.executemany(
+            "UPDATE public.sheet_sync_outbox "
+            "SET payload = %s, status = 'pending', next_run_at = NOW(), updated_at = NOW() "
+            "WHERE id = %s",
+            reg_updates,
+        )
+    if simple_update_ids:
+        uniq_ids = list(dict.fromkeys(simple_update_ids))
+        id_ph = ", ".join(["%s"] * len(uniq_ids))
+        cur.execute(
+            f"UPDATE public.sheet_sync_outbox "
+            f"SET status = 'pending', next_run_at = NOW(), updated_at = NOW() "
+            f"WHERE id IN ({id_ph})",
+            tuple(uniq_ids),
+        )
+    if inserts:
+        cur.executemany(
+            "INSERT INTO public.sheet_sync_outbox (job_key, kind, payload, status) "
+            "VALUES (%s, %s, %s, 'pending')",
+            inserts,
+        )
+    return last_id
 
 
 def _is_deadlock_error(exc):
@@ -1433,14 +1472,76 @@ def _get_editing_flag(rec):
     return None
 
 
+DEFAULT_FILL_ORDER = {
+    "Boys": ["Hostel 16A", "Hostel 15A", "Hostel 4"],
+    "Girls": ["Hostel 16C", "H10"],
+}
+
+
+def append_new_hostels_to_fill_order(cur, hostel_types):
+    """Append newly discovered (hostel, type) pairs to app_settings fill_order without altering existing entries."""
+    if not hostel_types:
+        return []
+    cur.execute("SELECT value FROM public.app_settings WHERE key = 'fill_order'")
+    row = cur.fetchone()
+    fill_order = {
+        "Boys": list(DEFAULT_FILL_ORDER["Boys"]),
+        "Girls": list(DEFAULT_FILL_ORDER["Girls"]),
+    }
+    if row and row[0]:
+        try:
+            parsed = json.loads(row[0])
+            if isinstance(parsed, dict):
+                for g in ("Boys", "Girls"):
+                    if isinstance(parsed.get(g), list):
+                        fill_order[g] = [str(h).strip() for h in parsed[g] if str(h).strip()]
+        except Exception:
+            pass
+
+    seen = {
+        "Boys": set(fill_order["Boys"]),
+        "Girls": set(fill_order["Girls"]),
+    }
+    added = []
+    for hname, htype in sorted(set((str(h).strip(), str(t).strip()) for h, t in hostel_types if h and t in ("Boys", "Girls"))):
+        if hname not in seen[htype]:
+            fill_order[htype].append(hname)
+            seen[htype].add(hname)
+            added.append((hname, htype))
+
+    if added:
+        cur.execute(
+            "INSERT INTO public.app_settings (key, value, updated_at) "
+            "VALUES ('fill_order', %s, NOW()) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+            (json.dumps(fill_order),),
+        )
+    return added
+
+
 def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_details=False):
     """Upsert room rows into DB only when values actually changed; handles Editing Mode safely."""
     t0 = time.perf_counter()
-    cur.execute(
-        'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
-        '"Lock Put", "Password", "Cleaning", COALESCE("edit_frozen", FALSE), "sheet_updated_at" '
-        'FROM Rooms'
-    )
+    hostels_in_batch = sorted({
+        str(rm.get("Hostel Name", "")).strip()
+        for rm in (room_records or [])
+        if str(rm.get("Hostel Name", "")).strip()
+    })
+    scoped = 0 < len(room_records or []) <= 25 and len(hostels_in_batch) > 0
+    if scoped:
+        ph = ", ".join(["%s"] * len(hostels_in_batch))
+        cur.execute(
+            'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
+            '"Lock Put", "Password", "Cleaning", COALESCE("edit_frozen", FALSE), "sheet_updated_at" '
+            f'FROM Rooms WHERE "Hostel Name" IN ({ph})',
+            tuple(hostels_in_batch),
+        )
+    else:
+        cur.execute(
+            'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
+            '"Lock Put", "Password", "Cleaning", COALESCE("edit_frozen", FALSE), "sheet_updated_at" '
+            'FROM Rooms'
+        )
     existing = {}
     for row in cur.fetchall():
         key = (str(row[0]).strip(), _to_int(row[1], default=-1))
@@ -1456,15 +1557,25 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         }
     t_rooms = time.perf_counter()
 
-    cur.execute(
-        'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
-        'FROM Allocations'
-    )
+    need_alloc_check = any(_get_editing_flag(rm) is False for rm in (room_records or []))
     occupied = {}
-    for row in cur.fetchall():
-        key = (str(row[0]).strip(), _to_int(row[1], default=-1))
-        cnt = sum(1 for m in row[2:] if m and str(m).strip())
-        occupied[key] = occupied.get(key, 0) + cnt
+    if need_alloc_check:
+        if scoped:
+            ph = ", ".join(["%s"] * len(hostels_in_batch))
+            cur.execute(
+                'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
+                f'FROM Allocations WHERE "Hostel Name" IN ({ph})',
+                tuple(hostels_in_batch),
+            )
+        else:
+            cur.execute(
+                'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
+                'FROM Allocations'
+            )
+        for row in cur.fetchall():
+            key = (str(row[0]).strip(), _to_int(row[1], default=-1))
+            cnt = sum(1 for m in row[2:] if m and str(m).strip())
+            occupied[key] = occupied.get(key, 0) + cnt
     t_allocs = time.perf_counter()
 
     edited_dt = None
@@ -1573,6 +1684,12 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
                 errors.append({"hostel": hostel, "room": room_no, "error": err_msg})
                 continue
 
+        if prev is None and (
+            cap_parsed < 1
+            or raw_type not in ("boys", "boy", "male", "m", "girls", "girl", "female", "f")
+        ):
+            continue
+
         cap = cap_parsed if cap_parsed >= 1 else 1
         bed = bed_parsed if bed_parsed >= 0 else cap
         pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
@@ -1618,6 +1735,8 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
             )
 
     if changed_params:
+        discovered_pairs = {(p[0], p[2]) for p in changed_params if p[0] and p[2] in ("Boys", "Girls")}
+        append_new_hostels_to_fill_order(cur, discovered_pairs)
         if edited_dt:
             cur.executemany(
                 'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
@@ -1726,8 +1845,7 @@ def validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5):
 
                     changed, _ = _upsert_room_records_diff(cur, room_records)
                     if changed > 0:
-                        _bump_sync_state(cur, "rooms_config")
-                        _bump_sync_state(cur, "allotments")
+                        _bump_sync_states(cur, "rooms_config", "allotments")
                     conn.commit()
                     t_commit = time.perf_counter()
                     log.info(
@@ -1766,6 +1884,84 @@ def validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5):
             _rooms_val_cond.notify_all()
 
 
+_discovery_lock = threading.Lock()
+_last_discovery_ts = 0.0
+
+
+def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0):
+    """Discover newly added/populated hostel tabs without blocking callers unless force=True."""
+    global _last_discovery_ts
+    if not is_configured():
+        return {"ok": True, "discovered": []}
+    now = time.monotonic()
+    if not force and ((now - _last_discovery_ts) < min_interval or _discovery_lock.locked()):
+        return {"ok": True, "discovered": [], "skipped": "recent"}
+
+    def _run():
+        global _last_discovery_ts, _last_rooms_pull_ts
+        with _discovery_lock:
+            t0 = time.perf_counter()
+            if not force and (time.monotonic() - _last_discovery_ts) < min_interval:
+                return {"ok": True, "discovered": [], "skipped": "recent"}
+            conn = None
+            try:
+                _invalidate_room_tabs_cache()
+                ss = _get_spreadsheet()
+                room_records = read_room_records(ss, use_cache=False)
+                if not room_records:
+                    _last_discovery_ts = time.monotonic()
+                    return {"ok": True, "discovered": []}
+
+                conn = get_conn()
+                cur = conn.cursor()
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+                cur.execute('SELECT DISTINCT "Hostel Name" FROM Rooms')
+                before_hostels = {str(r[0]).strip() for r in cur.fetchall() if r[0]}
+                changed, _ = _upsert_room_records_diff(cur, room_records)
+                valid_pairs = {
+                    (
+                        str(rm.get("Hostel Name", "")).strip(),
+                        "Girls" if str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower() in ("girls", "girl", "female", "f")
+                        else ("Boys" if str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower() in ("boys", "boy", "male", "m") else ""),
+                    )
+                    for rm in room_records
+                    if _to_int(rm.get("Room Number"), default=-1) >= 0
+                    and _to_int(str(rm.get("Capacity") or rm.get("Beds") or "").strip(), default=-1) >= 1
+                }
+                valid_pairs = {(h, t) for h, t in valid_pairs if h and t in ("Boys", "Girls")}
+                added_order = append_new_hostels_to_fill_order(cur, valid_pairs)
+                if changed > 0 or added_order:
+                    _bump_sync_states(cur, "rooms_config", "allotments")
+                conn.commit()
+                _last_discovery_ts = time.monotonic()
+                _last_rooms_pull_ts = _last_discovery_ts
+                cur_after = sorted({h for h, _ in valid_pairs if h not in before_hostels} | {h for h, _ in added_order})
+                log.info(
+                    "TIMING_SYNC op=discover_hostels discovered=%s changed=%d total_ms=%.2f",
+                    cur_after, changed, (time.perf_counter() - t0) * 1000,
+                )
+                return {"ok": True, "discovered": cur_after, "changed": changed}
+            except Exception as exc:
+                log.exception("Hostel worksheet discovery failed")
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                return {"ok": False, "error": str(exc)}
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    if force:
+        return _run()
+    threading.Thread(target=_run, daemon=True).start()
+    return {"ok": True, "started": True}
+
+
 def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
     """Apply incremental Google Apps Script onEdit rows inside caller's hospi_allot transaction."""
     clean_hdr = [str(h).strip() for h in (headers or [])]
@@ -1784,8 +1980,8 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
             cur, recs, edited_at_ms=edited_at_ms, return_details=True
         )
         if changed > 0:
-            _bump_sync_state(cur, "rooms_config")
-            _bump_sync_state(cur, "allotments")
+            _invalidate_room_tabs_cache()
+            _bump_sync_states(cur, "rooms_config", "allotments")
         return {
             "kind": "rooms",
             "changed": changed,
@@ -2074,10 +2270,11 @@ def sync_all_from_sheet(conn, include_allocations=True):
         room_count = len(sheet_room_keys)
         if room_records:
             _upsert_room_records_diff(cur, room_records)
+            present_hostels = {h for h, _ in sheet_room_keys}
             cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
             stale_rooms = [
                 (h, r) for h, r in cur.fetchall()
-                if (str(h).strip(), int(r)) not in sheet_room_keys
+                if str(h).strip() in present_hostels and (str(h).strip(), int(r)) not in sheet_room_keys
             ]
             if stale_rooms:
                 cur.executemany(
