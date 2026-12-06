@@ -5,6 +5,7 @@ import os
 import re
 import smtplib
 import threading
+import time
 from email.message import EmailMessage
 from email.utils import formataddr
 
@@ -164,3 +165,26 @@ def wake_worker(get_conn):
 
     threading.Thread(target=run, name="allocation-email-worker", daemon=True).start()
     _wake.set()
+
+
+def run_forever():
+    """Optional dedicated worker process for hosts that suspend idle web services."""
+    import psycopg
+
+    if not configured():
+        raise RuntimeError("Configure SMTP_HOST and ALLOCATION_EMAIL_FROM before starting the email worker.")
+    db_url = os.environ.get("DATABASE_URL", "")
+    if not db_url:
+        raise RuntimeError("DATABASE_URL is required for the email worker.")
+    while True:
+        try:
+            if send_pending_once(lambda: psycopg.connect(db_url, connect_timeout=10)):
+                continue
+        except Exception:
+            log.exception("Allocation email worker could not poll the outbox")
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    run_forever()
