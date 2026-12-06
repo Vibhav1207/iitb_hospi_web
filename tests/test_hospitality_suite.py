@@ -306,6 +306,15 @@ def init_schema(db_path):
             value TEXT NOT NULL,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE counter_displays (
+            counter_id INTEGER PRIMARY KEY CHECK (counter_id IN (1, 2, 3)),
+            state TEXT NOT NULL DEFAULT 'WAITING' CHECK (state IN ('WAITING', 'ALLOTTED')),
+            payment_id TEXT,
+            payload_json TEXT,
+            version INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO counter_displays (counter_id, state, version) VALUES (1, 'WAITING', 1), (2, 'WAITING', 1), (3, 'WAITING', 1);
     """)
     sq.commit()
     sq.close()
@@ -1593,6 +1602,183 @@ class TestTechfestHospitality(unittest.TestCase):
         by_h2 = {h["hostel"]: h for h in sum2}
         self.assertEqual(by_h2["Hostel 15A"]["rooms_with_free"], 2)
         self.assertEqual(by_h2["Hostel 15A"]["free_beds"], 6)
+
+    def test_independent_counters_and_live_displays_32_scenarios(self):
+        os.environ["OPERATOR_1_PASSWORD"] = "op1_pass"
+        os.environ["OPERATOR_2_PASSWORD"] = "op2_pass"
+        os.environ["OPERATOR_3_PASSWORD"] = "op3_pass"
+        os.environ["LIVE_DISPLAY_1_PASSWORD"] = "disp1_pass"
+        os.environ["LIVE_DISPLAY_2_PASSWORD"] = "disp2_pass"
+        os.environ["LIVE_DISPLAY_3_PASSWORD"] = "disp3_pass"
+        try:
+            # Seed rooms (including leading-zero password "0042" and "0816")
+            self._seed_room("Hostel 15A", 101, "Boys", 3, cleaning=1, lock_put=1, pwd="0042")
+            self._seed_room("Hostel 15A", 102, "Boys", 3, cleaning=1, lock_put=1, pwd="4821")
+            self._seed_room("Hostel 16A", 201, "Boys", 3, cleaning=1, lock_put=1, pwd="7293")
+            self._seed_room("Hostel 16C", 301, "Girls", 3, cleaning=1, lock_put=1, pwd="0816")
+            self._seed_room("Hostel 16C", 302, "Girls", 2, cleaning=1, lock_put=1, pwd="5291")
+            self._seed_reg("pay_c_boys", "BoysLead", "b@t.org", 5, 0)
+            self._seed_reg("pay_c_girls", "GirlsLead", "g@t.org", 0, 4)
+            self._seed_reg("pay_c_mixed", "MixedLead", "m@t.org", 2, 1)
+            self._seed_reg("pay_c_fail", "FailLead", "f@t.org", 20, 0)
+
+            # 1-5: Android login for Operators 1, 2, 3 + invalid credentials
+            toks = {}
+            for n in (1, 2, 3):
+                r_bad = self.client.post("/api/app/desk-login", json={"account": f"operator{n}", "password": "wrong"})
+                self.assertEqual(r_bad.status_code, 401)
+                r_ok = self.client.post("/api/app/desk-login", json={"account": f"operator{n}", "password": f"op{n}_pass"})
+                self.assertEqual(r_ok.status_code, 200)
+                d = r_ok.get_json()
+                self.assertEqual(d["role"], "operator")
+                self.assertEqual(d["counter_id"], n)
+                toks[n] = d["token"]
+
+            # 4 & 6: Website login for operators + admin
+            for n in (1, 2, 3):
+                c_web = web_app.app.test_client()
+                r_w = c_web.post("/desk/login", data={"account": f"operator{n}", "password": f"op{n}_pass"})
+                self.assertEqual(r_w.status_code, 302)
+                me = c_web.get("/api/app/me").get_json()
+                self.assertEqual(me["counter_id"], n)
+                self.assertEqual(me["role"], "operator")
+                # Operator cannot reset all allocations (admin only)
+                self.assertEqual(c_web.post("/api/reset", json={"confirm": "RESET"}).status_code, 403)
+
+            # 7 & 8: Unauthorized live page access & read-only counter-specific authorization
+            c_disp1 = web_app.app.test_client()
+            self.assertEqual(c_disp1.get("/live/1").status_code, 302)
+            self.assertEqual(c_disp1.get("/api/live/1/state").status_code, 401)
+            self.assertEqual(c_disp1.post("/live/1/login", data={"password": "disp1_pass"}).status_code, 302)
+            self.assertEqual(c_disp1.get("/live/1").status_code, 200)
+            st1 = c_disp1.get("/api/live/1/state")
+            self.assertEqual(st1.status_code, 200)
+            self.assertIn("no-store", st1.headers.get("Cache-Control", ""))
+            self.assertEqual(st1.get_json()["state"], "WAITING")
+            # Counter 1 display cannot read Counter 2 or allot or reset
+            self.assertEqual(c_disp1.get("/api/live/2/state").status_code, 403)
+            self.assertEqual(c_disp1.post("/api/app/allot", json={"leader_payment_id": "pay_c_boys"}).status_code, 401)
+            self.assertEqual(c_disp1.post("/api/reset", json={"confirm": "RESET"}).status_code, 401)
+
+            # 29: Operator 1 cannot clear Counter 2
+            self.assertEqual(
+                self.client.post("/api/live/2/clear", headers={"Authorization": f"Bearer {toks[1]}"}).status_code,
+                403,
+            )
+
+            # 24: Failed allotment (20 boys -> not enough) does NOT publish to /live/1
+            r_fail = self.client.post(
+                "/api/app/allot",
+                json={"leader_payment_id": "pay_c_fail"},
+                headers={"Authorization": f"Bearer {toks[1]}"},
+            )
+            self.assertEqual(r_fail.status_code, 400)
+            self.assertEqual(c_disp1.get("/api/live/1/state").get_json()["state"], "WAITING")
+
+            # 9, 13, 16, 17, 18, 19: Counter 1 allots Boys-only (5 boys -> 2 rooms in 15A, leading-zero pwd "0042")
+            r_b = self.client.post(
+                "/api/app/allot",
+                json={"leader_payment_id": "pay_c_boys"},
+                headers={"Authorization": f"Bearer {toks[1]}"},
+            )
+            self.assertEqual(r_b.status_code, 200)
+            ver1 = r_b.get_json()["live_version"]
+            d1_state = c_disp1.get("/api/live/1/state").get_json()
+            self.assertEqual(d1_state["state"], "ALLOTTED")
+            allot1 = d1_state["allotment"]
+            self.assertEqual(allot1["total_boys"], 5)
+            self.assertEqual(allot1["total_girls"], 0)
+            self.assertEqual(allot1["girls_rooms"], [])
+            self.assertEqual(sum(r["persons"] for r in allot1["boys_rooms"]), 5)
+            self.assertTrue(any(r["password"] == "0042" for r in allot1["boys_rooms"]))
+            # No sensitive PII in display payload
+            self.assertNotIn("email", allot1)
+            self.assertNotIn("payment_id", allot1)
+
+            # Counter 2 & 3 remain WAITING
+            c_disp2 = web_app.app.test_client()
+            c_disp2.post("/live/2/login", data={"password": "disp2_pass"})
+            c_disp3 = web_app.app.test_client()
+            c_disp3.post("/live/3/login", data={"password": "disp3_pass"})
+            self.assertEqual(c_disp2.get("/api/live/2/state").get_json()["state"], "WAITING")
+            self.assertEqual(c_disp3.get("/api/live/3/state").get_json()["state"], "WAITING")
+
+            # 14 & 15: Counter 2 allots Girls-only, Counter 3 allots Mixed-gender
+            r_g = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_c_girls"}, headers={"Authorization": f"Bearer {toks[2]}"})
+            self.assertEqual(r_g.status_code, 200)
+            d2 = c_disp2.get("/api/live/2/state").get_json()["allotment"]
+            self.assertEqual(d2["boys_rooms"], [])
+            self.assertEqual(sum(r["persons"] for r in d2["girls_rooms"]), 4)
+
+            r_m = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_c_mixed"}, headers={"Authorization": f"Bearer {toks[3]}"})
+            self.assertEqual(r_m.status_code, 200)
+            d3 = c_disp3.get("/api/live/3/state").get_json()["allotment"]
+            self.assertEqual(sum(r["persons"] for r in d3["boys_rooms"]), 2)
+            self.assertEqual(sum(r["persons"] for r in d3["girls_rooms"]), 1)
+
+            # 25: Scanning already-allotted QR on Counter 2 -> 409, does NOT overwrite Counter 2's display
+            r_dup = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_c_boys"}, headers={"Authorization": f"Bearer {toks[2]}"})
+            self.assertEqual(r_dup.status_code, 409)
+            self.assertEqual(c_disp2.get("/api/live/2/state").get_json()["allotment"]["total_girls"], 4)
+
+            # 20, 21, 22, 23: Next Allotment on Counter 1 (stale version ignored; valid version clears only Counter 1; DB allocations untouched!)
+            r_stale_clr = self.client.post(
+                "/api/live/clear",
+                json={"expected_version": ver1 - 1},
+                headers={"Authorization": f"Bearer {toks[1]}"},
+            )
+            self.assertFalse(r_stale_clr.get_json()["cleared"])
+            self.assertEqual(c_disp1.get("/api/live/1/state").get_json()["state"], "ALLOTTED")
+
+            r_clr = self.client.post(
+                "/api/live/clear",
+                json={"expected_version": ver1},
+                headers={"Authorization": f"Bearer {toks[1]}"},
+            )
+            self.assertTrue(r_clr.get_json()["cleared"])
+            self.assertEqual(c_disp1.get("/api/live/1/state").get_json()["state"], "WAITING")
+            self.assertEqual(c_disp2.get("/api/live/2/state").get_json()["state"], "ALLOTTED")
+            # Idempotent repeat clear
+            self.assertTrue(self.client.post("/api/live/clear", headers={"Authorization": f"Bearer {toks[1]}"}).get_json()["cleared"])
+            # Actual DB allocations still intact
+            sq = sqlite3.connect(self.db_path)
+            alloc_rows = sq.execute("SELECT COUNT(*) FROM Allocations").fetchone()[0]
+            sq.close()
+            self.assertGreater(alloc_rows, 0)
+
+            # 26 & 27: Version-based polling + persistence across requests
+            v2 = c_disp2.get("/api/live/2/state").get_json()["version"]
+            nm = c_disp2.get(f"/api/live/2/state?since_version={v2}").get_json()
+            self.assertTrue(nm["not_modified"])
+
+            # 30: Admin reset clears all live displays
+            c_adm = web_app.app.test_client()
+            with c_adm.session_transaction() as s:
+                s["desk_auth"] = True
+                s["role"] = "admin"
+            self.assertEqual(c_adm.post("/api/reset", json={"confirm": "RESET"}).status_code, 200)
+            self.assertEqual(c_disp2.get("/api/live/2/state").get_json()["state"], "WAITING")
+            self.assertEqual(c_disp3.get("/api/live/3/state").get_json()["state"], "WAITING")
+
+            # 10 & 12: Three simultaneous Android operators scanning SAME payment ID -> exactly 1 succeeds, 2 get 409
+            self._seed_reg("pay_race_3", "Race3", "r@t.org", 2, 0)
+            barrier = threading.Barrier(3)
+            race_codes = []
+            def race_op(n):
+                c = web_app.app.test_client()
+                barrier.wait()
+                res = c.post("/api/app/allot", json={"leader_payment_id": "pay_race_3"}, headers={"Authorization": f"Bearer {toks[n]}"})
+                race_codes.append(res.status_code)
+            rth = [threading.Thread(target=race_op, args=(n,)) for n in (1, 2, 3)]
+            for t in rth: t.start()
+            for t in rth: t.join()
+            self.assertEqual(sorted(race_codes), [200, 409, 409])
+        finally:
+            for k in (
+                "OPERATOR_1_PASSWORD", "OPERATOR_2_PASSWORD", "OPERATOR_3_PASSWORD",
+                "LIVE_DISPLAY_1_PASSWORD", "LIVE_DISPLAY_2_PASSWORD", "LIVE_DISPLAY_3_PASSWORD",
+            ):
+                os.environ.pop(k, None)
 
 
 if __name__ == "__main__":

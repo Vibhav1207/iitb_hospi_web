@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Techfest IIT Bombay · Counter {{ "%02d"|format(counter_id) }} Live Display</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Rajdhani:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/techfest.css" />
+  <style>
+    body { margin: 0; background: #0c091a; color: #f4f2ff; font-family: 'Inter', sans-serif; }
+    .live-shell { min-height: 100vh; display: flex; flex-direction: column; }
+    .live-topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 16px 28px; border-bottom: 1px solid #302454; background: #120d26;
+    }
+    .live-brand { display: flex; align-items: center; gap: 14px; }
+    .live-brand img { height: 44px; width: auto; }
+    .live-brand-title { font-family: 'Rajdhani', sans-serif; font-size: 24px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #fff; }
+    .live-brand-sub { font-size: 13px; color: #b8aee0; letter-spacing: 0.06em; text-transform: uppercase; }
+    .live-controls { display: flex; align-items: center; gap: 12px; }
+    .counter-badge {
+      font-family: 'Rajdhani', sans-serif; font-size: 22px; font-weight: 700; letter-spacing: 0.1em;
+      padding: 6px 18px; border: 1.5px solid #a855f7; border-radius: 8px; background: #1d153b; color: #f3e8ff;
+    }
+    .conn-pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #183226; color: #6ee7b7; border: 1px solid #2e6f52; }
+    .conn-pill.offline { background: #3b1721; color: #fda4af; border-color: #9f1239; }
+    .live-main { flex: 1; display: flex; flex-direction: column; justify-content: center; padding: 24px 32px; max-width: 1380px; width: 100%; margin: 0 auto; box-sizing: border-box; }
+    .waiting-box { text-align: center; padding: 56px 24px; border: 1px solid #35285e; border-radius: 16px; background: #140f2b; }
+    .waiting-counter { font-family: 'Rajdhani', sans-serif; font-size: 28px; font-weight: 700; color: #c084fc; letter-spacing: 0.12em; margin-bottom: 18px; }
+    .waiting-msg { font-family: 'Rajdhani', sans-serif; font-size: clamp(32px, 5vw, 56px); font-weight: 700; color: #ffffff; margin: 0; }
+    .allot-header {
+      display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 16px;
+      padding: 18px 24px; border: 1.5px solid #4c3687; border-radius: 14px; background: #151030; margin-bottom: 22px;
+    }
+    .allot-status { font-family: 'Rajdhani', sans-serif; font-size: 22px; font-weight: 700; letter-spacing: 0.1em; color: #4ade80; text-transform: uppercase; }
+    .allot-team { font-family: 'Rajdhani', sans-serif; font-size: clamp(28px, 3.6vw, 44px); font-weight: 700; color: #fff; margin: 4px 0 0; }
+    .allot-counts { font-size: clamp(18px, 2vw, 24px); font-weight: 700; color: #e2ddf8; }
+    .gender-section { margin-bottom: 24px; }
+    .gender-heading {
+      display: inline-flex; align-items: center; gap: 10px;
+      font-family: 'Rajdhani', sans-serif; font-size: 24px; font-weight: 700; letter-spacing: 0.08em;
+      padding: 6px 16px; border-radius: 8px; margin: 0 0 14px; text-transform: uppercase;
+    }
+    .gender-heading.boys { background: #132544; border: 1.5px solid #60a5fa; color: #bfdbfe; }
+    .gender-heading.girls { background: #371631; border: 1.5px solid #f472b6; color: #fbcfe8; }
+    .hostel-group { margin-bottom: 18px; }
+    .hostel-title { font-family: 'Rajdhani', sans-serif; font-size: 26px; font-weight: 700; color: #f5f3ff; margin: 0 0 10px; letter-spacing: 0.04em; }
+    .rooms-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+    .room-card {
+      display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 12px; align-items: center;
+      padding: 18px 20px; border-radius: 12px; border: 1.5px solid #3f2f6e; background: #191336;
+    }
+    .metric-label { font-size: 11px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: #b7addb; margin-bottom: 4px; }
+    .metric-room { font-family: 'JetBrains Mono', monospace; font-size: clamp(28px, 3vw, 38px); font-weight: 800; color: #ffffff; }
+    .metric-pass { font-family: 'JetBrains Mono', monospace; font-size: clamp(28px, 3vw, 38px); font-weight: 800; color: #fde047; letter-spacing: 0.06em; }
+    .metric-persons { font-family: 'JetBrains Mono', monospace; font-size: clamp(34px, 3.6vw, 46px); font-weight: 800; color: #4ade80; text-align: right; }
+    .metric-persons-wrap { text-align: right; }
+    .live-footer { text-align: center; padding: 14px 20px 22px; font-size: 18px; font-weight: 600; color: #d8d0f2; }
+  </style>
+</head>
+<body>
+  <div class="live-shell">
+    <header class="live-topbar">
+      <div class="live-brand">
+        <img src="/static/tf-logo.png" alt="Techfest IIT Bombay" />
+        <div>
+          <div class="live-brand-title">Techfest IIT Bombay — Hospitality</div>
+          <div class="live-brand-sub">30th Edition · Participant Room Display</div>
+        </div>
+      </div>
+      <div class="live-controls">
+        <span id="connPill" class="conn-pill">Live</span>
+        <span class="counter-badge">COUNTER {{ "%02d"|format(counter_id) }}</span>
+        <button type="button" class="tf-btn secondary sm" onclick="toggleFs()">Fullscreen</button>
+        <a href="/live/{{ counter_id }}/logout" class="tf-btn secondary sm">Sign Out</a>
+      </div>
+    </header>
+
+    <main id="liveMain" class="live-main">
+      <div class="waiting-box">
+        <div class="waiting-counter">COUNTER {{ "%02d"|format(counter_id) }}</div>
+        <h1 class="waiting-msg">Please wait for your allotment</h1>
+      </div>
+    </main>
+
+    <div id="liveFooter" class="live-footer" style="display:none">
+      Please take a photo of your allotment details.
+    </div>
+  </div>
+
+  <script>
+    const COUNTER_ID = {{ counter_id }};
+    const COUNTER_PAD = String(COUNTER_ID).padStart(2, '0');
+    let lastVersion = null;
+    let consecutiveFailures = 0;
+
+    function esc(v) {
+      return String(v ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[ch]));
+    }
+
+    function toggleFs() {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      } else {
+        document.exitFullscreen?.().catch(() => {});
+      }
+    }
+
+    function renderWaiting(offlineMsg) {
+      const main = document.getElementById('liveMain');
+      const footer = document.getElementById('liveFooter');
+      footer.style.display = 'none';
+      main.innerHTML = `
+        <div class="waiting-box">
+          <div class="waiting-counter">COUNTER ${COUNTER_PAD}</div>
+          <h1 class="waiting-msg">${offlineMsg ? esc(offlineMsg) : 'Please wait for your allotment'}</h1>
+        </div>
+      `;
+    }
+
+    function renderGenderBlock(label, cls, iconSvg, rooms) {
+      if (!rooms || !rooms.length) return '';
+      const totalPersons = rooms.reduce((acc, r) => acc + (Number(r.persons) || 0), 0);
+      const byHostel = new Map();
+      for (const r of rooms) {
+        const h = r.hostel || 'Hostel';
+        if (!byHostel.has(h)) byHostel.set(h, []);
+        byHostel.get(h).push(r);
+      }
+      let html = `
+        <section class="gender-section">
+          <h2 class="gender-heading ${cls}">${iconSvg} <span>${esc(label)} — ${totalPersons} ${totalPersons === 1 ? 'PERSON' : 'PERSONS'}</span></h2>
+      `;
+      for (const [hostel, list] of byHostel.entries()) {
+        html += `<div class="hostel-group"><h3 class="hostel-title">${esc(hostel)}</h3><div class="rooms-grid">`;
+        for (const rm of list) {
+          html += `
+            <div class="room-card">
+              <div>
+                <div class="metric-label">Room No.</div>
+                <div class="metric-room">${esc(rm.room)}</div>
+              </div>
+              <div>
+                <div class="metric-label">Lock Password</div>
+                <div class="metric-pass">${esc(rm.password || '—')}</div>
+              </div>
+              <div class="metric-persons-wrap">
+                <div class="metric-label">Persons</div>
+                <div class="metric-persons">${esc(rm.persons)}</div>
+              </div>
+            </div>
+          `;
+        }
+        html += `</div></div>`;
+      }
+      html += `</section>`;
+      return html;
+    }
+
+    function renderAllotted(a) {
+      const main = document.getElementById('liveMain');
+      const footer = document.getElementById('liveFooter');
+      const boysIcon = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="10" cy="14" r="5"/><path d="M19 5l-5.4 5.4"/><path d="M15 5h4v4"/></svg>`;
+      const girlsIcon = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="9" r="5"/><path d="M12 14v7"/><path d="M9 18h6"/></svg>`;
+      main.innerHTML = `
+        <div class="allot-header">
+          <div>
+            <div class="allot-status">Allotment Successful</div>
+            <h1 class="allot-team">${esc(a.team_name || a.leader_name || 'Guest Group')}</h1>
+          </div>
+          <div class="allot-counts">
+            ${esc(a.total_participants)} Participants &nbsp;|&nbsp; ${esc(a.total_boys)} Boys &nbsp;|&nbsp; ${esc(a.total_girls)} Girls
+          </div>
+        </div>
+        ${renderGenderBlock('BOYS', 'boys', boysIcon, a.boys_rooms || [])}
+        ${renderGenderBlock('GIRLS', 'girls', girlsIcon, a.girls_rooms || [])}
+      `;
+      footer.style.display = 'block';
+    }
+
+    async function pollLiveState() {
+      const pill = document.getElementById('connPill');
+      try {
+        const qs = lastVersion !== null ? `?since_version=${encodeURIComponent(lastVersion)}` : '';
+        const res = await fetch(`/api/live/${COUNTER_ID}/state${qs}`, { cache: 'no-store' });
+        if (res.status === 401 || res.status === 403) {
+          window.location.href = `/live/${COUNTER_ID}/login`;
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || 'Sync failed');
+        consecutiveFailures = 0;
+        pill.textContent = 'Live';
+        pill.classList.remove('offline');
+        if (data.not_modified) return;
+        lastVersion = data.version;
+        if (data.state === 'ALLOTTED' && data.allotment) {
+          renderAllotted(data.allotment);
+        } else {
+          renderWaiting();
+        }
+      } catch (e) {
+        consecutiveFailures += 1;
+        pill.textContent = 'Reconnecting…';
+        pill.classList.add('offline');
+        if (consecutiveFailures >= 6) {
+          // Never leave stale room credentials visible indefinitely if disconnected
+          lastVersion = null;
+          renderWaiting('Reconnecting to server… Please wait');
+        }
+      }
+    }
+
+    pollLiveState();
+    setInterval(pollLiveState, 750);
+  </script>
+</body>
+</html>
