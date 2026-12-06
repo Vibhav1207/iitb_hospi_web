@@ -442,10 +442,11 @@
               <th>Fill #</th>
               <th>Hostel</th>
               <th>Status</th>
+              <th>Rooms Left</th>
               <th>Empty Rooms</th>
               <th>Partial</th>
               <th>Full</th>
-              <th>Free Beds</th>
+              <th>Beds Left</th>
             </tr></thead><tbody>`;
           for (const h of list) {
             const pct = h.total_beds ? Math.round((h.free_beds / h.total_beds) * 100) : 0;
@@ -457,6 +458,7 @@
               <td><b>#${h.fill_rank}</b></td>
               <td><b>${esc(h.hostel)}</b><div class="muted">${h.total_rooms} rooms total</div></td>
               <td>${st}</td>
+              <td><b>${h.rooms_with_free}</b></td>
               <td><span class="room-pill">${h.empty_rooms} empty</span></td>
               <td>${h.partial_rooms}</td>
               <td class="muted">${h.full_rooms}</td>

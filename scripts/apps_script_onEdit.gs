@@ -178,3 +178,44 @@ function onSheetEdit(e) {
     " | Total: " + (tWriteEnd - tStart) + " ms"
   );
 }
+
+/**
+ * Installable On change trigger for automatic discovery of newly created/duplicated hostel tabs.
+ * Trigger setup: Function: onSheetChange | Event source: From spreadsheet | Event type: On change
+ */
+function onSheetChange(e) {
+  if (!e) return;
+  var ct = String(e.changeType || "").toUpperCase();
+  if (ct !== "INSERT_GRID" && ct !== "OTHER") return;
+
+  var props = PropertiesService.getScriptProperties();
+  var url = props.getProperty("WEBHOOK_URL");
+  var secret = props.getProperty("SHEETS_WEBHOOK_SECRET");
+  if (!url || !secret) return;
+
+  var ts = Math.floor(Date.now() / 1000).toString();
+  var nonce = Utilities.getUuid();
+  var rawBody = JSON.stringify({
+    spreadsheet_id: e.source ? e.source.getId() : "",
+    action: "discover_tabs",
+    edited_at_ms: Date.now()
+  });
+  var sigBytes = Utilities.computeHmacSha256Signature(ts + "." + nonce + "." + rawBody, secret);
+  var sigHex = sigBytes.map(function (b) {
+    var v = (b < 0 ? b + 256 : b).toString(16);
+    return v.length === 1 ? "0" + v : v;
+  }).join("");
+
+  var res = UrlFetchApp.fetch(url, {
+    method: "post",
+    contentType: "application/json",
+    payload: rawBody,
+    headers: {
+      "X-Webhook-Timestamp": ts,
+      "X-Webhook-Nonce": nonce,
+      "X-Webhook-Signature": sigHex
+    },
+    muteHttpExceptions: true
+  });
+  console.log("onSheetChange(" + ct + ") -> HTTP " + res.getResponseCode());
+}

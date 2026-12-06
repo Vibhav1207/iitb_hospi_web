@@ -838,8 +838,7 @@ def scan():
             upsert_allotment_log(cur, booking, given)
             bump_allotments_version(cur)
             if sheets_sync.is_configured():
-                sheets_sync.enqueue_outbox(cur, "allocations")
-                sheets_sync.enqueue_outbox(cur, "allotted_rooms")
+                sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
             timer.mark("db_write")
             conn.commit()
             timer.mark("commit")
@@ -870,6 +869,7 @@ def scan():
 @app.get("/api/stats")
 def stats():
     sheets_sync.pull_sheet_to_db(get_conn)
+    sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
     sheets_sync.load_persisted_retries(get_conn)
     if sheets_sync.is_configured():
         sheets_sync.wake_outbox_worker(get_conn)
@@ -999,6 +999,7 @@ def app_login():
     conn = None
     try:
         sheets_sync.pull_sheet_to_db(get_conn)
+        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
         conn = get_conn()
         cur = conn.cursor()
         booking = find_booking_by_email(cur, email)
@@ -1037,6 +1038,7 @@ def app_status(raw_pid):
     conn = None
     try:
         sheets_sync.pull_sheet_to_db(get_conn)
+        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
         conn = get_conn()
         cur = conn.cursor()
         booking = find_booking(cur, pid)
@@ -1322,20 +1324,21 @@ def app_allot():
                 write_group_plan(cur, p, booking, gender)
 
             given = rooms_of(cur, leader_pid)
+            occupant_details(cur, given)
             upsert_allotment_log(cur, booking, given, note=note)
             bump_allotments_version(cur)
             if sheets_sync.is_configured():
+                outbox_jobs = []
                 if affected_pids:
-                    sheets_sync.enqueue_outbox(cur, "registrations", affected_pids)
-                sheets_sync.enqueue_outbox(cur, "allocations")
-                sheets_sync.enqueue_outbox(cur, "allotted_rooms")
+                    outbox_jobs.append(("registrations", affected_pids))
+                outbox_jobs.append(("allocations", None))
+                outbox_jobs.append(("allotted_rooms", None))
+                sheets_sync.enqueue_outbox_batch(cur, outbox_jobs)
             timer.mark("db_write")
             conn.commit()
             timer.mark("commit")
 
             sheets_sync.wake_outbox_worker(get_conn)
-
-            occupant_details(cur, given)
             timer.mark("response_prep")
             timer.log(200)
             return jsonify(
@@ -1507,6 +1510,7 @@ def list_allotments():
 def hostels_summary():
     """Return per-hostel room and bed availability grouped by Boys and Girls in fill order."""
     sheets_sync.load_persisted_retries(get_conn)
+    sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
     conn = None
     try:
         conn = get_conn()
@@ -1522,11 +1526,11 @@ def hostels_summary():
             order = settings["fill_order"]
         except Exception:
             pass
-        where_ready = (
-            ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
+        eligible_cond = (
+            '(r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
             'AND COALESCE(r."Bed", r."Capacity") >= r."Capacity" '
-            'AND COALESCE(r."edit_frozen", FALSE) = FALSE'
-            if only_ready else ""
+            'AND COALESCE(r."edit_frozen", FALSE) = FALSE)'
+            if only_ready else '(1=1)'
         )
         cap_expr = (
             'CASE WHEN r."Capacity" <= COALESCE(r."Bed", r."Capacity") AND r."Capacity" <= 5 '
@@ -1535,6 +1539,7 @@ def hostels_summary():
             'THEN (CASE WHEN COALESCE(r."Bed", r."Capacity") < 0 THEN 0 ELSE COALESCE(r."Bed", r."Capacity") END) '
             'ELSE 5 END'
         )
+        eff_cap_expr = f'(CASE WHEN {eligible_cond} THEN ({cap_expr}) ELSE 0 END)'
         used_expr = (
             '(CASE WHEN a."Mem 1" IS NOT NULL AND a."Mem 1" <> \'\' THEN 1 ELSE 0 END '
             '+ CASE WHEN a."Mem 2" IS NOT NULL AND a."Mem 2" <> \'\' THEN 1 ELSE 0 END '
@@ -1542,20 +1547,23 @@ def hostels_summary():
             '+ CASE WHEN a."Mem 4" IS NOT NULL AND a."Mem 4" <> \'\' THEN 1 ELSE 0 END '
             '+ CASE WHEN a."Mem 5" IS NOT NULL AND a."Mem 5" <> \'\' THEN 1 ELSE 0 END)'
         )
-        free_expr = f'(CASE WHEN ({cap_expr}) > ({used_expr}) THEN ({cap_expr}) - ({used_expr}) ELSE 0 END)'
+        free_expr = (
+            f'(CASE WHEN {eligible_cond} AND ({cap_expr}) > ({used_expr}) '
+            f'THEN ({cap_expr}) - ({used_expr}) ELSE 0 END)'
+        )
         cur.execute(
             f'SELECT htype, hname, '
             f'COUNT(*), '
-            f'SUM(CASE WHEN free_beds = eff_cap THEN 1 ELSE 0 END), '
-            f'SUM(CASE WHEN free_beds > 0 AND free_beds < eff_cap THEN 1 ELSE 0 END), '
-            f'SUM(CASE WHEN free_beds = 0 THEN 1 ELSE 0 END), '
+            f'SUM(CASE WHEN eff_cap > 0 AND free_beds = eff_cap THEN 1 ELSE 0 END), '
+            f'SUM(CASE WHEN eff_cap > 0 AND free_beds > 0 AND free_beds < eff_cap THEN 1 ELSE 0 END), '
+            f'SUM(CASE WHEN eff_cap = 0 OR free_beds = 0 THEN 1 ELSE 0 END), '
             f'SUM(CASE WHEN free_beds > 0 THEN 1 ELSE 0 END), '
             f'COALESCE(SUM(eff_cap), 0), '
             f'COALESCE(SUM(free_beds), 0) '
-            f'FROM (SELECT r."Hostel Type" AS htype, r."Hostel Name" AS hname, ({cap_expr}) AS eff_cap, ({free_expr}) AS free_beds '
+            f'FROM (SELECT r."Hostel Type" AS htype, r."Hostel Name" AS hname, ({eff_cap_expr}) AS eff_cap, ({free_expr}) AS free_beds '
             f'FROM Rooms r LEFT JOIN Allocations a '
             f'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
-            f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\'){where_ready}) sub '
+            f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\')) sub '
             f'GROUP BY htype, hname'
         )
         grouped = {"Boys": [], "Girls": []}
@@ -1596,6 +1604,7 @@ def list_available_rooms():
     conn = None
     try:
         sheets_sync.pull_sheet_to_db(get_conn)
+        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
         conn = get_conn()
         cur = conn.cursor()
         with_occupants = str(request.args.get("with_occupants", "1")).strip() != "0"
@@ -1764,8 +1773,7 @@ def update_allotment_rooms(raw_pid):
             upsert_allotment_log(cur, booking, given, note=note)
             bump_allotments_version(cur)
             if sheets_sync.is_configured():
-                sheets_sync.enqueue_outbox(cur, "allocations")
-                sheets_sync.enqueue_outbox(cur, "allotted_rooms")
+                sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
             conn.commit()
 
             sheets_sync.wake_outbox_worker(get_conn)
@@ -1799,6 +1807,7 @@ def get_fill_order_api():
     conn = None
     try:
         sheets_sync.pull_sheet_to_db(get_conn)
+        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
         conn = get_conn()
         cur = conn.cursor()
         settings = get_app_settings(cur)
@@ -1834,35 +1843,38 @@ def save_fill_order_api():
     only_ready = bool(body.get("only_ready_rooms", False))
     new_order = {"Boys": list(dict.fromkeys(boys)), "Girls": list(dict.fromkeys(girls))}
 
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        ensure_settings_table(cur)
-        cur.execute(
-            """
-            INSERT INTO public.app_settings (key, value, updated_at)
-            VALUES ('fill_order', %s, NOW()), ('only_ready_rooms', %s, NOW())
-            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-            """,
-            (json.dumps(new_order), "true" if only_ready else "false"),
-        )
-        conn.commit()
-        return jsonify(ok=True, fill_order=new_order, only_ready_rooms=only_ready)
-    except Exception as e:
-        if conn is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-        app.logger.exception("save_fill_order_api failed")
-        return jsonify(ok=False, error=f"Server error: {e}"), 500
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    def _tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            lock_for_allotment(cur)
+            ensure_settings_table(cur)
+            cur.execute(
+                """
+                INSERT INTO public.app_settings (key, value, updated_at)
+                VALUES ('fill_order', %s, NOW()), ('only_ready_rooms', %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (json.dumps(new_order), "true" if only_ready else "false"),
+            )
+            conn.commit()
+            return jsonify(ok=True, fill_order=new_order, only_ready_rooms=only_ready)
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_tx, "save_fill_order")
 
 
 @app.get("/api/sheet-info")
@@ -2089,6 +2101,8 @@ def webhook_sheets_edit():
     body = request.get_json(silent=True) or {}
     timer.mark("auth_parse")
 
+    is_discover = str(body.get("action") or "").strip().lower() == "discover_tabs"
+
     def _run_webhook_tx():
         conn = None
         try:
@@ -2100,20 +2114,24 @@ def webhook_sheets_edit():
             ensure_phase3_schema(cur)
             ensure_sync_state_table(cur)
 
-            # Persistent replay protection
-            cur.execute("SELECT 1 FROM public.webhook_nonces WHERE nonce = %s", (nonce,))
-            if cur.fetchone() is not None:
+            # Persistent replay protection in 1 round trip
+            from datetime import datetime, timedelta, timezone
+            exp_str = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+            cur.execute(
+                "INSERT INTO public.webhook_nonces (nonce, expires_at) VALUES (%s, %s) "
+                "ON CONFLICT (nonce) DO NOTHING RETURNING 1",
+                (nonce, exp_str),
+            )
+            if cur.fetchone() is None:
                 conn.rollback()
                 timer.mark("nonce_check")
                 timer.log(401)
                 return jsonify(ok=False, error="Replayed webhook nonce."), 401
-            from datetime import datetime, timedelta, timezone
-            exp_str = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
-            cur.execute(
-                "INSERT INTO public.webhook_nonces (nonce, expires_at) VALUES (%s, %s)",
-                (nonce, exp_str),
-            )
             timer.mark("nonce_write")
+
+            if is_discover:
+                conn.commit()
+                return None
 
             res = sheets_sync.apply_webhook_rows(
                 cur,
@@ -2141,7 +2159,13 @@ def webhook_sheets_edit():
                 except Exception:
                     pass
 
-    return run_endpoint_tx(_run_webhook_tx, "webhook_sheets_edit")
+    resp = run_endpoint_tx(_run_webhook_tx, "webhook_sheets_edit")
+    if is_discover and resp is None:
+        d_res = sheets_sync.discover_new_hostels_from_sheet(get_conn, force=True)
+        timer.mark("discover_tabs")
+        timer.log(200 if d_res.get("ok") else 500)
+        return jsonify(kind="discover_tabs", **d_res), (200 if d_res.get("ok") else 500)
+    return resp
 
 
 if __name__ == "__main__":
