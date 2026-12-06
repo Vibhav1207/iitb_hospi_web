@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import secrets
 import threading
@@ -234,27 +235,45 @@ def _get_pool():
 
 
 def ensure_performance_indexes(cur):
-    """Create non-blocking query indexes once per process (PostgreSQL only)."""
+    """Indexes are managed by migrate_performance_indexes.sql; never run DDL on request paths."""
     global _perf_indexes_ensured
-    if _perf_indexes_ensured:
-        return
+    _perf_indexes_ensured = True
+
+
+def _is_deadlock_error(exc):
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate in ("40P01", "40001"):
+        return True
+    cls_name = type(exc).__name__
+    return cls_name in ("DeadlockDetected", "SerializationFailure") or "deadlock detected" in str(exc).lower()
+
+
+def run_with_deadlock_retry(fn, max_attempts=3):
+    """Run a fresh-connection transactional callback with bounded retry on PostgreSQL 40P01/40001."""
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            if not _is_deadlock_error(exc) or attempt + 1 >= max_attempts:
+                raise
+            app.logger.warning("Transient deadlock detected (attempt %s/%s); retrying with fresh transaction", attempt + 1, max_attempts)
+            time.sleep(0.02 + random.random() * 0.06)
+
+
+def run_endpoint_tx(fn, log_label, max_attempts=3):
+    """Execute transactional endpoint with bounded deadlock retry and retryable HTTP 503 on exhaustion."""
     try:
-        stmts = [
-            'CREATE INDEX IF NOT EXISTS idx_registrations_lower_email ON public.registrations (LOWER("Email"))',
-            'CREATE INDEX IF NOT EXISTS idx_registrations_merged_into ON public.registrations ("Merged Into")',
-            'CREATE INDEX IF NOT EXISTS idx_rooms_type_ready ON public.rooms ("Hostel Type", "Cleaning", "Lock Put")',
-            'CREATE INDEX IF NOT EXISTS idx_allocations_mem1 ON public.allocations ("Mem 1")',
-            'CREATE INDEX IF NOT EXISTS idx_allocations_mem2 ON public.allocations ("Mem 2")',
-            'CREATE INDEX IF NOT EXISTS idx_allocations_mem3 ON public.allocations ("Mem 3")',
-            'CREATE INDEX IF NOT EXISTS idx_allocations_mem4 ON public.allocations ("Mem 4")',
-            'CREATE INDEX IF NOT EXISTS idx_allocations_mem5 ON public.allocations ("Mem 5")',
-        ]
-        for s in stmts:
-            cur.execute(s)
-        _perf_indexes_ensured = True
-    except Exception:
-        # Ignore in SQLite test harness or if user lacks DDL privilege.
-        _perf_indexes_ensured = True
+        return run_with_deadlock_retry(fn, max_attempts=max_attempts)
+    except Exception as exc:
+        if _is_deadlock_error(exc):
+            app.logger.error("%s exhausted deadlock retries: %s", log_label, exc)
+            return jsonify(
+                ok=False,
+                retryable=True,
+                error="Database is busy due to concurrent updates. Please retry.",
+            ), 503
+        app.logger.exception("%s failed", log_label)
+        return jsonify(ok=False, error=f"Server error: {exc}"), 500
 
 
 class _RequestTimer:
@@ -324,90 +343,20 @@ _phase3_schema_ensured = False
 
 
 def ensure_allotment_logs_table(cur):
-    """Create allotment_logs table on demand so existing databases need no manual migration."""
+    """Schema managed via migrate_runtime_tables.sql & migrate_allotment_history.sql; no runtime DDL."""
     global _logs_table_ensured
-    if _logs_table_ensured:
-        return
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS public.allotment_logs (
-            id SERIAL PRIMARY KEY,
-            payment_id VARCHAR(50) NOT NULL UNIQUE,
-            group_name VARCHAR(150),
-            leader_name VARCHAR(150),
-            email VARCHAR(150),
-            total_males INT NOT NULL DEFAULT 0,
-            total_females INT NOT NULL DEFAULT 0,
-            merged_members TEXT,
-            rooms_summary TEXT,
-            note TEXT,
-            allotted_at TIMESTAMP NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-        )
-        """
-    )
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS public.allotment_history (
-            id SERIAL PRIMARY KEY,
-            payment_id VARCHAR(50) NOT NULL,
-            action VARCHAR(32) NOT NULL DEFAULT 'allot',
-            rooms_summary TEXT,
-            note TEXT,
-            created_at TIMESTAMP NOT NULL DEFAULT NOW()
-        )
-        """
-    )
     _logs_table_ensured = True
 
 
 def ensure_sync_state_table(cur):
-    """Create sync_state table on demand for exact ETag invalidation."""
+    """Schema managed via migrate_outbox_and_sync_state.sql; no runtime DDL."""
     global _sync_state_ensured
-    if _sync_state_ensured:
-        return
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS public.sync_state (
-            key VARCHAR(64) PRIMARY KEY,
-            version INT NOT NULL DEFAULT 1,
-            updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-        )
-        """
-    )
-    for k in ("allotments", "rooms_config", "outbox_seq"):
-        cur.execute(
-            "INSERT INTO public.sync_state (key, version) VALUES (%s, 1) "
-            "ON CONFLICT (key) DO NOTHING",
-            (k,),
-        )
     _sync_state_ensured = True
 
 
 def ensure_phase3_schema(cur):
-    """Ensure Phase 3 room-freeze columns and webhook_nonces table exist."""
+    """Schema managed via migrate_phase3_consistency.sql; no runtime DDL."""
     global _phase3_schema_ensured
-    if _phase3_schema_ensured:
-        return
-    for stmt in (
-        'ALTER TABLE public.rooms ADD COLUMN IF NOT EXISTS edit_frozen BOOLEAN NOT NULL DEFAULT FALSE',
-        'ALTER TABLE public.rooms ADD COLUMN IF NOT EXISTS config_version INT NOT NULL DEFAULT 1',
-        'ALTER TABLE public.rooms ADD COLUMN IF NOT EXISTS last_config_source VARCHAR(16) NOT NULL DEFAULT \'sheet\'',
-        'ALTER TABLE public.rooms ADD COLUMN IF NOT EXISTS sheet_updated_at TIMESTAMP NULL',
-    ):
-        try:
-            cur.execute(stmt)
-        except Exception:
-            pass
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS public.webhook_nonces (
-            nonce VARCHAR(128) PRIMARY KEY,
-            expires_at TIMESTAMP NOT NULL,
-            created_at TIMESTAMP NOT NULL DEFAULT NOW()
-        )
-        """
-    )
     _phase3_schema_ensured = True
 
 
@@ -427,19 +376,8 @@ def bump_allotments_version(cur):
 
 
 def ensure_settings_table(cur):
-    """Create app_settings table on demand for persisted Fill Order & flags."""
+    """Schema managed via migrate_runtime_tables.sql; no runtime DDL."""
     global _settings_table_ensured
-    if _settings_table_ensured:
-        return
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS public.app_settings (
-            key VARCHAR(64) PRIMARY KEY,
-            value TEXT NOT NULL,
-            updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-        )
-        """
-    )
     _settings_table_ensured = True
 
 
@@ -835,87 +773,89 @@ def scan():
     if not val_res.get("ok", True):
         return jsonify(ok=False, retryable=True, error=val_res.get("error") or "Cannot verify room status with Google Sheets."), 503
 
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        lock_for_allotment(cur)
+    def _tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            lock_for_allotment(cur)
 
-        booking = find_booking(cur, pid)
-        if not booking:
-            conn.rollback()
-            return jsonify(ok=False, error=f"Payment ID '{pid}' not found in Registrations.")
-
-        if booking["locked"]:
-            leader = booking["merged_into"]
-            conn.rollback()
-            return jsonify(
-                ok=False, locked=True, booking=booking,
-                error=f"This QR is LOCKED (merged into {leader['payment_id']} - {leader['name']}). "
-                      f"Scan {leader['payment_id']} instead.",
-            )
-
-        # Already allotted? -> error + room details + who is in them
-        existing = rooms_of(cur, pid)
-        if existing:
-            occupant_details(cur, existing)
-            conn.rollback()
-            return jsonify(ok=False, already=True,
-                           error="This QR is ALREADY allotted. No new rooms given.",
-                           booking=booking, rooms=existing,
-                           members=member_list(existing, pid, booking["males"], booking["females"]))
-
-        if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
-            m["males"] < 0 or m["females"] < 0 for m in booking.get("merged_members") or []
-        ):
-            conn.rollback()
-            return jsonify(ok=False, error="Invalid registration: negative participant count is not allowed.", booking=booking), 400
-
-        if booking["males"] + booking["females"] == 0:
-            conn.rollback()
-            return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking)
-
-        # Plan boys and girls first; write nothing unless BOTH fit.
-        plans = []
-        for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
-            if n == 0:
-                continue
-            p = plan_gender(load_rooms(cur, gender), n)
-            if p is None:
+            booking = find_booking(cur, pid)
+            if not booking:
                 conn.rollback()
-                return jsonify(ok=False, booking=booking,
-                               error=f"Not enough free {gender.lower()} beds for {n} people. Nothing was allotted.")
-            plans.append((gender, p))
+                return jsonify(ok=False, error=f"Payment ID '{pid}' not found in Registrations.")
 
-        for gender, p in plans:
-            write_group_plan(cur, p, booking, gender)
-        given = rooms_of(cur, pid)
-        upsert_allotment_log(cur, booking, given)
-        bump_allotments_version(cur)
-        if sheets_sync.is_configured():
-            sheets_sync.enqueue_outbox(cur, "allocations")
-            sheets_sync.enqueue_outbox(cur, "allotted_rooms")
-        conn.commit()
-
-        sheets_sync.wake_outbox_worker(get_conn)
-
-        occupant_details(cur, given)
-        return jsonify(ok=True, booking=booking, rooms=given,
-                       members=member_list(given, pid, booking["males"], booking["females"]))
-    except Exception as e:
-        if conn is not None:
-            try:
+            if booking["locked"]:
+                leader = booking["merged_into"]
                 conn.rollback()
-            except Exception:
-                pass
-        app.logger.exception("scan failed for %s", pid)
-        return jsonify(ok=False, error=f"Server error: {e}"), 500
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+                return jsonify(
+                    ok=False, locked=True, booking=booking,
+                    error=f"This QR is LOCKED (merged into {leader['payment_id']} - {leader['name']}). "
+                          f"Scan {leader['payment_id']} instead.",
+                )
+
+            # Already allotted? -> error + room details + who is in them
+            existing = rooms_of(cur, pid)
+            if existing:
+                occupant_details(cur, existing)
+                conn.rollback()
+                return jsonify(ok=False, already=True,
+                               error="This QR is ALREADY allotted. No new rooms given.",
+                               booking=booking, rooms=existing,
+                               members=member_list(existing, pid, booking["males"], booking["females"]))
+
+            if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
+                m["males"] < 0 or m["females"] < 0 for m in booking.get("merged_members") or []
+            ):
+                conn.rollback()
+                return jsonify(ok=False, error="Invalid registration: negative participant count is not allowed.", booking=booking), 400
+
+            if booking["males"] + booking["females"] == 0:
+                conn.rollback()
+                return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking)
+
+            # Plan boys and girls first; write nothing unless BOTH fit.
+            plans = []
+            for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
+                if n == 0:
+                    continue
+                p = plan_gender(load_rooms(cur, gender), n)
+                if p is None:
+                    conn.rollback()
+                    return jsonify(ok=False, booking=booking,
+                                   error=f"Not enough free {gender.lower()} beds for {n} people. Nothing was allotted.")
+                plans.append((gender, p))
+
+            for gender, p in plans:
+                write_group_plan(cur, p, booking, gender)
+            given = rooms_of(cur, pid)
+            upsert_allotment_log(cur, booking, given)
+            bump_allotments_version(cur)
+            if sheets_sync.is_configured():
+                sheets_sync.enqueue_outbox(cur, "allocations")
+                sheets_sync.enqueue_outbox(cur, "allotted_rooms")
+            conn.commit()
+
+            sheets_sync.wake_outbox_worker(get_conn)
+
+            occupant_details(cur, given)
+            return jsonify(ok=True, booking=booking, rooms=given,
+                           members=member_list(given, pid, booking["males"], booking["females"]))
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_tx, f"scan({pid})")
 
 
 @app.get("/api/stats")
@@ -1117,72 +1057,74 @@ def app_merge():
     if leader_pid == member_pid:
         return jsonify(ok=False, error="You cannot scan your own QR to merge."), 400
 
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        lock_for_allotment(cur)
+    def _tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            lock_for_allotment(cur)
 
-        leader = find_booking(cur, leader_pid)
-        if not leader:
-            conn.rollback()
-            return jsonify(ok=False, error=f"Your Payment ID '{leader_pid}' was not found."), 404
-        if leader["locked"]:
-            conn.rollback()
-            return jsonify(
-                ok=False,
-                error=f"Your QR is already locked (merged into {leader['merged_into']['payment_id']}). "
-                      "Only an unlocked group leader can add friends.",
-            ), 400
-        if rooms_of(cur, leader_pid):
-            conn.rollback()
-            return jsonify(ok=False, error="Your group is already allotted rooms; cannot add more members."), 400
-
-        member = find_booking(cur, member_pid)
-        if not member:
-            conn.rollback()
-            return jsonify(ok=False, error=f"Scanned QR '{member_pid}' not found in Registrations."), 404
-        if member["locked"]:
-            conn.rollback()
-            return jsonify(
-                ok=False,
-                error=f"QR '{member_pid}' is already locked (merged into {member['merged_into']['payment_id']}).",
-            ), 400
-        if rooms_of(cur, member_pid):
-            conn.rollback()
-            return jsonify(ok=False, error=f"QR '{member_pid}' is already allotted rooms and cannot be merged."), 400
-
-        # Lock the friend's QR (and any sub-members they previously absorbed) under leader_pid.
-        cur.execute(
-            'UPDATE Registrations SET "Merged Into" = %s '
-            'WHERE "Payment ID" = %s OR "Merged Into" = %s '
-            'RETURNING "Payment ID"',
-            (leader_pid, member_pid, member_pid),
-        )
-        affected_pids = [r[0] for r in cur.fetchall()]
-        bump_allotments_version(cur)
-        if affected_pids and sheets_sync.is_configured():
-            sheets_sync.enqueue_outbox(cur, "registrations", affected_pids)
-        conn.commit()
-        sheets_sync.wake_outbox_worker(get_conn)
-
-        updated_leader = find_booking(cur, leader_pid)
-        return jsonify(ok=True, booking=updated_leader,
-                       message=f"{member['name']} ({member_pid}) joined your group.")
-    except Exception as e:
-        if conn is not None:
-            try:
+            leader = find_booking(cur, leader_pid)
+            if not leader:
                 conn.rollback()
-            except Exception:
-                pass
-        app.logger.exception("app_merge failed %s <- %s", leader_pid, member_pid)
-        return jsonify(ok=False, error=f"Server error: {e}"), 500
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+                return jsonify(ok=False, error=f"Your Payment ID '{leader_pid}' was not found."), 404
+            if leader["locked"]:
+                conn.rollback()
+                return jsonify(
+                    ok=False,
+                    error=f"Your QR is already locked (merged into {leader['merged_into']['payment_id']}). "
+                          "Only an unlocked group leader can add friends.",
+                ), 400
+            if rooms_of(cur, leader_pid):
+                conn.rollback()
+                return jsonify(ok=False, error="Your group is already allotted rooms; cannot add more members."), 400
+
+            member = find_booking(cur, member_pid)
+            if not member:
+                conn.rollback()
+                return jsonify(ok=False, error=f"Scanned QR '{member_pid}' not found in Registrations."), 404
+            if member["locked"]:
+                conn.rollback()
+                return jsonify(
+                    ok=False,
+                    error=f"QR '{member_pid}' is already locked (merged into {member['merged_into']['payment_id']}).",
+                ), 400
+            if rooms_of(cur, member_pid):
+                conn.rollback()
+                return jsonify(ok=False, error=f"QR '{member_pid}' is already allotted rooms and cannot be merged."), 400
+
+            # Lock the friend's QR (and any sub-members they previously absorbed) under leader_pid.
+            cur.execute(
+                'UPDATE Registrations SET "Merged Into" = %s '
+                'WHERE "Payment ID" = %s OR "Merged Into" = %s '
+                'RETURNING "Payment ID"',
+                (leader_pid, member_pid, member_pid),
+            )
+            affected_pids = [r[0] for r in cur.fetchall()]
+            bump_allotments_version(cur)
+            if affected_pids and sheets_sync.is_configured():
+                sheets_sync.enqueue_outbox(cur, "registrations", affected_pids)
+            conn.commit()
+            sheets_sync.wake_outbox_worker(get_conn)
+
+            updated_leader = find_booking(cur, leader_pid)
+            return jsonify(ok=True, booking=updated_leader,
+                           message=f"{member['name']} ({member_pid}) joined your group.")
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_tx, f"app_merge({leader_pid}<-{member_pid})")
 
 
 def _resolve_booking_by_input(cur, item):
@@ -1262,150 +1204,152 @@ def app_allot():
     if not val_res.get("ok", True):
         return jsonify(ok=False, retryable=True, error=val_res.get("error") or "Cannot verify room status with Google Sheets."), 503
 
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        timer.mark("db_conn")
-        lock_for_allotment(cur)
-        timer.mark("lock_wait")
+    def _tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            timer.mark("db_conn")
+            lock_for_allotment(cur)
+            timer.mark("lock_wait")
 
-        leader, leader_ident = _resolve_booking_by_input(cur, leader_input)
-        if not leader_ident:
-            conn.rollback()
-            return jsonify(ok=False, error="Leader QR / Payment ID or email is required."), 400
-        if not leader:
-            conn.rollback()
-            return jsonify(ok=False, error=f"Leader '{leader_ident}' not found in Registrations."), 404
-        if leader["locked"]:
-            l_info = leader["merged_into"]
-            l_rooms = rooms_of(cur, l_info["payment_id"])
-            conn.rollback()
-            msg = (
-                f"Already booked & allotted with leader {l_info['payment_id']} ({l_info['name']})."
-                if l_rooms
-                else f"Already merged with leader {l_info['payment_id']} ({l_info['name']}). Scan the leader QR instead."
-            )
-            return jsonify(ok=False, locked=True, booking=leader, rooms=l_rooms, error=msg), 400
-
-        leader_pid = leader["payment_id"]
-        existing = rooms_of(cur, leader_pid)
-        if existing:
-            occupant_details(cur, existing)
-            conn.rollback()
-            return jsonify(
-                ok=False, already=True, booking=leader, rooms=existing,
-                members=member_list(existing, leader_pid, leader["males"], leader["females"]),
-                error=f"Leader '{leader_pid}' is ALREADY allotted rooms.",
-            ), 409
-
-        # Merge any additional groups scanned/added by QR or email
-        affected_pids = []
-        seen_pids = {leader_pid}
-        for item in members_input:
-            member, m_ident = _resolve_booking_by_input(cur, item)
-            if not m_ident:
-                continue
-            if not member:
+            leader, leader_ident = _resolve_booking_by_input(cur, leader_input)
+            if not leader_ident:
                 conn.rollback()
-                return jsonify(ok=False, error=f"Group member '{m_ident}' not found in Registrations."), 404
-            m_pid = member["payment_id"]
-            if m_pid in seen_pids:
-                continue
-            seen_pids.add(m_pid)
-            if member["locked"]:
-                if member["merged_into"]["payment_id"] == leader_pid:
+                return jsonify(ok=False, error="Leader QR / Payment ID or email is required."), 400
+            if not leader:
+                conn.rollback()
+                return jsonify(ok=False, error=f"Leader '{leader_ident}' not found in Registrations."), 404
+            if leader["locked"]:
+                l_info = leader["merged_into"]
+                l_rooms = rooms_of(cur, l_info["payment_id"])
+                conn.rollback()
+                msg = (
+                    f"Already booked & allotted with leader {l_info['payment_id']} ({l_info['name']})."
+                    if l_rooms
+                    else f"Already merged with leader {l_info['payment_id']} ({l_info['name']}). Scan the leader QR instead."
+                )
+                return jsonify(ok=False, locked=True, booking=leader, rooms=l_rooms, error=msg), 400
+
+            leader_pid = leader["payment_id"]
+            existing = rooms_of(cur, leader_pid)
+            if existing:
+                occupant_details(cur, existing)
+                conn.rollback()
+                return jsonify(
+                    ok=False, already=True, booking=leader, rooms=existing,
+                    members=member_list(existing, leader_pid, leader["males"], leader["females"]),
+                    error=f"Leader '{leader_pid}' is ALREADY allotted rooms.",
+                ), 409
+
+            # Merge any additional groups scanned/added by QR or email
+            affected_pids = []
+            seen_pids = {leader_pid}
+            for item in members_input:
+                member, m_ident = _resolve_booking_by_input(cur, item)
+                if not m_ident:
                     continue
-                conn.rollback()
-                return jsonify(
-                    ok=False,
-                    error=f"'{m_pid}' ({member['name']}) is already merged into {member['merged_into']['payment_id']}.",
-                ), 400
-            if rooms_of(cur, m_pid):
-                conn.rollback()
-                return jsonify(
-                    ok=False,
-                    error=f"'{m_pid}' ({member['name']}) is already allotted rooms and cannot be added.",
-                ), 400
-            cur.execute(
-                'UPDATE Registrations SET "Merged Into" = %s '
-                'WHERE "Payment ID" = %s OR "Merged Into" = %s '
-                'RETURNING "Payment ID"',
-                (leader_pid, m_pid, m_pid),
-            )
-            affected_pids.extend(r[0] for r in cur.fetchall())
+                if not member:
+                    conn.rollback()
+                    return jsonify(ok=False, error=f"Group member '{m_ident}' not found in Registrations."), 404
+                m_pid = member["payment_id"]
+                if m_pid in seen_pids:
+                    continue
+                seen_pids.add(m_pid)
+                if member["locked"]:
+                    if member["merged_into"]["payment_id"] == leader_pid:
+                        continue
+                    conn.rollback()
+                    return jsonify(
+                        ok=False,
+                        error=f"'{m_pid}' ({member['name']}) is already merged into {member['merged_into']['payment_id']}.",
+                    ), 400
+                if rooms_of(cur, m_pid):
+                    conn.rollback()
+                    return jsonify(
+                        ok=False,
+                        error=f"'{m_pid}' ({member['name']}) is already allotted rooms and cannot be added.",
+                    ), 400
+                cur.execute(
+                    'UPDATE Registrations SET "Merged Into" = %s '
+                    'WHERE "Payment ID" = %s OR "Merged Into" = %s '
+                    'RETURNING "Payment ID"',
+                    (leader_pid, m_pid, m_pid),
+                )
+                affected_pids.extend(r[0] for r in cur.fetchall())
 
-        # Reload leader booking so males/females include newly merged members
-        booking = find_booking(cur, leader_pid)
-        timer.mark("lookup_merge")
-        if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
-            m["males"] < 0 or m["females"] < 0 for m in booking.get("merged_members") or []
-        ):
-            conn.rollback()
-            timer.log(400)
-            return jsonify(ok=False, error="Invalid registration: negative participant count is not allowed.", booking=booking), 400
-        if booking["males"] + booking["females"] == 0:
-            conn.rollback()
-            timer.log(400)
-            return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking), 400
-
-        plans = []
-        for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
-            if n == 0:
-                continue
-            p = plan_gender(load_rooms(cur, gender), n)
-            if p is None:
+            # Reload leader booking so males/females include newly merged members
+            booking = find_booking(cur, leader_pid)
+            timer.mark("lookup_merge")
+            if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
+                m["males"] < 0 or m["females"] < 0 for m in booking.get("merged_members") or []
+            ):
                 conn.rollback()
                 timer.log(400)
-                return jsonify(
-                    ok=False, booking=booking,
-                    error=f"Not enough free {gender.lower()} beds for {n} people. Nothing was allotted.",
-                ), 400
-            plans.append((gender, p))
-        timer.mark("rooms_algo")
-
-        for gender, p in plans:
-            write_group_plan(cur, p, booking, gender)
-
-        given = rooms_of(cur, leader_pid)
-        upsert_allotment_log(cur, booking, given, note=note)
-        bump_allotments_version(cur)
-        if sheets_sync.is_configured():
-            if affected_pids:
-                sheets_sync.enqueue_outbox(cur, "registrations", affected_pids)
-            sheets_sync.enqueue_outbox(cur, "allocations")
-            sheets_sync.enqueue_outbox(cur, "allotted_rooms")
-        timer.mark("db_write")
-        conn.commit()
-        timer.mark("commit")
-
-        sheets_sync.wake_outbox_worker(get_conn)
-
-        occupant_details(cur, given)
-        timer.mark("response_prep")
-        timer.log(200)
-        return jsonify(
-            ok=True,
-            booking=booking,
-            rooms=given,
-            members=member_list(given, leader_pid, booking["males"], booking["females"]),
-            request_id=timer.req_id,
-            timing_ms=timer.total_ms(),
-        )
-    except Exception as e:
-        if conn is not None:
-            try:
+                return jsonify(ok=False, error="Invalid registration: negative participant count is not allowed.", booking=booking), 400
+            if booking["males"] + booking["females"] == 0:
                 conn.rollback()
-            except Exception:
-                pass
-        app.logger.exception("app_allot failed")
-        return jsonify(ok=False, error=f"Server error: {e}"), 500
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+                timer.log(400)
+                return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking), 400
+
+            plans = []
+            for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
+                if n == 0:
+                    continue
+                p = plan_gender(load_rooms(cur, gender), n)
+                if p is None:
+                    conn.rollback()
+                    timer.log(400)
+                    return jsonify(
+                        ok=False, booking=booking,
+                        error=f"Not enough free {gender.lower()} beds for {n} people. Nothing was allotted.",
+                    ), 400
+                plans.append((gender, p))
+            timer.mark("rooms_algo")
+
+            for gender, p in plans:
+                write_group_plan(cur, p, booking, gender)
+
+            given = rooms_of(cur, leader_pid)
+            upsert_allotment_log(cur, booking, given, note=note)
+            bump_allotments_version(cur)
+            if sheets_sync.is_configured():
+                if affected_pids:
+                    sheets_sync.enqueue_outbox(cur, "registrations", affected_pids)
+                sheets_sync.enqueue_outbox(cur, "allocations")
+                sheets_sync.enqueue_outbox(cur, "allotted_rooms")
+            timer.mark("db_write")
+            conn.commit()
+            timer.mark("commit")
+
+            sheets_sync.wake_outbox_worker(get_conn)
+
+            occupant_details(cur, given)
+            timer.mark("response_prep")
+            timer.log(200)
+            return jsonify(
+                ok=True,
+                booking=booking,
+                rooms=given,
+                members=member_list(given, leader_pid, booking["males"], booking["females"]),
+                request_id=timer.req_id,
+                timing_ms=timer.total_ms(),
+            )
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_tx, "app_allot")
 
 
 def _iso_utc(val):
@@ -1694,147 +1638,149 @@ def update_allotment_rooms(raw_pid):
     if not val_res.get("ok", True):
         return jsonify(ok=False, retryable=True, error=val_res.get("error") or "Cannot verify room status with Google Sheets."), 503
 
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        lock_for_allotment(cur)
+    def _tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            lock_for_allotment(cur)
 
-        booking = find_booking(cur, pid)
-        if not booking:
-            conn.rollback()
-            return jsonify(ok=False, error=f"Booking '{pid}' not found."), 404
-        if booking["locked"]:
-            conn.rollback()
-            return jsonify(ok=False, error=f"Booking '{pid}' is merged into {booking['merged_into']['payment_id']}."), 400
-
-        # Normalize and aggregate requested assignments
-        req_map = {}
-        for item in assignments:
-            hostel = str(item.get("hostel") or "").strip()
-            try:
-                room_no = int(item.get("room"))
-                beds = int(item.get("beds") or 0)
-            except (TypeError, ValueError):
+            booking = find_booking(cur, pid)
+            if not booking:
                 conn.rollback()
-                return jsonify(ok=False, error="Invalid room or bed count."), 400
-            if not hostel or beds <= 0:
-                continue
-            key = (hostel, room_no)
-            req_map[key] = req_map.get(key, 0) + beds
-
-        # Load room metadata for validation
-        room_lookup = {}
-        for gender in ("Boys", "Girls"):
-            for r in load_rooms(cur, gender):
-                r["type"] = gender
-                room_lookup[(r["hostel"], r["room"])] = r
-
-        req_boys = 0
-        req_girls = 0
-        for key, beds in req_map.items():
-            rm = room_lookup.get(key)
-            if not rm:
+                return jsonify(ok=False, error=f"Booking '{pid}' not found."), 404
+            if booking["locked"]:
                 conn.rollback()
-                return jsonify(ok=False, error=f"Room {key[0]} {key[1]} not found."), 404
-            if rm["type"] == "Boys":
-                req_boys += beds
-            else:
-                req_girls += beds
+                return jsonify(ok=False, error=f"Booking '{pid}' is merged into {booking['merged_into']['payment_id']}."), 400
 
-        if req_boys != booking["males"] or req_girls != booking["females"]:
-            conn.rollback()
-            return jsonify(
-                ok=False,
-                error=f"Assigned beds must match group size: need {booking['males']} Boys and {booking['females']} Girls "
-                      f"(got {req_boys} Boys, {req_girls} Girls).",
-            ), 400
+            # Normalize and aggregate requested assignments
+            req_map = {}
+            for item in assignments:
+                hostel = str(item.get("hostel") or "").strip()
+                try:
+                    room_no = int(item.get("room"))
+                    beds = int(item.get("beds") or 0)
+                except (TypeError, ValueError):
+                    conn.rollback()
+                    return jsonify(ok=False, error="Invalid room or bed count."), 400
+                if not hostel or beds <= 0:
+                    continue
+                key = (hostel, room_no)
+                req_map[key] = req_map.get(key, 0) + beds
 
-        # Remove existing beds for pid and all merged members from Allocations
-        # so any vacated rooms become immediately available ("unlocked") for new allocations.
-        touched_rooms = set()
-        group_pid_list = list(group_pids_of(cur, pid))
-        group_pid_set = set(group_pid_list)
-        cond = " OR ".join(f'"{c}" = ANY(%s)' for c in MEM_COLS)
-        cur.execute(
-            'SELECT "Hostel Name", "Room Number", ' + ", ".join(f'"{c}"' for c in MEM_COLS) +
-            f' FROM Allocations WHERE {cond}',
-            tuple([group_pid_list] * len(MEM_COLS)),
-        )
-        for row in cur.fetchall():
-            old_hostel, old_room = row[0], row[1]
-            touched_rooms.add((old_hostel, old_room))
-            new_mems = [None if m in group_pid_set else m for m in row[2:]]
-            if any(new_mems):
-                cur.execute(
-                    'UPDATE Allocations SET ' + ", ".join(f'"{c}" = %s' for c in MEM_COLS) +
-                    ' WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                    (*new_mems, old_hostel, old_room),
-                )
-            else:
-                cur.execute(
-                    'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                    (old_hostel, old_room),
-                )
+            # Load room metadata for validation
+            room_lookup = {}
+            for gender in ("Boys", "Girls"):
+                for r in load_rooms(cur, gender):
+                    r["type"] = gender
+                    room_lookup[(r["hostel"], r["room"])] = r
 
-        # Reload fresh room availability after clearing old beds, then write new beds per member ID
-        fresh_lookup = {}
-        for gender in ("Boys", "Girls"):
-            for r in load_rooms(cur, gender):
-                r["type"] = gender
-                fresh_lookup[(r["hostel"], r["room"])] = r
+            req_boys = 0
+            req_girls = 0
+            for key, beds in req_map.items():
+                rm = room_lookup.get(key)
+                if not rm:
+                    conn.rollback()
+                    return jsonify(ok=False, error=f"Room {key[0]} {key[1]} not found."), 404
+                if rm["type"] == "Boys":
+                    req_boys += beds
+                else:
+                    req_girls += beds
 
-        boys_plan, girls_plan = [], []
-        for key, beds in req_map.items():
-            rm = fresh_lookup[key]
-            if rm["free"] < beds:
+            if req_boys != booking["males"] or req_girls != booking["females"]:
                 conn.rollback()
                 return jsonify(
                     ok=False,
-                    error=f"Room {key[0]} {key[1]} only has {rm['free']} free beds (requested {beds}).",
+                    error=f"Assigned beds must match group size: need {booking['males']} Boys and {booking['females']} Girls "
+                          f"(got {req_boys} Boys, {req_girls} Girls).",
                 ), 400
-            if rm["type"] == "Boys":
-                boys_plan.append((rm, beds))
-            else:
-                girls_plan.append((rm, beds))
-            touched_rooms.add(key)
 
-        if boys_plan:
-            write_group_plan(cur, boys_plan, booking, "Boys")
-        if girls_plan:
-            write_group_plan(cur, girls_plan, booking, "Girls")
+            # Remove existing beds for pid and all merged members from Allocations
+            # so any vacated rooms become immediately available ("unlocked") for new allocations.
+            touched_rooms = set()
+            group_pid_list = list(group_pids_of(cur, pid))
+            group_pid_set = set(group_pid_list)
+            cond = " OR ".join(f'"{c}" = ANY(%s)' for c in MEM_COLS)
+            cur.execute(
+                'SELECT "Hostel Name", "Room Number", ' + ", ".join(f'"{c}"' for c in MEM_COLS) +
+                f' FROM Allocations WHERE {cond}',
+                tuple([group_pid_list] * len(MEM_COLS)),
+            )
+            for row in cur.fetchall():
+                old_hostel, old_room = row[0], row[1]
+                touched_rooms.add((old_hostel, old_room))
+                new_mems = [None if m in group_pid_set else m for m in row[2:]]
+                if any(new_mems):
+                    cur.execute(
+                        'UPDATE Allocations SET ' + ", ".join(f'"{c}" = %s' for c in MEM_COLS) +
+                        ' WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                        (*new_mems, old_hostel, old_room),
+                    )
+                else:
+                    cur.execute(
+                        'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                        (old_hostel, old_room),
+                    )
 
-        given = rooms_of(cur, pid)
-        upsert_allotment_log(cur, booking, given, note=note)
-        bump_allotments_version(cur)
-        if sheets_sync.is_configured():
-            sheets_sync.enqueue_outbox(cur, "allocations")
-            sheets_sync.enqueue_outbox(cur, "allotted_rooms")
-        conn.commit()
+            # Reload fresh room availability after clearing old beds, then write new beds per member ID
+            fresh_lookup = {}
+            for gender in ("Boys", "Girls"):
+                for r in load_rooms(cur, gender):
+                    r["type"] = gender
+                    fresh_lookup[(r["hostel"], r["room"])] = r
 
-        sheets_sync.wake_outbox_worker(get_conn)
+            boys_plan, girls_plan = [], []
+            for key, beds in req_map.items():
+                rm = fresh_lookup[key]
+                if rm["free"] < beds:
+                    conn.rollback()
+                    return jsonify(
+                        ok=False,
+                        error=f"Room {key[0]} {key[1]} only has {rm['free']} free beds (requested {beds}).",
+                    ), 400
+                if rm["type"] == "Boys":
+                    boys_plan.append((rm, beds))
+                else:
+                    girls_plan.append((rm, beds))
+                touched_rooms.add(key)
 
-        occupant_details(cur, given)
-        return jsonify(
-            ok=True,
-            booking=booking,
-            rooms=given,
-            members=member_list(given, pid, booking["males"], booking["females"]),
-        )
-    except Exception as e:
-        if conn is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-        app.logger.exception("update_allotment_rooms failed for %s", pid)
-        return jsonify(ok=False, error=f"Server error: {e}"), 500
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            if boys_plan:
+                write_group_plan(cur, boys_plan, booking, "Boys")
+            if girls_plan:
+                write_group_plan(cur, girls_plan, booking, "Girls")
+
+            given = rooms_of(cur, pid)
+            upsert_allotment_log(cur, booking, given, note=note)
+            bump_allotments_version(cur)
+            if sheets_sync.is_configured():
+                sheets_sync.enqueue_outbox(cur, "allocations")
+                sheets_sync.enqueue_outbox(cur, "allotted_rooms")
+            conn.commit()
+
+            sheets_sync.wake_outbox_worker(get_conn)
+
+            occupant_details(cur, given)
+            return jsonify(
+                ok=True,
+                booking=booking,
+                rooms=given,
+                members=member_list(given, pid, booking["males"], booking["females"]),
+            )
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_tx, f"update_allotment_rooms({pid})")
 
 
 @app.get("/api/settings/fill-order")
@@ -1930,43 +1876,45 @@ def manual_sync():
 @app.post("/api/reset")
 def reset_allotments():
     """Clear all Allocations, allotment_logs, and Merged Into in DB and sync empty state to Sheets."""
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        lock_for_allotment(cur)
-        ensure_allotment_logs_table(cur)
-        cur.execute("DELETE FROM Allocations")
-        cur.execute("DELETE FROM public.allotment_logs")
-        cur.execute(
-            'UPDATE Registrations SET "Merged Into" = NULL '
-            'WHERE "Merged Into" IS NOT NULL RETURNING "Payment ID"'
-        )
-        cleared_merged_pids = [r[0] for r in cur.fetchall()]
-        bump_allotments_version(cur)
-        if sheets_sync.is_configured():
-            if cleared_merged_pids:
-                sheets_sync.enqueue_outbox(cur, "registrations", cleared_merged_pids)
-            sheets_sync.enqueue_outbox(cur, "allocations")
-            sheets_sync.enqueue_outbox(cur, "allotted_rooms")
-        conn.commit()
-        if sheets_sync.is_configured():
-            sheets_sync.wake_outbox_worker(get_conn)
-        return jsonify(ok=True, message="All allotments and group merges cleared to 0.")
-    except Exception as e:
-        if conn is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-        app.logger.exception("reset_allotments failed")
-        return jsonify(ok=False, error=str(e)), 500
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    def _tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            lock_for_allotment(cur)
+            ensure_allotment_logs_table(cur)
+            cur.execute("DELETE FROM Allocations")
+            cur.execute("DELETE FROM public.allotment_logs")
+            cur.execute(
+                'UPDATE Registrations SET "Merged Into" = NULL '
+                'WHERE "Merged Into" IS NOT NULL RETURNING "Payment ID"'
+            )
+            cleared_merged_pids = [r[0] for r in cur.fetchall()]
+            bump_allotments_version(cur)
+            if sheets_sync.is_configured():
+                if cleared_merged_pids:
+                    sheets_sync.enqueue_outbox(cur, "registrations", cleared_merged_pids)
+                sheets_sync.enqueue_outbox(cur, "allocations")
+                sheets_sync.enqueue_outbox(cur, "allotted_rooms")
+            conn.commit()
+            if sheets_sync.is_configured():
+                sheets_sync.wake_outbox_worker(get_conn)
+            return jsonify(ok=True, message="All allotments and group merges cleared to 0.")
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_tx, "reset_allotments")
 
 
 @app.route("/api/sync/push", methods=["POST"])
@@ -1996,42 +1944,46 @@ def freeze_rooms_api():
     room_no = body.get("room")
     if not hostel:
         return jsonify(ok=False, error="Hostel name is required."), 400
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        ensure_phase3_schema(cur)
-        lock_for_allotment(cur)
-        if room_no is not None and str(room_no).strip() != "":
-            cur.execute(
-                'UPDATE Rooms SET "edit_frozen" = TRUE, "config_version" = COALESCE("config_version", 1) + 1 '
-                'WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                (hostel, int(room_no)),
-            )
-        else:
-            cur.execute(
-                'UPDATE Rooms SET "edit_frozen" = TRUE, "config_version" = COALESCE("config_version", 1) + 1 '
-                'WHERE "Hostel Name" = %s',
-                (hostel,),
-            )
-        affected = cur.rowcount
-        sheets_sync._bump_sync_state(cur, "rooms_config")
-        bump_allotments_version(cur)
-        conn.commit()
-        return jsonify(ok=True, frozen=affected, hostel=hostel, room=room_no)
-    except Exception as e:
-        if conn is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-        return jsonify(ok=False, error=str(e)), 500
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+
+    def _tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            lock_for_allotment(cur)
+            ensure_phase3_schema(cur)
+            if room_no is not None and str(room_no).strip() != "":
+                cur.execute(
+                    'UPDATE Rooms SET "edit_frozen" = TRUE, "config_version" = COALESCE("config_version", 1) + 1 '
+                    'WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                    (hostel, int(room_no)),
+                )
+            else:
+                cur.execute(
+                    'UPDATE Rooms SET "edit_frozen" = TRUE, "config_version" = COALESCE("config_version", 1) + 1 '
+                    'WHERE "Hostel Name" = %s',
+                    (hostel,),
+                )
+            affected = cur.rowcount
+            sheets_sync._bump_sync_state(cur, "rooms_config")
+            bump_allotments_version(cur)
+            conn.commit()
+            return jsonify(ok=True, frozen=affected, hostel=hostel, room=room_no)
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_tx, "freeze_rooms")
 
 
 @app.post("/api/rooms/unfreeze")
@@ -2053,42 +2005,45 @@ def unfreeze_rooms_api():
                 error=val_res.get("error") or "Cannot verify updated Sheet configuration before unfreezing.",
             ), 503
 
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        ensure_phase3_schema(cur)
-        lock_for_allotment(cur)
-        if room_no is not None and str(room_no).strip() != "":
-            cur.execute(
-                'UPDATE Rooms SET "edit_frozen" = FALSE, "config_version" = COALESCE("config_version", 1) + 1 '
-                'WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                (hostel, int(room_no)),
-            )
-        else:
-            cur.execute(
-                'UPDATE Rooms SET "edit_frozen" = FALSE, "config_version" = COALESCE("config_version", 1) + 1 '
-                'WHERE "Hostel Name" = %s',
-                (hostel,),
-            )
-        affected = cur.rowcount
-        sheets_sync._bump_sync_state(cur, "rooms_config")
-        bump_allotments_version(cur)
-        conn.commit()
-        return jsonify(ok=True, unfrozen=affected, hostel=hostel, room=room_no)
-    except Exception as e:
-        if conn is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-        return jsonify(ok=False, error=str(e)), 500
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    def _tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            lock_for_allotment(cur)
+            ensure_phase3_schema(cur)
+            if room_no is not None and str(room_no).strip() != "":
+                cur.execute(
+                    'UPDATE Rooms SET "edit_frozen" = FALSE, "config_version" = COALESCE("config_version", 1) + 1 '
+                    'WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                    (hostel, int(room_no)),
+                )
+            else:
+                cur.execute(
+                    'UPDATE Rooms SET "edit_frozen" = FALSE, "config_version" = COALESCE("config_version", 1) + 1 '
+                    'WHERE "Hostel Name" = %s',
+                    (hostel,),
+                )
+            affected = cur.rowcount
+            sheets_sync._bump_sync_state(cur, "rooms_config")
+            bump_allotments_version(cur)
+            conn.commit()
+            return jsonify(ok=True, unfrozen=affected, hostel=hostel, room=room_no)
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_tx, "unfreeze_rooms")
 
 
 @app.post("/api/webhooks/sheets-edit")
@@ -2120,49 +2075,52 @@ def webhook_sheets_edit():
         return jsonify(ok=False, error="Invalid webhook signature."), 401
 
     body = request.get_json(silent=True) or {}
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        ensure_phase3_schema(cur)
-        ensure_sync_state_table(cur)
-        lock_for_allotment(cur)
 
-        # Persistent replay protection
-        cur.execute("SELECT 1 FROM public.webhook_nonces WHERE nonce = %s", (nonce,))
-        if cur.fetchone() is not None:
-            conn.rollback()
-            return jsonify(ok=False, error="Replayed webhook nonce."), 401
-        from datetime import datetime, timedelta, timezone
-        exp_str = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
-        cur.execute(
-            "INSERT INTO public.webhook_nonces (nonce, expires_at) VALUES (%s, %s)",
-            (nonce, exp_str),
-        )
+    def _run_webhook_tx():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            lock_for_allotment(cur)
+            ensure_phase3_schema(cur)
+            ensure_sync_state_table(cur)
 
-        res = sheets_sync.apply_webhook_rows(
-            cur,
-            body.get("tab"),
-            body.get("headers") or [],
-            body.get("rows") or [],
-            edited_at_ms=body.get("edited_at_ms"),
-        )
-        conn.commit()
-        return jsonify(ok=True, **res)
-    except Exception as e:
-        if conn is not None:
-            try:
+            # Persistent replay protection
+            cur.execute("SELECT 1 FROM public.webhook_nonces WHERE nonce = %s", (nonce,))
+            if cur.fetchone() is not None:
                 conn.rollback()
-            except Exception:
-                pass
-        app.logger.exception("webhook_sheets_edit failed")
-        return jsonify(ok=False, error=str(e)), 500
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+                return jsonify(ok=False, error="Replayed webhook nonce."), 401
+            from datetime import datetime, timedelta, timezone
+            exp_str = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+            cur.execute(
+                "INSERT INTO public.webhook_nonces (nonce, expires_at) VALUES (%s, %s)",
+                (nonce, exp_str),
+            )
+
+            res = sheets_sync.apply_webhook_rows(
+                cur,
+                body.get("tab"),
+                body.get("headers") or [],
+                body.get("rows") or [],
+                edited_at_ms=body.get("edited_at_ms"),
+            )
+            conn.commit()
+            return jsonify(ok=True, **res)
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return run_endpoint_tx(_run_webhook_tx, "webhook_sheets_edit")
 
 
 if __name__ == "__main__":

@@ -73,29 +73,8 @@ def _is_postgres_conn(conn):
 
 
 def ensure_outbox_table(cur):
-    """Create sheet_sync_outbox on demand (PostgreSQL & SQLite compatible)."""
+    """Schema managed via migrate_outbox_and_sync_state.sql; no runtime DDL."""
     global _outbox_table_ensured
-    if _outbox_table_ensured:
-        return
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS public.sheet_sync_outbox (
-            id SERIAL PRIMARY KEY,
-            job_key VARCHAR(120) NOT NULL,
-            kind VARCHAR(32) NOT NULL,
-            payload TEXT,
-            status VARCHAR(16) NOT NULL DEFAULT 'pending',
-            attempts INT NOT NULL DEFAULT 0,
-            next_run_at TIMESTAMP NOT NULL DEFAULT NOW(),
-            locked_at TIMESTAMP,
-            worker_id VARCHAR(64),
-            claim_token VARCHAR(64),
-            last_error TEXT,
-            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-        )
-        """
-    )
     _outbox_table_ensured = True
 
 
@@ -186,57 +165,84 @@ def enqueue_outbox(cur, kind, payload=None):
     return None
 
 
+def _is_deadlock_error(exc):
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate in ("40P01", "40001"):
+        return True
+    cls_name = type(exc).__name__
+    return cls_name in ("DeadlockDetected", "SerializationFailure") or "deadlock detected" in str(exc).lower()
+
+
+def _run_sync_deadlock_retry(fn, max_attempts=3):
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            if not _is_deadlock_error(exc) or attempt + 1 >= max_attempts:
+                raise
+            log.warning("Transient deadlock in sheets_sync (attempt %s/%s); retrying", attempt + 1, max_attempts)
+            time.sleep(0.02 + (attempt * 0.03))
+
+
 def _claim_next_outbox_job(get_conn, ignore_backoff=False):
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        ensure_outbox_table(cur)
-        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-        stale_cutoff = (now_utc - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
-        now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
-        skip_locked = " FOR UPDATE SKIP LOCKED" if _is_postgres_conn(conn) else ""
-        failed_cond = "status = 'failed'" if ignore_backoff else "status = 'failed' AND next_run_at <= %s"
-        params = (stale_cutoff,) if ignore_backoff else (now_str, stale_cutoff)
-        cur.execute(
-            "SELECT id, kind, payload, attempts FROM public.sheet_sync_outbox "
-            f"WHERE (status = 'pending' OR ({failed_cond}) OR (status = 'processing' AND locked_at <= %s)) "
-            f"ORDER BY id ASC LIMIT 1{skip_locked}",
-            params,
-        )
-        row = cur.fetchone()
-        if not row:
+    def _once():
+        conn = None
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            ensure_outbox_table(cur)
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            stale_cutoff = (now_utc - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+            now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+            skip_locked = " FOR UPDATE SKIP LOCKED" if _is_postgres_conn(conn) else ""
+            failed_cond = "status = 'failed'" if ignore_backoff else "status = 'failed' AND next_run_at <= %s"
+            params = (stale_cutoff,) if ignore_backoff else (now_str, stale_cutoff)
+            cur.execute(
+                "SELECT id, kind, payload, attempts FROM public.sheet_sync_outbox "
+                f"WHERE (status = 'pending' OR ({failed_cond}) OR (status = 'processing' AND locked_at <= %s)) "
+                f"ORDER BY id ASC LIMIT 1{skip_locked}",
+                params,
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.commit()
+                return None
+            job_id, kind, raw_payload, attempts = row
+            claim_token = secrets.token_hex(8)
+            cur.execute(
+                "UPDATE public.sheet_sync_outbox "
+                "SET status = 'processing', locked_at = %s, worker_id = %s, claim_token = %s, updated_at = %s "
+                "WHERE id = %s",
+                (now_str, _WORKER_ID, claim_token, now_str, job_id),
+            )
             conn.commit()
+            return {
+                "id": job_id,
+                "kind": kind,
+                "payload": json.loads(raw_payload) if raw_payload else None,
+                "attempts": int(attempts or 0),
+                "claim_token": claim_token,
+            }
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            if _is_deadlock_error(exc):
+                raise
             return None
-        job_id, kind, raw_payload, attempts = row
-        claim_token = secrets.token_hex(8)
-        cur.execute(
-            "UPDATE public.sheet_sync_outbox "
-            "SET status = 'processing', locked_at = %s, worker_id = %s, claim_token = %s, updated_at = %s "
-            "WHERE id = %s",
-            (now_str, _WORKER_ID, claim_token, now_str, job_id),
-        )
-        conn.commit()
-        return {
-            "id": job_id,
-            "kind": kind,
-            "payload": json.loads(raw_payload) if raw_payload else None,
-            "attempts": int(attempts or 0),
-            "claim_token": claim_token,
-        }
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    try:
+        return _run_sync_deadlock_retry(_once)
     except Exception:
-        if conn is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
         return None
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
 
 def _complete_outbox_job(get_conn, job_id, claim_token):
@@ -403,26 +409,12 @@ def _record_failed_push(kind, payload, err, get_conn=None):
 
 
 def _persist_retry_job(get_conn, kind, payload, err_msg):
+    """Enqueue failed sync job into durable public.sheet_sync_outbox without runtime DDL."""
     conn = None
     try:
         conn = get_conn()
         cur = conn.cursor()
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS sheet_sync_queue (
-                id SERIAL PRIMARY KEY,
-                kind VARCHAR(32) NOT NULL,
-                payload TEXT,
-                attempts INT NOT NULL DEFAULT 1,
-                last_error TEXT,
-                created_at TIMESTAMP NOT NULL DEFAULT NOW()
-            )
-            """
-        )
-        cur.execute(
-            "INSERT INTO sheet_sync_queue (kind, payload, last_error) VALUES (%s, %s, %s)",
-            (kind, json.dumps(payload), err_msg),
-        )
+        enqueue_outbox(cur, kind, payload=payload, job_key=kind)
         conn.commit()
     except Exception:
         if conn is not None:
@@ -1337,27 +1329,34 @@ def _run_pull_once(get_conn, max_age=0.0, include_allocations=True):
         lock_conn = _acquire_dist_sheet_lock(get_conn, try_only=True)
         if lock_conn is False:
             return {"synced": False, "reason": "Another worker is syncing Sheets."}
-        conn = None
+        def _do_pull():
+            conn = None
+            try:
+                conn = get_conn()
+                return sync_all_from_sheet(conn, include_allocations=include_allocations)
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
         try:
-            conn = get_conn()
-            counts = sync_all_from_sheet(conn, include_allocations=include_allocations)
+            counts = _run_sync_deadlock_retry(_do_pull)
             _last_pull_ts = time.monotonic()
             return {"synced": True, **counts}
         except Exception as e:
-            if conn is not None:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
             log.exception("Failed to pull Google Sheet into DB")
             return {"synced": False, "error": str(e)}
         finally:
             _release_dist_sheet_lock(lock_conn)
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
 
 
 def pull_sheet_to_db(get_conn, force=False):

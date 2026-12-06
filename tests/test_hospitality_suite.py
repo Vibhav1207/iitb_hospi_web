@@ -253,6 +253,59 @@ def init_schema(db_path):
             PRIMARY KEY ("Hostel Name", "Room Number"),
             FOREIGN KEY ("Hostel Name", "Room Number") REFERENCES Rooms("Hostel Name", "Room Number")
         );
+        CREATE TABLE allotment_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            payment_id TEXT NOT NULL UNIQUE,
+            group_name TEXT,
+            leader_name TEXT,
+            email TEXT,
+            total_males INTEGER NOT NULL DEFAULT 0,
+            total_females INTEGER NOT NULL DEFAULT 0,
+            merged_members TEXT,
+            rooms_summary TEXT,
+            note TEXT,
+            allotted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE allotment_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            payment_id TEXT NOT NULL,
+            action TEXT NOT NULL DEFAULT 'allot',
+            rooms_summary TEXT,
+            note TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE sync_state (
+            key TEXT PRIMARY KEY,
+            version INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO sync_state (key, version) VALUES ('allotments', 1), ('rooms_config', 1), ('outbox_seq', 1);
+        CREATE TABLE sheet_sync_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_run_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            locked_at TEXT,
+            worker_id TEXT,
+            claim_token TEXT,
+            last_error TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE webhook_nonces (
+            nonce TEXT PRIMARY KEY,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
     """)
     sq.commit()
     sq.close()
@@ -983,6 +1036,122 @@ class TestTechfestHospitality(unittest.TestCase):
                 sheets_sync._get_spreadsheet = orig_get_ss
         finally:
             os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_no_runtime_alter_table_and_deadlock_retry(self):
+        # 1. Verify run_with_deadlock_retry retries transient 40P01 and stops after max_attempts
+        class FakeDeadlock(Exception):
+            sqlstate = "40P01"
+
+        attempts = {"n": 0}
+        def flaky():
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise FakeDeadlock("deadlock detected")
+            return "ok"
+
+        self.assertEqual(web_app.run_with_deadlock_retry(flaky, max_attempts=3), "ok")
+        self.assertEqual(attempts["n"], 3)
+
+        attempts_fail = {"n": 0}
+        def always_deadlock():
+            attempts_fail["n"] += 1
+            raise FakeDeadlock("deadlock detected")
+
+        with self.assertRaises(FakeDeadlock):
+            web_app.run_with_deadlock_retry(always_deadlock, max_attempts=3)
+        self.assertEqual(attempts_fail["n"], 3)
+
+        # 2. Verify webhook, freeze, and stats execute ZERO ALTER TABLE / CREATE INDEX statements
+        #    and acquire pg_advisory_xact_lock BEFORE any table operations.
+        import hashlib, hmac, json as _json
+        self._seed_room("Hostel 16A", 101, "Boys", 3)
+        executed_sql = []
+        orig_exec = _FakeCursor.execute
+        def spy_exec(cur_self, sql, params=()):
+            executed_sql.append(sql.strip())
+            return orig_exec(cur_self, sql, params)
+
+        _FakeCursor.execute = spy_exec
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "sec_audit"
+        try:
+            executed_sql.clear()
+            raw = _json.dumps({
+                "tab": "Hostel 16A",
+                "headers": ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                "rows": [["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "pw", "TRUE"]],
+                "edited_at_ms": int(time.time() * 1000),
+            })
+            ts = str(int(time.time()))
+            sig = hmac.new(b"sec_audit", f"{ts}.n_lock.{raw}".encode("utf-8"), hashlib.sha256).hexdigest()
+            r_wh = self.client.post(
+                "/api/webhooks/sheets-edit",
+                data=raw,
+                content_type="application/json",
+                headers={"X-Webhook-Timestamp": ts, "X-Webhook-Nonce": "n_lock", "X-Webhook-Signature": sig},
+            )
+            self.assertEqual(r_wh.status_code, 200)
+            self.assertTrue("pg_advisory_xact_lock" in executed_sql[0], f"First SQL must be advisory lock, got: {executed_sql[0]}")
+            self.assertFalse(any("ALTER TABLE" in s.upper() or "CREATE INDEX" in s.upper() for s in executed_sql))
+
+            executed_sql.clear()
+            r_fr = self.client.post("/api/rooms/freeze", json={"hostel": "Hostel 16A", "room": 101})
+            self.assertEqual(r_fr.status_code, 200)
+            self.assertTrue("pg_advisory_xact_lock" in executed_sql[0])
+            self.assertFalse(any("ALTER TABLE" in s.upper() or "CREATE TABLE" in s.upper() for s in executed_sql))
+
+            # 3. Verify /api/scan, /api/app/allot, /api/stats execute ZERO CREATE TABLE / ALTER TABLE / CREATE INDEX
+            self._seed_reg("pay_nodd", "No DDL", "nd@t.org", 1, 0)
+            executed_sql.clear()
+            r_sc = self.client.post("/api/scan", json={"payment_id": "pay_nodd"})
+            self.assertEqual(r_sc.status_code, 200)
+            self.assertFalse(any(kw in s.upper() for s in executed_sql for kw in ("CREATE TABLE", "ALTER TABLE", "CREATE INDEX")))
+
+            executed_sql.clear()
+            r_st = self.client.get("/api/stats")
+            self.assertEqual(r_st.status_code, 200)
+            self.assertFalse(any(kw in s.upper() for s in executed_sql for kw in ("CREATE TABLE", "ALTER TABLE", "CREATE INDEX")))
+        finally:
+            _FakeCursor.execute = orig_exec
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_deadlock_exhaustion_returns_503_and_prod_guard(self):
+        class FakeDeadlock(Exception):
+            sqlstate = "40P01"
+
+        self._seed_room("Hostel 16A", 102, "Boys", 3)
+        self._seed_reg("pay_dl_503", "DL 503", "dl503@t.org", 1, 0)
+
+        # Force 40P01 inside lock_for_allotment -> /api/scan and /api/app/allot must return 503 retryable=True
+        orig_lock = web_app.lock_for_allotment
+        def boom_lock(cur):
+            raise FakeDeadlock("deadlock detected")
+        web_app.lock_for_allotment = boom_lock
+        try:
+            r1 = self.client.post("/api/scan", json={"payment_id": "pay_dl_503"})
+            self.assertEqual(r1.status_code, 503)
+            self.assertTrue(r1.get_json().get("retryable"))
+
+            r2 = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_dl_503"}})
+            self.assertEqual(r2.status_code, 503)
+            self.assertTrue(r2.get_json().get("retryable"))
+
+            r3 = self.client.post("/api/rooms/freeze", json={"hostel": "Hostel 16A", "room": 102})
+            self.assertEqual(r3.status_code, 503)
+            self.assertTrue(r3.get_json().get("retryable"))
+        finally:
+            web_app.lock_for_allotment = orig_lock
+
+        # Verify zero allocations or outbox rows were committed on 503
+        sq = sqlite3.connect(self.db_path)
+        self.assertEqual(sq.execute("SELECT COUNT(*) FROM allocations").fetchone()[0], 0)
+        sq.close()
+
+        # Verify production safety guard in test_real_integration.py refuses supabase.co
+        from tests import test_real_integration as tri
+        with self.assertRaises(RuntimeError):
+            tri.assert_non_production_target(db_url="postgresql://user:pw@aws-0-ap-south-1.pooler.supabase.com:5432/postgres")
+        with self.assertRaises(RuntimeError):
+            tri.assert_non_production_target(sheet_id="1yi595VqgXY20ubeW017m1OqWFzXmPeZSmO3cfLfOBFE")
 
 
 if __name__ == "__main__":

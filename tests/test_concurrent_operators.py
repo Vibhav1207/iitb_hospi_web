@@ -14,6 +14,9 @@ import requests
 BASE_URL = os.environ.get("BASE_URL", "http://127.0.0.1:5000").rstrip("/")
 DESK_PASSWORD = os.environ.get("DESK_PASSWORD", "techfest2026")
 
+if not any(h in BASE_URL.lower() for h in ("127.0.0.1", "localhost")):
+    raise RuntimeError(f"REFUSING TO RUN: BASE_URL '{BASE_URL}' is not a local server.")
+
 
 def login_operator():
     r = requests.post(f"{BASE_URL}/api/app/desk-login", json={"password": DESK_PASSWORD}, timeout=10)
