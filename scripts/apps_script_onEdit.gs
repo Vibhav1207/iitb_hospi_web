@@ -48,6 +48,23 @@ function onSheetEdit(e) {
     .getRange(1, 1, 1, lastCol)
     .getValues()[0];
 
+  var syncStatusCol = 0;
+  var roomCol = 0;
+  for (var c = 0; c < headers.length; c++) {
+    var hLower = String(headers[c] || "").trim().toLowerCase();
+    if (hLower === "sync status") syncStatusCol = c + 1;
+    if (hLower === "room number" || hLower === "room no") roomCol = c + 1;
+  }
+
+  // Loop prevention: ignore edits strictly to the backend-managed Sync Status column
+  if (
+    syncStatusCol > 0 &&
+    e.range.getColumn() === syncStatusCol &&
+    e.range.getNumColumns() === 1
+  ) {
+    return;
+  }
+
   var values = sheet
     .getRange(startRow, 1, numRows, lastCol)
     .getValues();
@@ -116,6 +133,33 @@ function onSheetEdit(e) {
       " | Tab: " + tabName +
       " | Duration: " + duration + " ms"
     );
+  }
+
+  // Write per-room Sync Status ("Safe to edit", "Synced", or "Error: ...") back to the Sheet
+  if (syncStatusCol > 0) {
+    try {
+      var resData = JSON.parse(response.getContentText() || "{}");
+      if (resData && Array.isArray(resData.statuses) && resData.statuses.length > 0) {
+        var statusByRoom = {};
+        for (var s = 0; s < resData.statuses.length; s++) {
+          var item = resData.statuses[s];
+          if (item && item.room !== undefined && item.sync_status !== undefined) {
+            statusByRoom[String(item.room).trim()] = String(item.sync_status);
+          }
+        }
+        for (var i = 0; i < values.length; i++) {
+          var rmKey = roomCol > 0 ? String(values[i][roomCol - 1]).trim() : "";
+          if (rmKey && statusByRoom[rmKey] !== undefined) {
+            var nextStatus = statusByRoom[rmKey];
+            if (String(values[i][syncStatusCol - 1] || "").trim() !== nextStatus) {
+              sheet.getRange(startRow + i, syncStatusCol).setValue(nextStatus);
+            }
+          }
+        }
+      }
+    } catch (parseErr) {
+      console.warn("Could not parse Sync Status from webhook response: " + parseErr);
+    }
   }
 
   // Log successful synchronization request

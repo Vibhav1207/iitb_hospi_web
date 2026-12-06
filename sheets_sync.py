@@ -814,18 +814,29 @@ def _rooms_worksheets(ss, all_ws=None, use_cache=False):
     return result
 
 
+def _cached_room_tab_titles(ss):
+    """Return cached room tab title strings without calling ss.worksheet(t) per tab."""
+    ss_key = getattr(ss, "id", id(ss))
+    with _room_tabs_cache_lock:
+        if _room_tabs_cache_key == ss_key and _room_tabs_cache_titles and (time.monotonic() - _room_tabs_cache_ts) < 60.0:
+            return list(_room_tabs_cache_titles)
+    return None
+
+
 def read_room_records(ss, use_cache=False):
     """Room rows from the single 'Rooms' tab OR one tab per hostel, in 1 batch_get."""
-    room_ws = _rooms_worksheets(ss, use_cache=use_cache)
-    if not room_ws:
-        return []
-    ranges = [f"'{ws.title}'!A:Z" for ws in room_ws]
+    titles = _cached_room_tab_titles(ss) if use_cache else None
+    if not titles:
+        room_ws = _rooms_worksheets(ss, use_cache=False)
+        if not room_ws:
+            return []
+        titles = [str(ws.title).strip() for ws in room_ws]
+    ranges = [f"'{t}'!A:Z" for t in titles]
     res = ss.values_batch_get(ranges)
     value_ranges = res.get("valueRanges", [])
 
     by_key = {}
-    for ws, vr in zip(room_ws, value_ranges):
-        tab_name = str(ws.title).strip()
+    for tab_name, vr in zip(titles, value_ranges):
         for row in _rows_to_records(vr.get("values", [])):
             hostel = str(row.get("Hostel Name") or row.get("Hostel") or "").strip()
             if not hostel and tab_name.lower() not in ("rooms", "room", "all rooms"):
@@ -1414,8 +1425,16 @@ _last_rooms_pull_ts = 0.0
 _rooms_pull_lock = threading.Lock()
 
 
-def _upsert_room_records_diff(cur, room_records, edited_at_ms=None):
-    """Upsert room rows into DB only when values actually changed; preserves edit_frozen."""
+def _get_editing_flag(rec):
+    """Return True/False if the record has an Editing column, or None if absent."""
+    for k, v in rec.items():
+        if str(k).strip().lower() == "editing":
+            return _to_bool(v)
+    return None
+
+
+def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_details=False):
+    """Upsert room rows into DB only when values actually changed; handles Editing Mode safely."""
     cur.execute(
         'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
         '"Lock Put", "Password", "Cleaning", COALESCE("edit_frozen", FALSE), "sheet_updated_at" '
@@ -1435,12 +1454,26 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None):
             "sheet_updated_at": row[9],
         }
 
+    cur.execute(
+        'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
+        'FROM Allocations'
+    )
+    occupied = {}
+    for row in cur.fetchall():
+        key = (str(row[0]).strip(), _to_int(row[1], default=-1))
+        cnt = sum(1 for m in row[2:] if m and str(m).strip())
+        occupied[key] = occupied.get(key, 0) + cnt
+
     edited_dt = None
     if edited_at_ms:
         edited_dt = datetime.fromtimestamp(float(edited_at_ms) / 1000.0, tz=timezone.utc).replace(tzinfo=None)
 
     changed_params = []
+    freeze_params = []
     skipped_older = 0
+    statuses = []
+    errors = []
+
     for rm in room_records:
         hostel = str(rm.get("Hostel Name", "")).strip()
         room_no = _to_int(rm.get("Room Number"), default=-1)
@@ -1457,40 +1490,141 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None):
                     continue
             except Exception:
                 pass
+
+        editing_flag = _get_editing_flag(rm)
+        used_beds = occupied.get((hostel, room_no), 0)
+
+        # Case 1: Editing = TRUE -> freeze ONLY this room; keep existing occupants & config intact.
+        if editing_flag is True:
+            if prev:
+                if not prev["frozen"]:
+                    freeze_params.append((hostel, room_no, edited_dt))
+                elif edited_dt:
+                    freeze_params.append((hostel, room_no, edited_dt))
+                statuses.append({
+                    "hostel": hostel,
+                    "room": room_no,
+                    "sync_status": "Safe to edit",
+                    "frozen": True,
+                })
+                continue
+            # Brand-new room added with Editing = TRUE: insert as frozen so it is not allottable yet.
+            cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
+            cap = max(1, _to_int(cap_raw, default=1))
+            bed = max(0, _to_int(rm.get("Bed"), default=cap))
+            raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
+            htype = "Girls" if raw_type in ("girls", "girl", "female", "f") else "Boys"
+            pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
+            cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
+            lock_put = _to_bool(rm.get("Lock Put"))
+            changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, True, edited_dt))
+            statuses.append({
+                "hostel": hostel,
+                "room": room_no,
+                "sync_status": "Safe to edit",
+                "frozen": True,
+            })
+            continue
+
         cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
-        cap = _to_int(cap_raw, default=1)
-        bed = _to_int(rm.get("Bed"), default=cap)
+        cap_parsed = _to_int(cap_raw, default=-1)
+        bed_raw = rm.get("Bed")
+        bed_parsed = _to_int(bed_raw, default=cap_parsed) if str(bed_raw if bed_raw is not None else "").strip() != "" else cap_parsed
+
         raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
+        type_err = None
         if raw_type in ("girls", "girl", "female", "f"):
             htype = "Girls"
         elif raw_type in ("boys", "boy", "male", "m"):
             htype = "Boys"
+        elif raw_type == "":
+            htype = (prev["type"] if prev else None) or "Boys"
         else:
             htype = (prev["type"] if prev else None) or "Boys"
+            type_err = f"Invalid Hostel Type '{raw_type}'"
+
+        if editing_flag is False:
+            err_msg = None
+            if cap_parsed < 1 or bed_parsed < 0:
+                err_msg = "Invalid Capacity or Bed count"
+            elif type_err:
+                err_msg = type_err
+            elif used_beds > 0 and prev and prev["type"] != htype:
+                err_msg = f"Room has {used_beds} allotted bed(s); cannot change Hostel Type"
+            else:
+                eff_cap = min(cap_parsed, bed_parsed, 5)
+                if used_beds > eff_cap:
+                    err_msg = f"{used_beds} beds already allotted (min effective capacity {used_beds})"
+
+            if err_msg:
+                # Keep room frozen (or freeze it) and do NOT apply invalid/unsafe configuration.
+                if prev and not prev["frozen"]:
+                    freeze_params.append((hostel, room_no, edited_dt))
+                statuses.append({
+                    "hostel": hostel,
+                    "room": room_no,
+                    "sync_status": f"Error: {err_msg}",
+                    "frozen": True,
+                    "error": err_msg,
+                })
+                errors.append({"hostel": hostel, "room": room_no, "error": err_msg})
+                continue
+
+        cap = cap_parsed if cap_parsed >= 1 else 1
+        bed = bed_parsed if bed_parsed >= 0 else cap
         pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
         cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
         lock_put = _to_bool(rm.get("Lock Put"))
-        if prev and (
-            prev["type"] == htype
+        target_frozen = False if editing_flag is False else (prev["frozen"] if prev else False)
+
+        unchanged = bool(
+            prev
+            and prev["type"] == htype
             and prev["cap"] == cap
             and prev["bed"] == bed
             and prev["lock_put"] == lock_put
             and prev["pwd"] == pwd
             and prev["cleaning"] == cleaning
-        ):
+            and prev["frozen"] == target_frozen
+        )
+        if editing_flag is False:
+            statuses.append({
+                "hostel": hostel,
+                "room": room_no,
+                "sync_status": "Synced",
+                "frozen": False,
+            })
+        if unchanged:
             continue
-        changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, edited_dt))
+        changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, target_frozen, edited_dt))
+
+    if freeze_params:
+        if edited_dt:
+            cur.executemany(
+                'UPDATE Rooms SET "edit_frozen" = TRUE, "sheet_updated_at" = %s, '
+                '"config_version" = COALESCE("config_version", 1) + 1 '
+                'WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                [(p[2], p[0], p[1]) for p in freeze_params],
+            )
+        else:
+            cur.executemany(
+                'UPDATE Rooms SET "edit_frozen" = TRUE, '
+                '"config_version" = COALESCE("config_version", 1) + 1 '
+                'WHERE "Hostel Name" = %s AND "Room Number" = %s',
+                [(p[0], p[1]) for p in freeze_params],
+            )
 
     if changed_params:
         if edited_dt:
             cur.executemany(
                 'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
-                '"Bed", "Lock Put", "Password", "Cleaning", "sheet_updated_at", "config_version") '
-                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1) '
+                '"Bed", "Lock Put", "Password", "Cleaning", "edit_frozen", "sheet_updated_at", "config_version") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1) '
                 'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
                 '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
                 '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
                 '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning", '
+                '"edit_frozen" = EXCLUDED."edit_frozen", '
                 '"sheet_updated_at" = EXCLUDED."sheet_updated_at", '
                 '"config_version" = COALESCE(Rooms."config_version", 1) + 1',
                 changed_params,
@@ -1498,21 +1632,31 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None):
         else:
             cur.executemany(
                 'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
-                '"Bed", "Lock Put", "Password", "Cleaning", "config_version") '
-                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1) '
+                '"Bed", "Lock Put", "Password", "Cleaning", "edit_frozen", "config_version") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1) '
                 'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
                 '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
                 '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
                 '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning", '
+                '"edit_frozen" = EXCLUDED."edit_frozen", '
                 '"config_version" = COALESCE(Rooms."config_version", 1) + 1',
                 [p[:-1] for p in changed_params],
             )
-    return len(changed_params), skipped_older
+
+    total_changed = len(changed_params) + len(freeze_params)
+    if return_details:
+        return total_changed, skipped_older, statuses, errors
+    return total_changed, skipped_older
+
+
+_rooms_val_cond = threading.Condition()
+_rooms_val_in_flight = False
+_rooms_val_last_result = None
 
 
 def validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5):
-    """Fail-closed pre-allotment room validation with bounded timeout and stale-snapshot guard."""
-    global _last_rooms_pull_ts
+    """Fail-closed pre-allotment room validation with single-flight coalescing and bounded wait."""
+    global _last_rooms_pull_ts, _rooms_val_in_flight, _rooms_val_last_result
     if not is_configured():
         return {"ok": True, "synced": False, "reason": "Google Sheets not configured."}
     now = time.monotonic()
@@ -1520,70 +1664,86 @@ def validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5):
         return {"ok": True, "synced": False, "reason": "Rooms data is already fresh."}
 
     deadline = time.monotonic() + total_timeout
-    with _push_cond:
-        while _pending_pushes > 0:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return {"ok": False, "retryable": True, "error": "Sheet sync in progress; please retry."}
-            _push_cond.wait(left)
 
-    with _rooms_pull_lock:
-        now = time.monotonic()
-        if max_age > 0 and ((now - _last_rooms_pull_ts) < max_age or (now - _last_pull_ts) < max_age):
-            return {"ok": True, "synced": False, "reason": "Rooms data is already fresh."}
+    # Single-flight coalescing: if another request is already validating Rooms, wait for its result
+    # instead of failing with 'Sheet sync in progress' or issuing a duplicate Sheets read.
+    with _rooms_val_cond:
+        if _rooms_val_in_flight:
+            while _rooms_val_in_flight:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return {"ok": False, "retryable": True, "error": "Room validation timed out; please retry."}
+                _rooms_val_cond.wait(left)
+            if _rooms_val_last_result is not None and (time.monotonic() - _last_rooms_pull_ts) < max(max_age, 0.5):
+                return dict(_rooms_val_last_result)
+        _rooms_val_in_flight = True
 
-        last_err = None
-        for attempt in range(2):
-            if time.monotonic() >= deadline:
-                break
-            conn = None
-            try:
-                conn = get_conn()
-                cur = conn.cursor()
-                pre_ver = _get_sync_state(cur, "rooms_config")
-                conn.rollback()
-                conn.close()
+    result = None
+    try:
+        with _rooms_pull_lock:
+            now = time.monotonic()
+            if max_age > 0 and ((now - _last_rooms_pull_ts) < max_age or (now - _last_pull_ts) < max_age):
+                result = {"ok": True, "synced": False, "reason": "Rooms data is already fresh."}
+                return result
+
+            last_err = None
+            for attempt in range(2):
+                if time.monotonic() >= deadline:
+                    break
                 conn = None
+                try:
+                    conn = get_conn()
+                    cur = conn.cursor()
+                    pre_ver = _get_sync_state(cur, "rooms_config")
+                    conn.rollback()
+                    conn.close()
+                    conn = None
 
-                with _sheet_lock:
                     ss = _get_spreadsheet()
                     room_records = read_room_records(ss, use_cache=(attempt == 0))
 
-                conn = get_conn()
-                cur = conn.cursor()
-                cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
-                curr_ver = _get_sync_state(cur, "rooms_config")
-                if curr_ver != pre_ver:
-                    conn.rollback()
-                    last_err = "Concurrent room configuration update detected."
-                    continue
-
-                changed, _ = _upsert_room_records_diff(cur, room_records)
-                if changed > 0:
-                    _bump_sync_state(cur, "rooms_config")
-                    _bump_sync_state(cur, "allotments")
-                conn.commit()
-                _last_rooms_pull_ts = time.monotonic()
-                return {"ok": True, "synced": True, "changed": changed}
-            except Exception as e:
-                last_err = str(e)
-                _invalidate_room_tabs_cache()
-                if conn is not None:
-                    try:
+                    conn = get_conn()
+                    cur = conn.cursor()
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+                    curr_ver = _get_sync_state(cur, "rooms_config")
+                    if curr_ver != pre_ver:
                         conn.rollback()
-                    except Exception:
-                        pass
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-        return {
-            "ok": False,
-            "retryable": True,
-            "error": f"Cannot verify live room status with Google Sheets ({last_err or 'timeout'}). Please retry.",
-        }
+                        last_err = "Concurrent room configuration update detected."
+                        continue
+
+                    changed, _ = _upsert_room_records_diff(cur, room_records)
+                    if changed > 0:
+                        _bump_sync_state(cur, "rooms_config")
+                        _bump_sync_state(cur, "allotments")
+                    conn.commit()
+                    _last_rooms_pull_ts = time.monotonic()
+                    result = {"ok": True, "synced": True, "changed": changed}
+                    return result
+                except Exception as e:
+                    last_err = str(e)
+                    _invalidate_room_tabs_cache()
+                    if conn is not None:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            result = {
+                "ok": False,
+                "retryable": True,
+                "error": f"Cannot verify live room status with Google Sheets ({last_err or 'timeout'}). Please retry.",
+            }
+            return result
+    finally:
+        with _rooms_val_cond:
+            _rooms_val_in_flight = False
+            _rooms_val_last_result = result
+            _rooms_val_cond.notify_all()
 
 
 def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
@@ -1600,11 +1760,19 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
             h = str(rec.get("Hostel Name") or rec.get("Hostel") or "").strip()
             if not h and tname.lower() not in ("rooms", "room", "all rooms"):
                 rec["Hostel Name"] = tname
-        changed, skipped = _upsert_room_records_diff(cur, recs, edited_at_ms=edited_at_ms)
+        changed, skipped, statuses, errors = _upsert_room_records_diff(
+            cur, recs, edited_at_ms=edited_at_ms, return_details=True
+        )
         if changed > 0:
             _bump_sync_state(cur, "rooms_config")
             _bump_sync_state(cur, "allotments")
-        return {"kind": "rooms", "changed": changed, "skipped_older": skipped}
+        return {
+            "kind": "rooms",
+            "changed": changed,
+            "skipped_older": skipped,
+            "statuses": statuses,
+            "errors": errors,
+        }
 
     if str(tab_name or "").strip().lower() == "registrations":
         changed = 0
@@ -1878,47 +2046,14 @@ def sync_all_from_sheet(conn, include_allocations=True):
         # 2. Upsert Rooms
         # A per-hostel tab may leave out Hostel Type / Capacity; keep the type already
         # known for that room instead of flipping it to Boys.
-        cur.execute('SELECT "Hostel Name", "Room Number", "Hostel Type" FROM Rooms')
-        existing_types = {
-            (str(h).strip(), _to_int(r, default=-1)): t
-            for h, r, t in cur.fetchall()
+        sheet_room_keys = {
+            (str(rm.get("Hostel Name", "")).strip(), _to_int(rm.get("Room Number"), default=-1))
+            for rm in room_records
+            if str(rm.get("Hostel Name", "")).strip() and _to_int(rm.get("Room Number"), default=-1) >= 0
         }
-
-        room_params = []
-        for rm in room_records:
-            hostel = str(rm.get("Hostel Name", "")).strip()
-            room_no = _to_int(rm.get("Room Number"), default=-1)
-            if not hostel or room_no < 0:
-                continue
-            cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
-            cap = _to_int(cap_raw, default=1)
-            bed = _to_int(rm.get("Bed"), default=cap)
-            raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
-            if raw_type in ("girls", "girl", "female", "f"):
-                htype = "Girls"
-            elif raw_type in ("boys", "boy", "male", "m"):
-                htype = "Boys"
-            else:
-                htype = existing_types.get((hostel, room_no)) or "Boys"
-            pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
-            cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
-            room_params.append((
-                hostel, room_no, htype, cap, bed,
-                _to_bool(rm.get("Lock Put")), pwd, cleaning,
-            ))
-        room_count = len(room_params)
-        if room_params:
-            cur.executemany(
-                'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
-                '"Bed", "Lock Put", "Password", "Cleaning") '
-                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s) '
-                'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
-                '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
-                '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
-                '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning"',
-                room_params,
-            )
-            sheet_room_keys = {(p[0], p[1]) for p in room_params}
+        room_count = len(sheet_room_keys)
+        if room_records:
+            _upsert_room_records_diff(cur, room_records)
             cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
             stale_rooms = [
                 (h, r) for h, r in cur.fetchall()
@@ -1927,6 +2062,7 @@ def sync_all_from_sheet(conn, include_allocations=True):
             if stale_rooms:
                 cur.executemany(
                     'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
+                    'AND COALESCE("edit_frozen", FALSE) = FALSE '
                     'AND NOT EXISTS (SELECT 1 FROM Allocations a '
                     'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
                     stale_rooms,
@@ -2012,9 +2148,10 @@ def sync_all_from_sheet(conn, include_allocations=True):
                     'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
                     stale_allocs,
                 )
-            if room_params and stale_rooms:
+            if sheet_room_keys and stale_rooms:
                 cur.executemany(
                     'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
+                    'AND COALESCE("edit_frozen", FALSE) = FALSE '
                     'AND NOT EXISTS (SELECT 1 FROM Allocations a '
                     'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
                     stale_rooms,
