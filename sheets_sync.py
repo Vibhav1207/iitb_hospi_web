@@ -1782,7 +1782,7 @@ _rooms_val_in_flight = False
 _rooms_val_last_result = None
 
 
-def validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5):
+def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
     """Fail-closed pre-allotment room validation with single-flight coalescing and bounded wait."""
     global _last_rooms_pull_ts, _rooms_val_in_flight, _rooms_val_last_result
     if not is_configured():
@@ -1802,7 +1802,7 @@ def validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5):
                 if left <= 0:
                     return {"ok": False, "retryable": True, "error": "Room validation timed out; please retry."}
                 _rooms_val_cond.wait(left)
-            if _rooms_val_last_result is not None and (time.monotonic() - _last_rooms_pull_ts) < max(max_age, 0.5):
+            if _rooms_val_last_result is not None and (time.monotonic() - _last_rooms_pull_ts) < max(max_age, 2.0):
                 return dict(_rooms_val_last_result)
         _rooms_val_in_flight = True
 

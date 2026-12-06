@@ -967,8 +967,8 @@ def scan():
     if not pid:
         return jsonify(ok=False, error="No Payment ID in QR."), 400
 
-    # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 1.5s.
-    val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5)
+    # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 8s.
+    val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0)
     timer.mark("sheet_val")
     if not val_res.get("ok", True):
         timer.log(503)
@@ -1431,8 +1431,8 @@ def app_allot():
     members_input = body.get("members") or []
     note = str(body.get("note") or "").strip() or None
 
-    # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 1.5s.
-    val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5)
+    # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 8s.
+    val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0)
     timer.mark("sheet_val")
     if not val_res.get("ok", True):
         timer.log(503)
@@ -1879,8 +1879,8 @@ def update_allotment_rooms(raw_pid):
     if not pid:
         return jsonify(ok=False, error="Payment ID is required."), 400
 
-    # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 1.5s.
-    val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.5, total_timeout=1.5)
+    # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 8s.
+    val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0)
     if not val_res.get("ok", True):
         return jsonify(ok=False, retryable=True, error=val_res.get("error") or "Cannot verify room status with Google Sheets."), 503
 
