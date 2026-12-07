@@ -228,7 +228,7 @@ function onSheetEdit(e) {
 function onSheetChange(e) {
   if (!e) return;
   var ct = String(e.changeType || "").toUpperCase();
-  if (ct !== "INSERT_GRID" && ct !== "OTHER") return;
+  if (ct !== "INSERT_GRID" && ct !== "REMOVE_GRID" && ct !== "OTHER") return;
 
   var props = PropertiesService.getScriptProperties();
   var url = props.getProperty("WEBHOOK_URL");

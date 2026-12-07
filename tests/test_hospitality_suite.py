@@ -1555,8 +1555,9 @@ class TestTechfestHospitality(unittest.TestCase):
             r_fo2 = self.client.get("/api/settings/fill-order").get_json()
             self.assertEqual(r_fo2["fill_order"]["Boys"], ["Hostel 15A", "Hostel 16A", "Hostel 17", "Hostel 19", "Hostel 20"])
 
-            # Add new room to existing hostel worksheet & temporarily remove Hostel 19 tab -> Hostel 19 rooms & Fill Order preserved!
+            # Add new room to existing hostel, change Hostel 20 Boys->Girls, & delete unallocated Hostel 19 tab
             fake_ss._tabs["Hostel 17"].rows.append(["Hostel 17", "202", "Boys", "2", "2", "TRUE", "p17b", "TRUE", "FALSE", "Synced"])
+            fake_ss._tabs["Hostel 20"].rows[1][2] = "Girls"
             del fake_ss._tabs["Hostel 19"]
             pull_res = sheets_sync.pull_sheet_to_db(web_app.get_conn, force=True)
             self.assertTrue(pull_res["synced"])
@@ -1565,7 +1566,11 @@ class TestTechfestHospitality(unittest.TestCase):
             cnt_19 = sq.execute('SELECT COUNT(*) FROM Rooms WHERE "Hostel Name"=?', ("Hostel 19",)).fetchone()[0]
             sq.close()
             self.assertEqual(cnt_17, 2)
-            self.assertEqual(cnt_19, 1)
+            self.assertEqual(cnt_19, 0)
+            r_fo3 = self.client.get("/api/settings/fill-order").get_json()
+            self.assertNotIn("Hostel 19", r_fo3["fill_order"]["Boys"])
+            self.assertNotIn("Hostel 20", r_fo3["fill_order"]["Boys"])
+            self.assertIn("Hostel 20", r_fo3["fill_order"]["Girls"])
 
             # Concurrent discovery + active allotment + manual fill-order update
             errs = []

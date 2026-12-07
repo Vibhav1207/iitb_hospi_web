@@ -2070,10 +2070,14 @@ DEFAULT_FILL_ORDER = {
 }
 
 
-def append_new_hostels_to_fill_order(cur, hostel_types):
-    """Append newly discovered (hostel, type) pairs to app_settings fill_order without altering existing entries."""
-    if not hostel_types:
-        return []
+def append_new_hostels_to_fill_order(cur, hostel_types, prune_missing=True):
+    """Sync app_settings fill_order with current Rooms: append new hostels, remove deleted or switched-gender ones."""
+    cur.execute('SELECT DISTINCT "Hostel Name", "Hostel Type" FROM Rooms WHERE "Hostel Type" IN (\'Boys\', \'Girls\')')
+    actual_by_type = {"Boys": set(), "Girls": set()}
+    for h, t in cur.fetchall():
+        if h and t in actual_by_type:
+            actual_by_type[t].add(str(h).strip())
+
     cur.execute("SELECT value FROM public.app_settings WHERE key = 'fill_order'")
     row = cur.fetchone()
     fill_order = {
@@ -2090,18 +2094,27 @@ def append_new_hostels_to_fill_order(cur, hostel_types):
         except Exception:
             pass
 
+    changed = False
+    if prune_missing and (actual_by_type["Boys"] or actual_by_type["Girls"]):
+        for g in ("Boys", "Girls"):
+            filtered = [h for h in fill_order[g] if h in actual_by_type[g]]
+            if filtered != fill_order[g]:
+                fill_order[g] = filtered
+                changed = True
+
     seen = {
         "Boys": set(fill_order["Boys"]),
         "Girls": set(fill_order["Girls"]),
     }
     added = []
-    for hname, htype in sorted(set((str(h).strip(), str(t).strip()) for h, t in hostel_types if h and t in ("Boys", "Girls"))):
+    for hname, htype in sorted(set((str(h).strip(), str(t).strip()) for h, t in (hostel_types or []) if h and t in ("Boys", "Girls"))):
         if hname not in seen[htype]:
             fill_order[htype].append(hname)
             seen[htype].add(hname)
             added.append((hname, htype))
+            changed = True
 
-    if added:
+    if changed:
         cur.execute(
             "INSERT INTO public.app_settings (key, value, updated_at) "
             "VALUES ('fill_order', %s, NOW()) "
@@ -2510,6 +2523,26 @@ def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0):
                 cur.execute('SELECT DISTINCT "Hostel Name" FROM Rooms')
                 before_hostels = {str(r[0]).strip() for r in cur.fetchall() if r[0]}
                 changed, _ = _upsert_room_records_diff(cur, room_records)
+                sheet_room_keys = {
+                    (str(rm.get("Hostel Name", "")).strip(), _to_int(rm.get("Room Number"), default=-1))
+                    for rm in room_records
+                    if str(rm.get("Hostel Name", "")).strip() and _to_int(rm.get("Room Number"), default=-1) >= 0
+                }
+                if sheet_room_keys:
+                    cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
+                    stale_rooms = [
+                        (h, r) for h, r in cur.fetchall()
+                        if (str(h).strip(), int(r)) not in sheet_room_keys
+                    ]
+                    if stale_rooms:
+                        cur.executemany(
+                            'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
+                            'AND COALESCE("edit_frozen", FALSE) = FALSE '
+                            'AND NOT EXISTS (SELECT 1 FROM Allocations a '
+                            'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
+                            stale_rooms,
+                        )
+                        changed += len(stale_rooms)
                 valid_pairs = {
                     (
                         str(rm.get("Hostel Name", "")).strip(),
@@ -2876,11 +2909,10 @@ def sync_all_from_sheet(conn, include_allocations=True):
         room_count = len(sheet_room_keys)
         if room_records:
             _upsert_room_records_diff(cur, room_records)
-            present_hostels = {h for h, _ in sheet_room_keys}
             cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
             stale_rooms = [
                 (h, r) for h, r in cur.fetchall()
-                if str(h).strip() in present_hostels and (str(h).strip(), int(r)) not in sheet_room_keys
+                if (str(h).strip(), int(r)) not in sheet_room_keys
             ]
             if stale_rooms:
                 cur.executemany(
@@ -2890,6 +2922,7 @@ def sync_all_from_sheet(conn, include_allocations=True):
                     'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
                     stale_rooms,
                 )
+            append_new_hostels_to_fill_order(cur, [])
 
         # 3. Upsert Allocations (skip if outbox has pending DB -> Sheet updates or changed mid-pull)
         alloc_count = 0
