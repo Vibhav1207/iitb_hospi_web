@@ -432,9 +432,11 @@
         if (!res.ok) return;
         const s = await res.json();
         if (!s.Boys || !s.Girls) return;
+        const bFallback = s.Boys.priority_2_free_beds ? ` <span class="muted">(N:${s.Boys.priority_1_free_beds} F:${s.Boys.priority_2_free_beds})</span>` : "";
+        const gFallback = s.Girls.priority_2_free_beds ? ` <span class="muted">(N:${s.Girls.priority_1_free_beds} F:${s.Girls.priority_2_free_beds})</span>` : "";
         document.getElementById("stats").innerHTML =
-          `<div>Free beds – <span class="boys-val">Boys: ${s.Boys.free_beds}/${s.Boys.total_beds}</span></div>` +
-          `<div><span class="girls-val">Girls: ${s.Girls.free_beds}/${s.Girls.total_beds}</span></div>`;
+          `<div>Free beds – <span class="boys-val">Boys: ${s.Boys.free_beds}/${s.Boys.total_beds}</span>${bFallback}</div>` +
+          `<div><span class="girls-val">Girls: ${s.Girls.free_beds}/${s.Girls.total_beds}</span>${gFallback}</div>`;
       } catch (e) {}
     }
 
@@ -527,7 +529,7 @@
               <td><span class="room-pill">${h.empty_rooms} empty</span></td>
               <td>${h.partial_rooms}</td>
               <td class="muted">${h.full_rooms}</td>
-              <td><b>${h.free_beds}</b> / ${h.total_beds} <span class="muted">(${pct}%)</span></td>
+              <td><b>${h.free_beds}</b> / ${h.total_beds} <span class="muted">(${pct}%)</span><div class="muted">Normal: ${h.priority_1_free_beds ?? h.free_beds} · Fallback: ${h.priority_2_free_beds ?? 0}</div></td>
             </tr>`;
           }
           html += `</tbody></table></div>`;

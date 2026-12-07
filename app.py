@@ -716,7 +716,7 @@ def load_rooms(cur, gender):
     if only_ready:
         sql += (
             ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
-            'AND COALESCE(r."Bed", r."Capacity") >= r."Capacity" '
+            'AND COALESCE(r."Bed", r."Capacity") > 0 '
             'AND COALESCE(r."edit_frozen", FALSE) = FALSE'
         )
     cur.execute(sql, (gender,))
@@ -724,12 +724,15 @@ def load_rooms(cur, gender):
     for row in cur.fetchall():
         members = list(row[4:9])
         used = sum(1 for m in members if m)
-        bed_val = int(row[12]) if row[12] is not None else int(row[2])
-        cap = max(0, min(int(row[2]), bed_val, len(MEM_COLS)))
+        raw_cap = int(row[2])
+        bed_val = int(row[12]) if row[12] is not None else raw_cap
+        cap = max(0, min(raw_cap, bed_val, len(MEM_COLS)))
+        priority = 1 if bed_val >= raw_cap else 2
         rooms.append({
             "hostel": row[0], "room": int(row[1]), "cap": cap, "password": row[3],
             "members": members, "free": max(cap - used, 0), "has_row": bool(row[9]),
             "cleaning": bool(row[10]), "lock_put": bool(row[11]),
+            "priority": priority,
             "horder": order.index(row[0]) if row[0] in order else len(order),
         })
     return rooms
@@ -1141,7 +1144,7 @@ def stats():
             pass
         where_ready = (
             ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
-            'AND COALESCE(r."Bed", r."Capacity") >= r."Capacity" '
+            'AND COALESCE(r."Bed", r."Capacity") > 0 '
             'AND COALESCE(r."edit_frozen", FALSE) = FALSE'
             if only_ready else ""
         )
@@ -1159,17 +1162,30 @@ def stats():
             '+ CASE WHEN a."Mem 4" IS NOT NULL AND a."Mem 4" <> \'\' THEN 1 ELSE 0 END '
             '+ CASE WHEN a."Mem 5" IS NOT NULL AND a."Mem 5" <> \'\' THEN 1 ELSE 0 END)'
         )
+        prio_expr = '(CASE WHEN COALESCE(r."Bed", r."Capacity") >= r."Capacity" THEN 1 ELSE 2 END)'
+        free_expr = '(CASE WHEN eff_cap > used_cnt THEN eff_cap - used_cnt ELSE 0 END)'
         cur.execute(
-            f'SELECT htype, COALESCE(SUM(eff_cap), 0), COALESCE(SUM(CASE WHEN eff_cap > used_cnt THEN eff_cap - used_cnt ELSE 0 END), 0) '
-            f'FROM (SELECT r."Hostel Type" AS htype, ({cap_expr}) AS eff_cap, ({used_expr}) AS used_cnt '
+            f'SELECT htype, COALESCE(SUM(eff_cap), 0), '
+            f'COALESCE(SUM({free_expr}), 0), '
+            f'COALESCE(SUM(CASE WHEN prio = 1 THEN {free_expr} ELSE 0 END), 0), '
+            f'COALESCE(SUM(CASE WHEN prio = 2 THEN {free_expr} ELSE 0 END), 0) '
+            f'FROM (SELECT r."Hostel Type" AS htype, ({cap_expr}) AS eff_cap, ({used_expr}) AS used_cnt, ({prio_expr}) AS prio '
             f'FROM Rooms r LEFT JOIN Allocations a '
             f'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
             f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\'){where_ready}) sub '
             f'GROUP BY htype'
         )
-        out = {"Boys": {"total_beds": 0, "free_beds": 0}, "Girls": {"total_beds": 0, "free_beds": 0}}
-        for htype, total_beds, free_beds in cur.fetchall():
-            out[htype] = {"total_beds": int(total_beds or 0), "free_beds": int(free_beds or 0)}
+        out = {
+            "Boys": {"total_beds": 0, "free_beds": 0, "priority_1_free_beds": 0, "priority_2_free_beds": 0},
+            "Girls": {"total_beds": 0, "free_beds": 0, "priority_1_free_beds": 0, "priority_2_free_beds": 0},
+        }
+        for htype, total_beds, free_beds, p1_free, p2_free in cur.fetchall():
+            out[htype] = {
+                "total_beds": int(total_beds or 0),
+                "free_beds": int(free_beds or 0),
+                "priority_1_free_beds": int(p1_free or 0),
+                "priority_2_free_beds": int(p2_free or 0),
+            }
         return jsonify(out)
     except Exception as e:
         app.logger.exception("stats failed")
@@ -1935,7 +1951,7 @@ def hostels_summary():
             pass
         eligible_cond = (
             '(r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
-            'AND COALESCE(r."Bed", r."Capacity") >= r."Capacity" '
+            'AND COALESCE(r."Bed", r."Capacity") > 0 '
             'AND COALESCE(r."edit_frozen", FALSE) = FALSE)'
             if only_ready else '(1=1)'
         )
@@ -1947,6 +1963,7 @@ def hostels_summary():
             'ELSE 5 END'
         )
         eff_cap_expr = f'(CASE WHEN {eligible_cond} THEN ({cap_expr}) ELSE 0 END)'
+        prio_expr = '(CASE WHEN COALESCE(r."Bed", r."Capacity") >= r."Capacity" THEN 1 ELSE 2 END)'
         used_expr = (
             '(CASE WHEN a."Mem 1" IS NOT NULL AND a."Mem 1" <> \'\' THEN 1 ELSE 0 END '
             '+ CASE WHEN a."Mem 2" IS NOT NULL AND a."Mem 2" <> \'\' THEN 1 ELSE 0 END '
@@ -1966,15 +1983,17 @@ def hostels_summary():
             f'SUM(CASE WHEN eff_cap = 0 OR free_beds = 0 THEN 1 ELSE 0 END), '
             f'SUM(CASE WHEN free_beds > 0 THEN 1 ELSE 0 END), '
             f'COALESCE(SUM(eff_cap), 0), '
-            f'COALESCE(SUM(free_beds), 0) '
-            f'FROM (SELECT r."Hostel Type" AS htype, r."Hostel Name" AS hname, ({eff_cap_expr}) AS eff_cap, ({free_expr}) AS free_beds '
+            f'COALESCE(SUM(free_beds), 0), '
+            f'COALESCE(SUM(CASE WHEN prio = 1 THEN free_beds ELSE 0 END), 0), '
+            f'COALESCE(SUM(CASE WHEN prio = 2 THEN free_beds ELSE 0 END), 0) '
+            f'FROM (SELECT r."Hostel Type" AS htype, r."Hostel Name" AS hname, ({eff_cap_expr}) AS eff_cap, ({free_expr}) AS free_beds, ({prio_expr}) AS prio '
             f'FROM Rooms r LEFT JOIN Allocations a '
             f'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
             f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\')) sub '
             f'GROUP BY htype, hname'
         )
         grouped = {"Boys": [], "Girls": []}
-        for htype, hname, total_rooms, empty_rooms, partial_rooms, full_rooms, rooms_with_free, total_beds, free_beds in cur.fetchall():
+        for htype, hname, total_rooms, empty_rooms, partial_rooms, full_rooms, rooms_with_free, total_beds, free_beds, p1_free, p2_free in cur.fetchall():
             g_order = order.get(htype, [])
             grouped[htype].append({
                 "hostel": hname,
@@ -1986,6 +2005,8 @@ def hostels_summary():
                 "rooms_with_free": int(rooms_with_free or 0),
                 "total_beds": int(total_beds or 0),
                 "free_beds": int(free_beds or 0),
+                "priority_1_free_beds": int(p1_free or 0),
+                "priority_2_free_beds": int(p2_free or 0),
             })
         out = {}
         for gender in ("Boys", "Girls"):
@@ -2032,6 +2053,7 @@ def list_available_rooms():
                     "password": r["password"],
                     "cleaning": r.get("cleaning", True),
                     "lock_put": r.get("lock_put", True),
+                    "priority": r.get("priority", 1),
                     "occupants": r.get("occupants", []),
                 })
         out.sort(key=lambda x: (x["type"] != "Boys", x["hostel"], x["room"]))

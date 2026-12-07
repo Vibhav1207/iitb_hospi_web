@@ -100,14 +100,8 @@ def _plan_within_hostel(rooms, n):
     return plan if left == 0 else None
 
 
-def plan_gender(rooms, n):
-    """
-    rooms: list of dicts with keys hostel, horder, room, cap, free
-           (only rooms of the right gender, with their CURRENT free beds).
-    n: number of people of this gender in the group.
-    Finishes one hostel completely (in horder, hostel order) before starting the next.
-    Returns a list of (room_dict, people_count), or None if there aren't enough beds.
-    """
+def _plan_single_phase(rooms, n):
+    """Plan n beds using the given eligible rooms (single-hostel first, then cross-hostel)."""
     if n <= 0:
         return []
     rooms = [r for r in rooms if r["free"] > 0]
@@ -135,6 +129,7 @@ def plan_gender(rooms, n):
         hrooms = sorted(by_hostel[key], key=_sort_key)
         hfree = sum(r["free"] for r in hrooms)
         if hfree <= remaining:
+            # Finish this entire hostel before moving to the next
             for r in hrooms:
                 plan.append((r, r["free"]))
             remaining -= hfree
@@ -145,3 +140,34 @@ def plan_gender(rooms, n):
             plan.extend(sub)
             remaining = 0
     return plan if remaining == 0 else None
+
+
+def plan_gender(rooms, n):
+    """
+    rooms: list of dicts with keys hostel, horder, room, cap, free, and optional priority (1 or 2).
+           (only rooms of the right gender, with their CURRENT free beds).
+    n: number of people of this gender in the group.
+    Phase 1: Use ONLY Priority 1 rooms. If a complete plan fits, return it without touching Priority 2.
+    Phase 2: Global fallback when Priority 1 cannot fit all n; use all available Priority 1 beds
+             plus the minimum needed Priority 2 beds using the same allocation preferences.
+    """
+    if n <= 0:
+        return []
+    rooms = [r for r in rooms if r["free"] > 0]
+    if sum(r["free"] for r in rooms) < n:
+        return None
+
+    p1_rooms = [r for r in rooms if r.get("priority", 1) == 1]
+    p1_plan = _plan_single_phase(p1_rooms, n)
+    if p1_plan is not None:
+        return p1_plan
+
+    # Phase 2: Global Priority 2 fallback (maximize Priority 1 beds, minimize Priority 2 beds)
+    p1_free = sum(r["free"] for r in p1_rooms)
+    need_p2 = n - p1_free
+    p2_rooms = [r for r in rooms if r.get("priority", 1) == 2]
+    p2_plan = _plan_single_phase(p2_rooms, need_p2)
+    if p2_plan is None:
+        return None
+    p1_part = [(r, r["free"]) for r in sorted(p1_rooms, key=_sort_key)]
+    return p1_part + p2_plan

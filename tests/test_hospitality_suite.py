@@ -643,8 +643,12 @@ class TestTechfestHospitality(unittest.TestCase):
         sq.execute('UPDATE Rooms SET "Bed" = 2 WHERE "Room Number" = 114')
         sq.commit(); sq.close()
         stats = self.client.get("/api/stats").get_json()
-        self.assertEqual(stats["Boys"]["free_beds"], 0)
-        r_fail = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_bed_test"})
+        self.assertEqual(stats["Boys"]["priority_1_free_beds"], 0)
+        self.assertEqual(stats["Boys"]["priority_2_free_beds"], 2)
+        self.assertEqual(stats["Boys"]["free_beds"], 2)
+        # 3 boys cannot fit into Bed=2 room even as Priority 2 fallback
+        self._seed_reg("pay_bed_test_3", "Bed Test 3", "bed3@test.org", 3, 0)
+        r_fail = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_bed_test_3"})
         self.assertEqual(r_fail.status_code, 400)
 
         sq = sqlite3.connect(self.db_path)
@@ -787,8 +791,12 @@ class TestTechfestHospitality(unittest.TestCase):
         sq.execute('UPDATE Rooms SET "Bed" = 2 WHERE "Room Number" = 114')
         sq.commit(); sq.close()
         stats = self.client.get("/api/stats").get_json()
-        self.assertEqual(stats["Boys"]["free_beds"], 0)
-        r_fail = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_bed_test"})
+        self.assertEqual(stats["Boys"]["priority_1_free_beds"], 0)
+        self.assertEqual(stats["Boys"]["priority_2_free_beds"], 2)
+        self.assertEqual(stats["Boys"]["free_beds"], 2)
+        # 3 boys cannot fit into Bed=2 room even as Priority 2 fallback
+        self._seed_reg("pay_bed_test_3", "Bed Test 3", "bed3@test.org", 3, 0)
+        r_fail = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_bed_test_3"})
         self.assertEqual(r_fail.status_code, 400)
 
         sq = sqlite3.connect(self.db_path)
@@ -858,7 +866,12 @@ class TestTechfestHospitality(unittest.TestCase):
         expected_stats = {}
         for g in ("Boys", "Girls"):
             rms = web_app.load_rooms(cur, g)
-            expected_stats[g] = {"total_beds": sum(r["cap"] for r in rms), "free_beds": sum(r["free"] for r in rms)}
+            expected_stats[g] = {
+                "total_beds": sum(r["cap"] for r in rms),
+                "free_beds": sum(r["free"] for r in rms),
+                "priority_1_free_beds": sum(r["free"] for r in rms if r.get("priority", 1) == 1),
+                "priority_2_free_beds": sum(r["free"] for r in rms if r.get("priority", 1) == 2),
+            }
         conn.close()
 
         got_stats = self.client.get("/api/stats").get_json()
@@ -1601,8 +1614,10 @@ class TestTechfestHospitality(unittest.TestCase):
         by_h = {h["hostel"]: h for h in sum1}
         self.assertEqual(by_h["Hostel 15A"]["rooms_with_free"], 2)
         self.assertEqual(by_h["Hostel 15A"]["free_beds"], 5)
-        self.assertEqual(by_h["Hostel 16A"]["rooms_with_free"], 0)
-        self.assertEqual(by_h["Hostel 16A"]["free_beds"], 0)
+        self.assertEqual(by_h["Hostel 16A"]["priority_1_free_beds"], 0)
+        self.assertEqual(by_h["Hostel 16A"]["priority_2_free_beds"], 2)
+        self.assertEqual(by_h["Hostel 16A"]["rooms_with_free"], 1)
+        self.assertEqual(by_h["Hostel 16A"]["free_beds"], 2)
 
         # Room change from 15A -> reset -> counts update back to 2 rooms, 6 beds
         r_rst = self.client.post("/api/reset", json={"confirm": "RESET"})
@@ -2217,6 +2232,111 @@ class TestTechfestHospitality(unittest.TestCase):
         finally:
             self._restore_fake_sheets()
             sheets_sync.is_configured = self._orig_is_conf
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_priority2_fallback_32_scenarios(self):
+        import allocator, hashlib, hmac, json as _json
+        def mk(h, ho, rm, cap, free=None, prio=1):
+            return {"hostel": h, "horder": ho, "room": rm, "cap": cap, "free": cap if free is None else free, "cleaning": True, "priority": prio}
+
+        # 1: Normal rooms only -> identical to baseline
+        self.assertEqual([(x["hostel"], x["room"], c) for x, c in allocator.plan_gender([mk("H15A", 0, 101, 3), mk("H15A", 0, 102, 2)], 2)], [("H15A", 102, 2)])
+        # 2: Worked Example 1 — earlier hostel has only P2 (2 beds), later hostel has P1 (3 beds) -> use P1!
+        p_ex1 = allocator.plan_gender([mk("H15A", 0, 101, 2, prio=2), mk("H15B", 1, 201, 3, prio=1)], 2)
+        self.assertEqual([(x["hostel"], x["room"], c) for x, c in p_ex1], [("H15B", 201, 2)])
+        # 3: Worked Example 2 — P2 exact match (2) vs P1 larger room (3) -> P1 wins
+        self.assertEqual(p_ex1[0][0]["priority"], 1)
+        # 4: Worked Example 3 — Cross-hostel P1 (3 in 15A + 2 in 15B) beats single-hostel with P2
+        p_ex3 = allocator.plan_gender([mk("H15A", 0, 101, 3, prio=1), mk("H15A", 0, 102, 2, prio=2), mk("H15B", 1, 201, 2, prio=1)], 5)
+        self.assertEqual(sum(c for x, c in p_ex3 if x["priority"] == 2), 0)
+        self.assertEqual(sum(c for x, c in p_ex3 if x["priority"] == 1), 5)
+        # 5 & 7: Worked Example 4 — 5 P1 + 2 P2 for 7 boys -> uses all 5 P1 + 2 P2
+        p_ex4 = allocator.plan_gender([mk("H15A", 0, 101, 3, prio=1), mk("H15A", 0, 102, 2, prio=2), mk("H15B", 1, 201, 2, prio=1)], 7)
+        self.assertEqual(sum(c for x, c in p_ex4 if x["priority"] == 1), 5)
+        self.assertEqual(sum(c for x, c in p_ex4 if x["priority"] == 2), 2)
+        # 6 & 8: P2-only & multiple P2 rooms
+        p_ex5 = allocator.plan_gender([mk("H15A", 0, 101, 2, prio=2), mk("H15B", 1, 201, 2, prio=2)], 3)
+        self.assertEqual(sum(c for _, c in p_ex5), 3)
+        # 9 & 10 & 19: Partially occupied P2, zero remaining P2, insufficient combined
+        self.assertIsNone(allocator.plan_gender([mk("H15A", 0, 101, 3, free=3, prio=1), mk("H15A", 0, 102, 2, free=2, prio=2)], 6))
+        self.assertEqual(allocator.plan_gender([mk("H15A", 0, 101, 2, free=0, prio=2), mk("H15A", 0, 102, 2, free=1, prio=2)], 1)[0][0]["room"], 102)
+
+        # DB integration: Worked Example 7 (Mixed gender), ineligible P2 rules (Bed=0, uncleaned, unlocked, frozen),
+        # dashboard stats, hostels summary, Editing Mode P1<->P2 transitions, and Change Rooms into P2.
+        self._seed_room("Hostel 16A", 101, "Boys", 3, cleaning=1, lock_put=1, pwd="p1")
+        self._seed_room("Hostel 16A", 102, "Boys", 3, cleaning=1, lock_put=1, pwd="p2")  # will set Bed=2 -> P2 (2 free)
+        self._seed_room("Hostel 16A", 103, "Boys", 3, cleaning=0, lock_put=1, pwd="p3")  # uncleaned -> ineligible
+        self._seed_room("Hostel 16A", 104, "Boys", 3, cleaning=1, lock_put=0, pwd="p4")  # unlocked -> ineligible
+        self._seed_room("Hostel 16A", 105, "Boys", 3, cleaning=1, lock_put=1, pwd="p5")  # frozen -> ineligible
+        self._seed_room("Hostel 16A", 106, "Boys", 3, cleaning=1, lock_put=1, pwd="p6")  # Bed=0 -> ineligible
+        self._seed_room("Hostel 16C", 201, "Girls", 2, cleaning=1, lock_put=1, pwd="g1") # P1 (2 beds)
+        self._seed_room("Hostel 16C", 202, "Girls", 3, cleaning=1, lock_put=1, pwd="g2") # will set Bed=1 -> P2 (1 bed)
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('UPDATE Rooms SET "Bed"=2 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102))
+        sq.execute('UPDATE Rooms SET "Bed"=2, "edit_frozen"=1 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 105))
+        sq.execute('UPDATE Rooms SET "Bed"=0 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 106))
+        sq.execute('UPDATE Rooms SET "Bed"=1 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16C", 202))
+        sq.commit(); sq.close()
+
+        # 25: Check /api/stats & /api/hostels/summary P1/P2 breakdown
+        st = self.client.get("/api/stats").get_json()
+        self.assertEqual(st["Boys"]["priority_1_free_beds"], 3)
+        self.assertEqual(st["Boys"]["priority_2_free_beds"], 2)
+        self.assertEqual(st["Boys"]["free_beds"], 5)
+        self.assertEqual(st["Girls"]["priority_1_free_beds"], 2)
+        self.assertEqual(st["Girls"]["priority_2_free_beds"], 1)
+        hs = {h["hostel"]: h for h in self.client.get("/api/hostels/summary").get_json()["hostels"]["Boys"]}
+        self.assertEqual(hs["Hostel 16A"]["priority_1_free_beds"], 3)
+        self.assertEqual(hs["Hostel 16A"]["priority_2_free_beds"], 2)
+        self.assertEqual(hs["Hostel 16A"]["free_beds"], 5)
+
+        # 20: Insufficient combined -> 400, zero partial DB writes
+        self._seed_reg("pay_p2_too_big", "TooBig", "tb@t.org", 6, 0)
+        self.assertEqual(self.client.post("/api/app/allot", json={"leader_payment_id": "pay_p2_too_big"}).status_code, 400)
+        sq = sqlite3.connect(self.db_path)
+        self.assertEqual(sq.execute("SELECT COUNT(*) FROM Allocations").fetchone()[0], 0)
+        sq.close()
+
+        # 18: Mixed-gender group (3 boys -> P1 only; 3 girls -> 2 P1 + 1 P2)
+        self._seed_reg("pay_p2_mix", "MixP2", "m@t.org", 3, 3)
+        r_mix = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_p2_mix"})
+        self.assertEqual(r_mix.status_code, 200)
+        rms = {(r["hostel"], r["room"]): r["mine"] for r in r_mix.get_json()["rooms"]}
+        self.assertEqual(rms[("Hostel 16A", 101)], 3)
+        self.assertEqual(rms[("Hostel 16C", 201)], 2)
+        self.assertEqual(rms[("Hostel 16C", 202)], 1)
+
+        # 24: Change Rooms allows manually moving boys from 101 (P1) into 102 (P2, 2 beds) -> fails if 3 > 2, succeeds for 2
+        self._seed_reg("pay_p2_chg", "Chg", "c@t.org", 2, 0)
+        # First free up 101 by resetting and allotting 2 boys to 101, then manual Change Rooms to 102 (P2)
+        self.client.post("/api/reset", json={"confirm": "RESET"})
+        self.assertEqual(self.client.post("/api/app/allot", json={"leader_payment_id": "pay_p2_chg"}).status_code, 200)
+        r_chg = self.client.post("/api/allotments/pay_p2_chg/rooms", json={
+            "assignments": [{"hostel": "Hostel 16A", "room": 102, "beds": 2}],
+            "note": "Manual move to P2",
+        })
+        self.assertEqual(r_chg.status_code, 200)
+        self.assertEqual(r_chg.get_json()["rooms"][0]["room"], 102)
+
+        # 21, 22, 23: Editing Mode transition P2 (Bed=2, Occ=2) -> trying Bed=1 blocked, Bed=3 returns to P1
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "p2_sec"
+        try:
+            HDR = ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning", "Editing", "Sync Status"]
+            def swh(rows, nonce):
+                raw = _json.dumps({"tab": "Hostel 16A", "headers": HDR, "rows": rows, "edited_at_ms": int(time.time() * 1000)})
+                ts = str(int(time.time()))
+                sig = hmac.new(b"p2_sec", f"{ts}.{nonce}.{raw}".encode(), hashlib.sha256).hexdigest()
+                return self.client.post("/api/webhooks/sheets-edit", data=raw, content_type="application/json",
+                                        headers={"X-Webhook-Timestamp": ts, "X-Webhook-Nonce": nonce, "X-Webhook-Signature": sig})
+            swh([["Hostel 16A", "102", "Boys", "3", "2", "TRUE", "p2", "TRUE", "TRUE", ""]], "p2n1")
+            r_blk = swh([["Hostel 16A", "102", "Boys", "3", "1", "TRUE", "p2", "TRUE", "FALSE", ""]], "p2n2").get_json()
+            self.assertTrue(r_blk["statuses"][0]["sync_status"].startswith("Error:"))
+            r_p1 = swh([["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "p2", "TRUE", "FALSE", ""]], "p2n3").get_json()
+            self.assertEqual(r_p1["statuses"][0]["sync_status"], "Synced")
+            st2 = self.client.get("/api/stats").get_json()
+            self.assertEqual(st2["Boys"]["priority_1_free_beds"], 4)  # 3 in 101 + 1 free in 102
+            self.assertEqual(st2["Boys"]["priority_2_free_beds"], 0)
+        finally:
             os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
 
 

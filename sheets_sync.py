@@ -1189,7 +1189,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
             continue
         if only_ready and (
             not meta["cleaning"] or not meta["lock_put"]
-            or meta["bed"] < meta["capacity"]
+            or meta["bed"] <= 0
         ):
             errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is not eligible (Cleaning / Lock Put / Bed count)"})
             continue
