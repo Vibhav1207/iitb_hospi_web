@@ -1198,12 +1198,12 @@
           return;
         }
         const warnManual = preData.manual_has_data
-          ? `WARNING: The "Manual" worksheet already contains ${preData.manual_data_rows} row(s) (including any emergency edits). Proceeding will overwrite "Manual" with a fresh sorted snapshot of "Registrations".\n\n`
+          ? `WARNING: The "Manual" worksheet already contains ${preData.manual_rows} row(s) (including any emergency edits). Proceeding will overwrite "Manual" with a fresh sorted snapshot of "Registrations".\n\n`
           : "";
         const msg =
           warnManual +
           `This will:\n` +
-          `1. Sync light-green highlighting on "Registrations" for all ${preData.committed_allotted_count} committed allotted Payment IDs (without reordering "Registrations").\n` +
+          `1. Sync light-green highlighting on "Registrations" for all ${preData.allotted_count} committed allotted Payment IDs (without reordering "Registrations").\n` +
           `2. Copy "Registrations" into "Manual" with allotted green rows at the top and pending non-green rows at the bottom.\n\n` +
           `IMPORTANT: Before starting emergency manual allotments, operators MUST stop automated allotments to prevent double-booking.\n\n` +
           `Proceed?`;

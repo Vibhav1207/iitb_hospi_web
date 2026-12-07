@@ -2408,12 +2408,12 @@ class TestTechfestHospitality(unittest.TestCase):
 
         # Merge pay_reg_0005 into pay_reg_0003
         self.assertEqual(
-            self.client.post("/api/merge", json={"leader_payment_id": "pay_reg_0003", "member_payment_ids": ["pay_reg_0005"]}).status_code,
+            self.client.post("/api/app/merge", json={"leader_payment_id": "pay_reg_0003", "member_payment_id": "pay_reg_0005"}).status_code,
             200,
         )
-        # Also mark pay_reg_0001 as fail-test candidate by trying an invalid/missing payment ID
+        # Also verify failed allotment (missing payment ID) is rejected
         self.assertEqual(
-            self.client.post("/api/allot", json={"payment_id": "pay_missing_9999"}).status_code,
+            self.client.post("/api/app/allot", json={"leader_payment_id": "pay_missing_9999"}).status_code,
             404,
         )
 
@@ -2426,16 +2426,18 @@ class TestTechfestHospitality(unittest.TestCase):
             "Fill Order": FakeWorksheet("Fill Order", [["Boys", "Girls"], ["Hostel 4", "Hostel 10"]]),
         })
 
+        from unittest import mock
         green_bg = {"red": 0.7176, "green": 0.8824, "blue": 0.8039}
-        with mock.patch("sheets_sync._open_spreadsheet", return_value=fake_ss), \
-             mock.patch("sheets_sync._sync_enabled", return_value=True):
+        with mock.patch("sheets_sync._get_spreadsheet", return_value=fake_ss), \
+             mock.patch("sheets_sync.is_configured", return_value=True), \
+             mock.patch("sheets_sync.wake_outbox_worker", lambda *a, **kw: None):
             # 1. Website allotment (pay_reg_0001) + Android app allotment (pay_reg_0003 merged w/ pay_reg_0005) + pay_reg_0010 (girls)
-            self.assertEqual(self.client.post("/api/allot", json={"payment_id": "pay_reg_0001"}).status_code, 200)
+            self.assertEqual(self.client.post("/api/scan", json={"payment_id": "pay_reg_0001"}).status_code, 200)
             self.assertEqual(self.client.post("/api/app/allot", json={"leader_payment_id": "pay_reg_0003"}).status_code, 200)
             self.assertEqual(self.client.post("/api/app/allot", json={"leader_payment_id": "pay_reg_0010"}).status_code, 200)
 
             # Run outbox sync
-            sheets_sync._push_allocations_sync(db.get_conn)
+            sheets_sync._push_allocations_sync(web_app.get_conn)
 
             reg_ws = fake_ss.worksheet("Registrations")
             manual_ws = fake_ss.worksheet("Manual")
@@ -2462,18 +2464,33 @@ class TestTechfestHospitality(unittest.TestCase):
                 "note": "Transfer test",
             })
             self.assertEqual(r_xfer.status_code, 200)
-            sheets_sync._push_allocations_sync(db.get_conn)
+            sheets_sync._push_allocations_sync(web_app.get_conn)
             self.assertEqual(reg_ws.row_colors.get(1), green_bg)
 
-            # 3. Reset removes green highlight
-            self.assertEqual(self.client.post("/api/allotments/pay_reg_0010/reset").status_code, 200)
-            sheets_sync._push_allocations_sync(db.get_conn)
+            # 3. Reset removes green highlight; re-allotting 0001 and 0003+0005 leaves 0010 unhighlighted
+            self.assertEqual(self.client.post("/api/reset", json={"confirm": "RESET"}).status_code, 200)
+            sheets_sync._push_allocations_sync(web_app.get_conn)
+            self.assertIsNone(reg_ws.row_colors.get(1))
+            self.assertIsNone(reg_ws.row_colors.get(10))
+            self.assertEqual(
+                self.client.post("/api/app/merge", json={"leader_payment_id": "pay_reg_0003", "member_payment_id": "pay_reg_0005"}).status_code,
+                200,
+            )
+            self.assertEqual(self.client.post("/api/scan", json={"payment_id": "pay_reg_0001"}).status_code, 200)
+            self.assertEqual(self.client.post("/api/app/allot", json={"leader_payment_id": "pay_reg_0003"}).status_code, 200)
+            sheets_sync._push_allocations_sync(web_app.get_conn)
+            self.assertEqual(reg_ws.row_colors.get(1), green_bg)
+            self.assertEqual(reg_ws.row_colors.get(3), green_bg)
+            self.assertEqual(reg_ws.row_colors.get(5), green_bg)
             self.assertIsNone(reg_ws.row_colors.get(10))
 
             # 4. Non-admin desk user cannot call Fix (403)
-            desk_client = app.app.test_client()
+            desk_client = web_app.app.test_client()
             with desk_client.session_transaction() as sess:
-                sess["auth_user"] = {"username": "desk1", "role": "desk"}
+                sess["desk_auth"] = True
+                sess["role"] = "desk"
+                sess["counter_id"] = 1
+                sess["username"] = "desk1"
             self.assertEqual(desk_client.post("/api/registrations/fix-manual", json={"check_only": False}).status_code, 403)
 
             # 5. Admin pre-check warns about existing Manual rows
@@ -2481,11 +2498,11 @@ class TestTechfestHospitality(unittest.TestCase):
             self.assertEqual(chk.status_code, 200)
             chk_d = chk.get_json()
             self.assertTrue(chk_d["manual_has_data"])
-            self.assertEqual(chk_d["manual_data_rows"], 1)
-            self.assertEqual(chk_d["committed_allotted_count"], 3)  # 0001, 0003, 0005
+            self.assertEqual(chk_d["manual_rows"], 1)
+            self.assertEqual(chk_d["allotted_count"], 3)  # 0001, 0003, 0005
 
             # 6. Simulate pending sync (allot pay_reg_0020 WITHOUT running outbox first), then click Fix
-            self.assertEqual(self.client.post("/api/allot", json={"payment_id": "pay_reg_0020"}).status_code, 200)
+            self.assertEqual(self.client.post("/api/scan", json={"payment_id": "pay_reg_0020"}).status_code, 200)
             fix_res = self.client.post("/api/registrations/fix-manual", json={"check_only": False})
             self.assertEqual(fix_res.status_code, 200)
             fix_d = fix_res.get_json()
