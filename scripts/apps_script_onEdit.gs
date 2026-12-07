@@ -20,10 +20,22 @@ function onSheetEdit(e) {
   var sheet = e.range.getSheet();
   var tabName = sheet.getName();
 
-  // "Allotted Rooms" is a backend-generated, read-only summary tab. The
-  // allocation worksheet ("Allocations" or legacy "Allotments") is editable by
-  // organizers and must send its changes to the backend.
-  if (tabName === "Allotted Rooms") {
+  // "Allotted Rooms" is a backend-generated, read-only summary tab.
+  // "Manual" is the emergency offline list; "Fill Order" is read-only/admin-managed.
+  // None of these should trigger room/allocation edit webhooks.
+  var tabLower = String(tabName || "").trim().toLowerCase();
+  if (tabLower === "allotted rooms" || tabLower === "manual" || tabLower === "fill order") {
+    return;
+  }
+
+  // Skip no-op single-cell edits where value did not change
+  if (
+    e.range.getNumRows() === 1 &&
+    e.range.getNumColumns() === 1 &&
+    e.oldValue !== undefined &&
+    e.value !== undefined &&
+    String(e.oldValue) === String(e.value)
+  ) {
     return;
   }
 
@@ -188,18 +200,25 @@ function onSheetEdit(e) {
             statusByRoom[String(item.room).trim()] = String(item.sync_status);
           }
         }
+        var anyStatusChanged = false;
+        var statusColumnOut = [];
         for (var i = 0; i < values.length; i++) {
+          var existingStatus = String(values[i][syncStatusCol - 1] || "");
           var rmKey = roomCol > 0 ? String(values[i][roomCol - 1]).trim() : "";
           var hostelKey = hostelCol > 0 ? String(values[i][hostelCol - 1]).trim() : "";
           var combinedKey = hostelKey && rmKey ? (hostelKey + " " + rmKey) : rmKey;
           var nextStatus = statusByRoom[combinedKey] !== undefined
             ? statusByRoom[combinedKey]
             : statusByRoom[rmKey];
-          if (rmKey && nextStatus !== undefined) {
-            if (String(values[i][syncStatusCol - 1] || "").trim() !== nextStatus) {
-              sheet.getRange(startRow + i, syncStatusCol).setValue(nextStatus);
-            }
+          if (rmKey && nextStatus !== undefined && existingStatus.trim() !== nextStatus) {
+            statusColumnOut.push([nextStatus]);
+            anyStatusChanged = true;
+          } else {
+            statusColumnOut.push([existingStatus]);
           }
+        }
+        if (anyStatusChanged && statusColumnOut.length > 0) {
+          sheet.getRange(startRow, syncStatusCol, statusColumnOut.length, 1).setValues(statusColumnOut);
         }
       }
     } catch (parseErr) {
@@ -228,7 +247,7 @@ function onSheetEdit(e) {
 function onSheetChange(e) {
   if (!e) return;
   var ct = String(e.changeType || "").toUpperCase();
-  if (ct !== "INSERT_GRID" && ct !== "REMOVE_GRID" && ct !== "OTHER") return;
+  if (ct !== "INSERT_GRID" && ct !== "REMOVE_GRID") return;
 
   var props = PropertiesService.getScriptProperties();
   var url = props.getProperty("WEBHOOK_URL");
