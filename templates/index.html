@@ -789,8 +789,11 @@
         const pills = (a.rooms || []).map(r =>
           `<span class="room-pill"><b>${esc(r.hostel)} – Room ${esc(r.room)}</b> (${r.mine} ${r.mine === 1 ? "bed" : "beds"})${r.password ? `<span class="pw-chip">PW: ${esc(r.password)}</span>` : ""}</span>`
         ).join("");
-        const mergedText = (a.merged_members || []).length
-          ? `<div class="muted">+ ${a.merged_members.length} merged: ${a.merged_members.map(m => esc(m.name)).join(", ")}</div>`
+        const mergedList = a.merged_members || [];
+        const mergedText = mergedList.length
+          ? (mergedList.length > 4
+              ? `<details class="muted" style="margin-top:2px"><summary style="cursor:pointer">+ ${mergedList.length} merged members</summary><div style="margin-top:4px">${mergedList.map(m => esc(m.name)).join(", ")}</div></details>`
+              : `<div class="muted">+ ${mergedList.length} merged: ${mergedList.map(m => esc(m.name)).join(", ")}</div>`)
           : "";
         const tp = formatTimeParts(a.updated_at || a.allotted_at);
 

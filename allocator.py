@@ -59,7 +59,7 @@ def _combo_candidates(empty_rooms, n, exact):
     return best
 
 
-def _plan_within_hostel(rooms, n):
+def _plan_within_hostel(rooms, n, allow_gap_spread=True):
     """Allocate n beds within a single hostel's rooms."""
     rooms = sorted(rooms, key=_sort_key)
     empty = [r for r in rooms if r["free"] == r["cap"]]
@@ -91,6 +91,8 @@ def _plan_within_hostel(rooms, n):
         r = min(fits, key=lambda x: (x["free"], _sort_key(x)))
         return plan + [(r, left)]
     # 3c. spread out, biggest free space first
+    if not allow_gap_spread:
+        return None
     for r in sorted(others, key=lambda x: (-x["free"], _sort_key(x))):
         if left == 0:
             break
@@ -112,11 +114,19 @@ def _plan_single_phase(rooms, n):
     for r in rooms:
         by_hostel.setdefault((r["horder"], r["hostel"]), []).append(r)
 
-    # 1. Prefer keeping the entire group in ONE hostel (skip hostels with < n free beds)
+    # 1a. Prefer keeping the entire group in ONE hostel WITHOUT splitting into partial 1-bed gaps
     for key in sorted(by_hostel):
         hrooms = sorted(by_hostel[key], key=_sort_key)
         if sum(r["free"] for r in hrooms) >= n:
-            sub = _plan_within_hostel(hrooms, n)
+            sub = _plan_within_hostel(hrooms, n, allow_gap_spread=False)
+            if sub is not None:
+                return sub
+
+    # 1b. Still prefer ONE hostel even if it must spread across partial gaps
+    for key in sorted(by_hostel):
+        hrooms = sorted(by_hostel[key], key=_sort_key)
+        if sum(r["free"] for r in hrooms) >= n:
+            sub = _plan_within_hostel(hrooms, n, allow_gap_spread=True)
             if sub is not None:
                 return sub
 

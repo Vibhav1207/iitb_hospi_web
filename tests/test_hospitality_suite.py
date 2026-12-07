@@ -2257,6 +2257,13 @@ class TestTechfestHospitality(unittest.TestCase):
         # 6 & 8: P2-only & multiple P2 rooms
         p_ex5 = allocator.plan_gender([mk("H15A", 0, 101, 2, prio=2), mk("H15B", 1, 201, 2, prio=2)], 3)
         self.assertEqual(sum(c for _, c in p_ex5), 3)
+        # Group of 2 avoids 1+1 gap split in earlier hostel when later hostel can keep them in 1 room; solo n=1 still fills 16A gap
+        p_nogap = allocator.plan_gender([mk("H16A", 0, 120, 3, free=1), mk("H16A", 0, 121, 3, free=1), mk("H4", 1, 101, 3, free=3)], 2)
+        self.assertEqual([(x["hostel"], x["room"], c) for x, c in p_nogap], [("H4", 101, 2)])
+        p_solo = allocator.plan_gender([mk("H16A", 0, 120, 3, free=1), mk("H16A", 0, 121, 3, free=1), mk("H4", 1, 101, 3, free=3)], 1)
+        self.assertEqual([(x["hostel"], x["room"], c) for x, c in p_solo], [("H16A", 120, 1)])
+        p_last = allocator.plan_gender([mk("H16A", 0, 120, 3, free=1), mk("H16A", 0, 121, 3, free=1)], 2)
+        self.assertEqual([(x["hostel"], x["room"], c) for x, c in p_last], [("H16A", 120, 1), ("H16A", 121, 1)])
         # 9 & 10 & 19: Partially occupied P2, zero remaining P2, insufficient combined
         self.assertIsNone(allocator.plan_gender([mk("H15A", 0, 101, 3, free=3, prio=1), mk("H15A", 0, 102, 2, free=2, prio=2)], 6))
         self.assertEqual(allocator.plan_gender([mk("H15A", 0, 101, 2, free=0, prio=2), mk("H15A", 0, 102, 2, free=1, prio=2)], 1)[0][0]["room"], 102)
