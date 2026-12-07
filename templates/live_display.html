@@ -9,86 +9,343 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Rajdhani:wght@600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/techfest.css" />
   <style>
-    body { margin: 0; background: #0c091a; color: #f4f2ff; font-family: 'Inter', sans-serif; }
-    .live-shell { min-height: 100vh; display: flex; flex-direction: column; }
-    .live-topbar {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 16px 28px; border-bottom: 1px solid #302454; background: #120d26;
+    /* Scoped strictly to /live/1, /live/2, /live/3 */
+    .live-body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-primary);
+      color: var(--text-primary);
     }
-    .live-brand { display: flex; align-items: center; gap: 14px; }
-    .live-brand img { height: 44px; width: auto; }
-    .live-brand-title { font-family: 'Rajdhani', sans-serif; font-size: 24px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #fff; }
-    .live-brand-sub { font-size: 13px; color: #b8aee0; letter-spacing: 0.06em; text-transform: uppercase; }
-    .live-controls { display: flex; align-items: center; gap: 12px; }
-    .counter-badge {
-      font-family: 'Rajdhani', sans-serif; font-size: 22px; font-weight: 700; letter-spacing: 0.1em;
-      padding: 6px 18px; border: 1.5px solid #a855f7; border-radius: 8px; background: #1d153b; color: #f3e8ff;
+    .live-header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
     }
-    .conn-pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #183226; color: #6ee7b7; border: 1px solid #2e6f52; }
-    .conn-pill.offline { background: #3b1721; color: #fda4af; border-color: #9f1239; }
-    .live-main { flex: 1; display: flex; flex-direction: column; justify-content: center; padding: 24px 32px; max-width: 1380px; width: 100%; margin: 0 auto; box-sizing: border-box; }
-    .waiting-box { text-align: center; padding: 56px 24px; border: 1px solid #35285e; border-radius: 16px; background: #140f2b; }
-    .waiting-counter { font-family: 'Rajdhani', sans-serif; font-size: 28px; font-weight: 700; color: #c084fc; letter-spacing: 0.12em; margin-bottom: 18px; }
-    .waiting-msg { font-family: 'Rajdhani', sans-serif; font-size: clamp(32px, 5vw, 56px); font-weight: 700; color: #ffffff; margin: 0; }
-    .allot-header {
-      display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 16px;
-      padding: 18px 24px; border: 1.5px solid #4c3687; border-radius: 14px; background: #151030; margin-bottom: 22px;
+    .live-conn-pill {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(74, 222, 128, 0.12);
+      color: var(--success);
+      border: 1px solid rgba(74, 222, 128, 0.45);
     }
-    .allot-status { font-family: 'Rajdhani', sans-serif; font-size: 22px; font-weight: 700; letter-spacing: 0.1em; color: #4ade80; text-transform: uppercase; }
-    .allot-team { font-family: 'Rajdhani', sans-serif; font-size: clamp(28px, 3.6vw, 44px); font-weight: 700; color: #fff; margin: 4px 0 0; }
-    .allot-counts { font-size: clamp(18px, 2vw, 24px); font-weight: 700; color: #e2ddf8; }
-    .gender-section { margin-bottom: 24px; }
-    .gender-heading {
-      display: inline-flex; align-items: center; gap: 10px;
-      font-family: 'Rajdhani', sans-serif; font-size: 24px; font-weight: 700; letter-spacing: 0.08em;
-      padding: 6px 16px; border-radius: 8px; margin: 0 0 14px; text-transform: uppercase;
+    .live-conn-pill.offline {
+      background: rgba(248, 113, 113, 0.14);
+      color: var(--danger);
+      border-color: rgba(248, 113, 113, 0.5);
     }
-    .gender-heading.boys { background: #132544; border: 1.5px solid #60a5fa; color: #bfdbfe; }
-    .gender-heading.girls { background: #371631; border: 1.5px solid #f472b6; color: #fbcfe8; }
-    .hostel-group { margin-bottom: 18px; }
-    .hostel-title { font-family: 'Rajdhani', sans-serif; font-size: 26px; font-weight: 700; color: #f5f3ff; margin: 0 0 10px; letter-spacing: 0.04em; }
-    .rooms-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
-    .room-card {
-      display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 12px; align-items: center;
-      padding: 18px 20px; border-radius: 12px; border: 1.5px solid #3f2f6e; background: #191336;
+    .live-counter-pill {
+      font-family: var(--font-heading);
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      padding: 6px 16px;
+      border-radius: var(--radius-medium);
+      background: #231849;
+      border: 1.5px solid var(--border-active);
+      color: var(--text-primary);
     }
-    .metric-label { font-size: 11px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: #b7addb; margin-bottom: 4px; }
-    .metric-room { font-family: 'JetBrains Mono', monospace; font-size: clamp(28px, 3vw, 38px); font-weight: 800; color: #ffffff; }
-    .metric-pass { font-family: 'JetBrains Mono', monospace; font-size: clamp(28px, 3vw, 38px); font-weight: 800; color: #fde047; letter-spacing: 0.06em; }
-    .metric-persons { font-family: 'JetBrains Mono', monospace; font-size: clamp(34px, 3.6vw, 46px); font-weight: 800; color: #4ade80; text-align: right; }
-    .metric-persons-wrap { text-align: right; }
-    .live-footer { text-align: center; padding: 14px 20px 22px; font-size: 18px; font-weight: 600; color: #d8d0f2; }
+    .live-header-sep {
+      width: 1px;
+      height: 24px;
+      background: var(--border-default);
+      margin: 0 2px;
+    }
+    .live-stage {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px 24px 32px;
+      width: 100%;
+      max-width: 1220px;
+      margin: 0 auto;
+    }
+    .live-panel-wrap {
+      position: relative;
+      width: 100%;
+      padding-top: 18px;
+    }
+    .live-panel {
+      position: relative;
+      background: linear-gradient(180deg, rgba(20, 15, 45, 0.96) 0%, rgba(14, 11, 34, 0.98) 100%);
+      border: 1.5px solid var(--border-default);
+      border-radius: 12px;
+      padding: 30px 28px 24px;
+      box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.15), 0 18px 48px rgba(0, 0, 0, 0.45);
+    }
+    .live-top-tab {
+      position: absolute;
+      top: 0;
+      left: 110px;
+      transform: translateY(-50%);
+      background: linear-gradient(180deg, #3c276e 0%, #26184c 100%);
+      border: 1.5px solid var(--border-active);
+      padding: 7px 28px;
+      clip-path: polygon(14px 0, calc(100% - 14px) 0, 100% 50%, calc(100% - 14px) 100%, 14px 100%, 0 50%);
+      font-family: var(--font-heading);
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      color: var(--success);
+      text-transform: uppercase;
+      white-space: nowrap;
+      z-index: 2;
+    }
+    .live-summary-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 22px;
+      border: 1px solid var(--border-default);
+      border-radius: 10px;
+      background: rgba(17, 13, 41, 0.85);
+      margin-bottom: 22px;
+    }
+    .live-team-name {
+      font-family: var(--font-heading);
+      font-size: clamp(26px, 3vw, 38px);
+      font-weight: 700;
+      color: #ffffff;
+      margin: 0;
+      line-height: 1.1;
+    }
+    .live-counts-row {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+    .live-stat-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding-left: 22px;
+      border-left: 1px solid var(--border-subtle);
+    }
+    .live-stat-top {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--font-heading);
+      font-size: clamp(24px, 2.4vw, 32px);
+      font-weight: 700;
+      color: #ffffff;
+      line-height: 1;
+    }
+    .live-stat-label {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-top: 4px;
+      font-weight: 500;
+    }
+    .live-gender-block {
+      margin-bottom: 22px;
+    }
+    .live-gender-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 18px;
+      border-radius: 999px;
+      font-family: var(--font-heading);
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      margin: 0 0 12px;
+    }
+    .live-gender-pill.boys {
+      background: rgba(130, 169, 255, 0.12);
+      border: 1.5px solid rgba(130, 169, 255, 0.65);
+      color: var(--boys-accent);
+    }
+    .live-gender-pill.girls {
+      background: rgba(196, 160, 255, 0.12);
+      border: 1.5px solid rgba(196, 160, 255, 0.65);
+      color: var(--girls-accent);
+    }
+    .live-hostel-card {
+      border: 1px solid var(--border-default);
+      border-radius: 10px;
+      overflow: hidden;
+      background: var(--bg-table-row);
+      margin-bottom: 14px;
+    }
+    .live-hostel-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 11px 18px;
+      background: linear-gradient(90deg, #2b1e54 0%, #1d153b 100%);
+      border-bottom: 1px solid var(--border-default);
+      font-family: var(--font-heading);
+      font-size: clamp(20px, 2vw, 25px);
+      font-weight: 700;
+      color: var(--text-primary);
+      letter-spacing: 0.03em;
+    }
+    .live-room-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+    .live-room-table thead th {
+      background: rgba(35, 25, 74, 0.65);
+      color: var(--text-secondary);
+      font-family: var(--font-heading);
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .live-room-table thead th:nth-child(1) { text-align: left; width: 34%; }
+    .live-room-table thead th:nth-child(2) { text-align: center; width: 28%; }
+    .live-room-table thead th:nth-child(3) { text-align: center; width: 38%; }
+    .live-room-table tbody td {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: middle;
+    }
+    .live-room-table tbody tr:last-child td { border-bottom: none; }
+    .live-room-cell {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--font-heading);
+      font-size: clamp(22px, 2.2vw, 28px);
+      font-weight: 700;
+      color: #ffffff;
+    }
+    .live-people-cell {
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: clamp(26px, 2.8vw, 36px);
+      font-weight: 800;
+      color: #ffffff;
+    }
+    .live-pw-cell { text-align: center; }
+    .live-pw-badge {
+      display: inline-block;
+      padding: 6px 18px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: clamp(16px, 1.8vw, 22px);
+      font-weight: 700;
+      color: var(--success);
+      background: rgba(74, 222, 128, 0.08);
+      border: 1.5px solid rgba(74, 222, 128, 0.55);
+      letter-spacing: 0.04em;
+      max-width: 100%;
+      word-break: break-word;
+    }
+    .live-photo-wrap {
+      display: flex;
+      justify-content: center;
+      margin-top: 18px;
+    }
+    .live-photo-banner {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      padding: 11px 28px;
+      border-radius: 10px;
+      background: rgba(35, 25, 74, 0.85);
+      border: 1px solid var(--border-active);
+      font-size: clamp(15px, 1.5vw, 18px);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .live-waiting-inner {
+      text-align: center;
+      padding: 64px 24px;
+    }
+    .live-waiting-title {
+      font-family: var(--font-heading);
+      font-size: clamp(32px, 4.6vw, 54px);
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: #ffffff;
+      margin: 0 0 18px;
+      text-transform: uppercase;
+    }
+    .live-waiting-sub {
+      font-family: var(--font-heading);
+      font-size: clamp(20px, 2.2vw, 28px);
+      font-weight: 600;
+      color: var(--accent-light);
+      margin: 0 0 6px;
+    }
+    .live-waiting-ed {
+      font-size: 16px;
+      color: var(--text-secondary);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      margin: 0;
+    }
+    @media (max-width: 720px) {
+      .live-stage { padding: 18px 12px; }
+      .live-panel { padding: 26px 14px 18px; }
+      .live-top-tab { left: 50%; transform: translate(-50%, -50%); font-size: 15px; padding: 6px 20px; }
+      .live-stat-item { padding-left: 14px; }
+      .live-room-table thead th, .live-room-table tbody td { padding: 10px 8px; }
+    }
   </style>
 </head>
-<body>
-  <div class="live-shell">
-    <header class="live-topbar">
-      <div class="live-brand">
-        <img src="/static/tf-logo.png" alt="Techfest IIT Bombay" />
-        <div>
-          <div class="live-brand-title">Techfest IIT Bombay — Hospitality</div>
-          <div class="live-brand-sub">30th Edition · Participant Room Display</div>
+<body class="live-body">
+  <div class="tf-bg-art" aria-hidden="true">
+    <svg class="tf-bg-lines" viewBox="0 0 1440 900" preserveAspectRatio="none">
+      <line x1="0" y1="780" x2="420" y2="540" stroke="#7C3AED" stroke-width="1" />
+      <line x1="1440" y1="760" x2="1040" y2="520" stroke="#719BFF" stroke-width="1" />
+    </svg>
+  </div>
+
+  <header class="tf-header">
+    <div class="tf-header-inner">
+      <div class="tf-brand">
+        <img src="/static/tf-logo.png" alt="Techfest IIT Bombay" class="tf-brand-logo" />
+        <div class="tf-brand-wordmark">
+          <span class="tf-brand-name">Techfest</span>
+          <span class="tf-brand-sub">IIT Bombay</span>
         </div>
       </div>
-      <div class="live-controls">
-        <span id="connPill" class="conn-pill">Live</span>
-        <span class="counter-badge">COUNTER {{ "%02d"|format(counter_id) }}</span>
-        <button type="button" class="tf-btn secondary sm" onclick="toggleFs()">Fullscreen</button>
-        <a href="/live/{{ counter_id }}/logout" class="tf-btn secondary sm">Sign Out</a>
+      <div class="live-header-right">
+        <span id="connPill" class="live-conn-pill">Live</span>
+        <span class="live-counter-pill">Counter {{ "%02d"|format(counter_id) }}</span>
+        <span class="live-header-sep" aria-hidden="true"></span>
+        <button type="button" class="tf-btn secondary sm" onclick="toggleFs()">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+          <span>Fullscreen</span>
+        </button>
+        <a href="/live/{{ counter_id }}/logout" class="tf-btn secondary sm">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span>Sign Out</span>
+        </a>
       </div>
-    </header>
-
-    <main id="liveMain" class="live-main">
-      <div class="waiting-box">
-        <div class="waiting-counter">COUNTER {{ "%02d"|format(counter_id) }}</div>
-        <h1 class="waiting-msg">Please wait for your allotment</h1>
-      </div>
-    </main>
-
-    <div id="liveFooter" class="live-footer" style="display:none">
-      Please take a photo of your allotment details.
     </div>
-  </div>
+    <svg class="tf-header-divider" viewBox="0 0 1440 14" preserveAspectRatio="none" aria-hidden="true">
+      <path d="M0 1H390L412 12H1028L1050 1H1440" fill="none" stroke="#49366E" stroke-width="1.5" />
+      <path d="M412 12H1028" fill="none" stroke="#A855F7" stroke-width="1.2" opacity="0.75" />
+    </svg>
+  </header>
+
+  <main id="liveMain" class="live-stage">
+    <div class="live-panel-wrap">
+      <div class="live-top-tab">Counter {{ "%02d"|format(counter_id) }}</div>
+      <div class="live-panel live-waiting-inner">
+        <h1 class="live-waiting-title">Please wait for your allotment</h1>
+        <p class="live-waiting-sub">Welcome to Techfest IIT Bombay</p>
+        <p class="live-waiting-ed">30th Edition — Hospitality</p>
+      </div>
+    </div>
+  </main>
 
   <script>
     const COUNTER_ID = {{ counter_id }};
@@ -108,14 +365,25 @@
       }
     }
 
+    const ICONS = {
+      users: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+      male: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="10" cy="14" r="5"/><path d="M19 5l-5.4 5.4"/><path d="M15 5h4v4"/></svg>`,
+      female: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="12" cy="9" r="5"/><path d="M12 14v7"/><path d="M9 18h6"/></svg>`,
+      hostel: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="1"/><path d="M9 21v-4h6v4M8 7h2M14 7h2M8 11h2M14 11h2"/></svg>`,
+      bed: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 4v16"/><path d="M2 8h18a2 2 0 0 1 2 2v10"/><path d="M2 17h20"/><path d="M6 8v9"/></svg>`,
+      camera: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>`
+    };
+
     function renderWaiting(offlineMsg) {
       const main = document.getElementById('liveMain');
-      const footer = document.getElementById('liveFooter');
-      footer.style.display = 'none';
       main.innerHTML = `
-        <div class="waiting-box">
-          <div class="waiting-counter">COUNTER ${COUNTER_PAD}</div>
-          <h1 class="waiting-msg">${offlineMsg ? esc(offlineMsg) : 'Please wait for your allotment'}</h1>
+        <div class="live-panel-wrap">
+          <div class="live-top-tab">Counter ${COUNTER_PAD}</div>
+          <div class="live-panel live-waiting-inner">
+            <h1 class="live-waiting-title">${offlineMsg ? esc(offlineMsg) : 'Please wait for your allotment'}</h1>
+            <p class="live-waiting-sub">Welcome to Techfest IIT Bombay</p>
+            <p class="live-waiting-ed">30th Edition — Hospitality</p>
+          </div>
         </div>
       `;
     }
@@ -130,30 +398,33 @@
         byHostel.get(h).push(r);
       }
       let html = `
-        <section class="gender-section">
-          <h2 class="gender-heading ${cls}">${iconSvg} <span>${esc(label)} — ${totalPersons} PERSONS</span></h2>
+        <section class="live-gender-block">
+          <h2 class="live-gender-pill ${cls}">${iconSvg} <span>${esc(label)} — ${totalPersons} ${totalPersons === 1 ? 'PERSON' : 'PERSONS'}</span></h2>
       `;
       for (const [hostel, list] of byHostel.entries()) {
-        html += `<div class="hostel-group"><h3 class="hostel-title">${esc(hostel)}</h3><div class="rooms-grid">`;
+        html += `
+          <div class="live-hostel-card">
+            <div class="live-hostel-head">${ICONS.hostel} <span>${esc(hostel)}</span></div>
+            <table class="live-room-table">
+              <thead>
+                <tr>
+                  <th>ROOM</th>
+                  <th>TOTAL PEOPLE</th>
+                  <th>ROOM PASSWORD</th>
+                </tr>
+              </thead>
+              <tbody>
+        `;
         for (const rm of list) {
           html += `
-            <div class="room-card">
-              <div>
-                <div class="metric-label">Room No.</div>
-                <div class="metric-room">${esc(rm.room)}</div>
-              </div>
-              <div>
-                <div class="metric-label">Lock Password</div>
-                <div class="metric-pass">${esc(rm.password || '—')}</div>
-              </div>
-              <div class="metric-persons-wrap">
-                <div class="metric-label">Persons</div>
-                <div class="metric-persons">${esc(rm.persons)}</div>
-              </div>
-            </div>
+            <tr>
+              <td><div class="live-room-cell">${ICONS.bed} <span>Room ${esc(rm.room)}</span></div></td>
+              <td class="live-people-cell">${esc(rm.persons)}</td>
+              <td class="live-pw-cell"><span class="live-pw-badge">${esc(rm.password || '—')}</span></td>
+            </tr>
           `;
         }
-        html += `</div></div>`;
+        html += `</tbody></table></div>`;
       }
       html += `</section>`;
       return html;
@@ -161,23 +432,38 @@
 
     function renderAllotted(a) {
       const main = document.getElementById('liveMain');
-      const footer = document.getElementById('liveFooter');
-      const boysIcon = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="10" cy="14" r="5"/><path d="M19 5l-5.4 5.4"/><path d="M15 5h4v4"/></svg>`;
-      const girlsIcon = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="9" r="5"/><path d="M12 14v7"/><path d="M9 18h6"/></svg>`;
       main.innerHTML = `
-        <div class="allot-header">
-          <div>
-            <div class="allot-status">Allotment Successful</div>
-            <h1 class="allot-team">${esc(a.team_name || a.leader_name || 'Guest Group')}</h1>
-          </div>
-          <div class="allot-counts">
-            ${esc(a.total_participants)} Participants &nbsp;|&nbsp; ${esc(a.total_boys)} Boys &nbsp;|&nbsp; ${esc(a.total_girls)} Girls
+        <div class="live-panel-wrap">
+          <div class="live-top-tab">ALLOTMENT SUCCESSFUL</div>
+          <div class="live-panel">
+            <div class="live-summary-bar">
+              <h1 class="live-team-name">${esc(a.team_name || a.leader_name || 'Guest Group')}</h1>
+              <div class="live-counts-row">
+                <div class="live-stat-item">
+                  <div class="live-stat-top">${ICONS.users} <span>${esc(a.total_participants)}</span></div>
+                  <div class="live-stat-label">Participants</div>
+                </div>
+                <div class="live-stat-item">
+                  <div class="live-stat-top">${ICONS.male} <span>${esc(a.total_boys)}</span></div>
+                  <div class="live-stat-label">Boys</div>
+                </div>
+                <div class="live-stat-item">
+                  <div class="live-stat-top">${ICONS.female} <span>${esc(a.total_girls)}</span></div>
+                  <div class="live-stat-label">Girls</div>
+                </div>
+              </div>
+            </div>
+            ${renderGenderBlock('BOYS', 'boys', ICONS.male, a.boys_rooms || [])}
+            ${renderGenderBlock('GIRLS', 'girls', ICONS.female, a.girls_rooms || [])}
+            <div class="live-photo-wrap">
+              <div class="live-photo-banner">
+                ${ICONS.camera}
+                <span>Please take a photo of your allotment details.</span>
+              </div>
+            </div>
           </div>
         </div>
-        ${renderGenderBlock('BOYS', 'boys', boysIcon, a.boys_rooms || [])}
-        ${renderGenderBlock('GIRLS', 'girls', girlsIcon, a.girls_rooms || [])}
       `;
-      footer.style.display = 'block';
     }
 
     async function pollLiveState() {
@@ -206,7 +492,6 @@
         pill.textContent = 'Reconnecting…';
         pill.classList.add('offline');
         if (consecutiveFailures >= 6) {
-          // Never leave stale room credentials visible indefinitely if disconnected
           lastVersion = null;
           renderWaiting('Reconnecting to server… Please wait');
         }
