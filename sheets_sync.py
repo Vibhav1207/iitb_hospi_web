@@ -807,6 +807,9 @@ def _get_spreadsheet():
     else:
         creds = Credentials.from_service_account_file(json_file, scopes=SCOPES)
     client = gspread.authorize(creds)
+    timeout_sec = float(os.environ.get("GSPREAD_TIMEOUT_SEC", "10"))
+    if hasattr(client, "set_timeout"):
+        client.set_timeout(timeout_sec)
     ss = client.open_by_key(sheet_id)
     with _ss_cache_lock:
         _cached_ss = ss
@@ -1387,6 +1390,16 @@ def _compute_full_rooms(cur):
 
 
 _last_reg_color_sig = None
+_reg_color_lock = threading.Lock()
+_reg_color_cache = {}  # ss_key -> {"allotted": set, "ws": ws, "num_cols": int, "pid_col": int, "pid_to_rows": dict}
+
+
+def invalidate_reg_color_cache(ss_key=None):
+    with _reg_color_lock:
+        if ss_key is None:
+            _reg_color_cache.clear()
+        else:
+            _reg_color_cache.pop(ss_key, None)
 
 
 def _get_allotted_payment_ids(cur):
@@ -1407,22 +1420,26 @@ def _get_allotted_payment_ids(cur):
     return allotted
 
 
-def _apply_row_colors_for_tab(ss, ws, values, row_is_green):
+def _apply_row_colors_for_tab(ss, ws, values, row_is_green, num_cols=None):
     """Apply light green background to flagged rows and clear others using minimal repeatCell requests."""
     if not hasattr(ss, "batch_update") or not callable(ss.batch_update):
         return
     sheet_id = getattr(ws, "id", None)
-    if sheet_id is None or len(values) < 2:
+    if sheet_id is None or not row_is_green:
         return
-    num_cols = max((len(r) for r in values), default=1)
-    num_cols = max(num_cols, 13)
+    if num_cols is None:
+        if not values or len(values) < 2:
+            return
+        num_cols = max((len(r) for r in values), default=1)
+    num_cols = max(int(num_cols), 13)
+    sorted_flags = sorted(row_is_green, key=lambda x: x[0])
     green_bg = {"red": 0.7176, "green": 0.8824, "blue": 0.8039}
     requests = []
     i = 0
-    while i < len(row_is_green):
-        start_row, flag = row_is_green[i]
+    while i < len(sorted_flags):
+        start_row, flag = sorted_flags[i]
         end_row = start_row + 1
-        while i + 1 < len(row_is_green) and row_is_green[i + 1][0] == end_row and row_is_green[i + 1][1] == flag:
+        while i + 1 < len(sorted_flags) and sorted_flags[i + 1][0] == end_row and sorted_flags[i + 1][1] == flag:
             i += 1
             end_row += 1
         fmt = {"backgroundColor": green_bg} if flag else {}
@@ -1445,34 +1462,102 @@ def _apply_row_colors_for_tab(ss, ws, values, row_is_green):
 
 
 def _sync_registrations_green_colors(ss, allotted_pids, force=False):
-    """Highlight allotted registration rows in light green without reordering Registrations."""
+    """Highlight allotted registration rows in light green using verified delta updates when cached."""
     global _last_reg_color_sig
     if not hasattr(ss, "batch_update") or not callable(ss.batch_update):
         return
-    sig = (getattr(ss, "id", id(ss)), frozenset(allotted_pids))
-    if not force and _last_reg_color_sig == sig:
-        return
+    ss_key = getattr(ss, "id", id(ss))
+    allotted_set = {str(p).strip() for p in (allotted_pids or ()) if str(p).strip()}
+    sig = (ss_key, frozenset(allotted_set))
+    with _reg_color_lock:
+        if not force and _last_reg_color_sig == sig:
+            return
+        cached = dict(_reg_color_cache[ss_key]) if ss_key in _reg_color_cache else None
+
     try:
+        if not force and cached is not None:
+            prev_set = cached.get("allotted")
+            pid_to_rows = cached.get("pid_to_rows") or {}
+            ws_cached = cached.get("ws")
+            pid_col = cached.get("pid_col")
+            if prev_set is not None and ws_cached is not None and pid_col is not None:
+                if prev_set == allotted_set:
+                    with _reg_color_lock:
+                        _last_reg_color_sig = sig
+                    return
+                changed_pids = (allotted_set - prev_set) | (prev_set - allotted_set)
+                if changed_pids and all(pid in pid_to_rows for pid in changed_pids):
+                    # Verify target rows still hold the expected Payment IDs before delta coloring
+                    # so row insertions, deletions, sorting, or ID edits never highlight the wrong row.
+                    verified = False
+                    if hasattr(ss, "values_batch_get") and callable(ss.values_batch_get):
+                        check_pairs = [
+                            (pid, r_idx, f"'{ws_cached.title}'!{rowcol_to_a1(r_idx + 1, pid_col + 1)}")
+                            for pid in changed_pids
+                            for r_idx in pid_to_rows[pid]
+                        ]
+                        try:
+                            vr_res = ss.values_batch_get([p[2] for p in check_pairs])
+                            vrs = vr_res.get("valueRanges", [])
+                            if len(vrs) == len(check_pairs):
+                                verified = all(
+                                    (str((vr.get("values") or [[""]])[0][0]).strip() if (vr.get("values") and vr["values"][0]) else "") == pid
+                                    for (pid, _, _), vr in zip(check_pairs, vrs)
+                                )
+                        except Exception:
+                            verified = False
+                    if verified:
+                        delta_flags = [
+                            (r_idx, pid in allotted_set)
+                            for pid in changed_pids
+                            for r_idx in pid_to_rows[pid]
+                        ]
+                        _apply_row_colors_for_tab(
+                            ss, ws_cached, None, delta_flags, num_cols=cached.get("num_cols", 13)
+                        )
+                        with _reg_color_lock:
+                            if ss_key in _reg_color_cache:
+                                _reg_color_cache[ss_key]["allotted"] = set(allotted_set)
+                            _last_reg_color_sig = sig
+                        return
+                    # Structural mismatch detected -> invalidate and fall back to full rebuild
+                    invalidate_reg_color_cache(ss_key)
+                    cached = None
+
         try:
             ws = ss.worksheet("Registrations")
         except Exception:
             return
         vals = ws.get_all_values()
         if len(vals) < 2:
-            _last_reg_color_sig = sig
+            with _reg_color_lock:
+                _last_reg_color_sig = sig
             return
         headers = [str(h).strip() for h in vals[0]]
         if "Payment ID" not in headers:
             return
         pid_col = headers.index("Payment ID")
-        row_flags = []
+        num_cols = max((len(r) for r in vals), default=13)
+        pid_to_rows = {}
+        all_flags = []
         for r_idx, row in enumerate(vals[1:], start=1):
             if not any(str(c).strip() for c in row):
                 continue
             pid = str(row[pid_col]).strip() if len(row) > pid_col else ""
-            row_flags.append((r_idx, bool(pid and pid in allotted_pids)))
-        _apply_row_colors_for_tab(ss, ws, vals, row_flags)
-        _last_reg_color_sig = sig
+            if pid:
+                pid_to_rows.setdefault(pid, []).append(r_idx)
+            all_flags.append((r_idx, bool(pid and pid in allotted_set)))
+
+        _apply_row_colors_for_tab(ss, ws, vals, all_flags, num_cols=num_cols)
+        with _reg_color_lock:
+            _reg_color_cache[ss_key] = {
+                "allotted": set(allotted_set),
+                "ws": ws,
+                "num_cols": num_cols,
+                "pid_col": pid_col,
+                "pid_to_rows": pid_to_rows,
+            }
+            _last_reg_color_sig = sig
     except Exception:
         log.debug("Failed to update Registrations green highlighting", exc_info=True)
 
@@ -1486,7 +1571,7 @@ def _sync_room_full_colors(ss, full_rooms):
     if _last_full_color_sig == sig:
         return
     try:
-        room_ws = _rooms_worksheets(ss)
+        room_ws = _rooms_worksheets(ss, use_cache=True)
         if not room_ws:
             return
         ranges = [f"'{ws.title}'!A:Z" for ws in room_ws]
@@ -2481,6 +2566,19 @@ _rooms_val_in_flight = False
 _rooms_val_last_result = None
 
 
+def _is_retryable_sheets_error(exc):
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (429, 500, 502, 503, 504):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("429", "quota", "rate limit", "too many requests", "timed out", "timeout", "503", "502", "500")
+    )
+
+
 def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
     """Fail-closed pre-allotment room validation with single-flight coalescing and bounded wait."""
     global _last_rooms_pull_ts, _rooms_val_in_flight, _rooms_val_last_result
@@ -2514,7 +2612,7 @@ def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
                 return result
 
             last_err = None
-            for attempt in range(2):
+            for attempt in range(3):
                 if time.monotonic() >= deadline:
                     break
                 conn = None
@@ -2558,12 +2656,23 @@ def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
                     return result
                 except Exception as e:
                     last_err = str(e)
-                    _invalidate_room_tabs_cache()
+                    status_code = getattr(getattr(e, "response", None), "status_code", None)
+                    if isinstance(e, gspread.WorksheetNotFound) or status_code in (400, 404):
+                        _invalidate_room_tabs_cache()
                     if conn is not None:
                         try:
                             conn.rollback()
                         except Exception:
                             pass
+                    if attempt < 2 and _is_retryable_sheets_error(e):
+                        left = deadline - time.monotonic()
+                        if left > 0.15:
+                            time.sleep(min(2.0, 0.4 * (2 ** attempt), left - 0.1))
+                            continue
+                        break
+                    if attempt < 2 and (isinstance(e, gspread.WorksheetNotFound) or status_code in (400, 404)):
+                        continue
+                    break
                 finally:
                     if conn is not None:
                         try:
@@ -2710,6 +2819,7 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
         }
 
     if str(tab_name or "").strip().lower() == "registrations":
+        invalidate_reg_color_cache()
         if registrations_from_csv(cur):
             return {"kind": "ignored", "changed": 0, "reason": "Registrations are managed by CSV upload."}
         changed = 0

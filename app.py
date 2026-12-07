@@ -1127,8 +1127,6 @@ def scan():
 
 @app.get("/api/stats")
 def stats():
-    sheets_sync.pull_sheet_to_db(get_conn)
-    sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
     sheets_sync.load_persisted_retries(get_conn)
     if sheets_sync.is_configured():
         sheets_sync.wake_outbox_worker(get_conn)
@@ -1289,8 +1287,6 @@ def app_login():
 
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
-        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
         conn = get_conn()
         cur = conn.cursor()
         booking = find_booking_by_email(cur, email)
@@ -1328,8 +1324,6 @@ def app_status(raw_pid):
 
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
-        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
         conn = get_conn()
         cur = conn.cursor()
         booking = find_booking(cur, pid)
@@ -1949,7 +1943,6 @@ def list_allotments():
 def hostels_summary():
     """Return per-hostel room and bed availability grouped by Boys and Girls in fill order."""
     sheets_sync.load_persisted_retries(get_conn)
-    sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
     conn = None
     try:
         conn = get_conn()
@@ -2047,8 +2040,6 @@ def list_available_rooms():
     """Return all rooms with capacity, free beds, and current occupants for room reassignment."""
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
-        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
         conn = get_conn()
         cur = conn.cursor()
         with_occupants = str(request.args.get("with_occupants", "1")).strip() != "0"
@@ -2252,8 +2243,6 @@ def update_allotment_rooms(raw_pid):
 def get_fill_order_api():
     conn = None
     try:
-        sheets_sync.pull_sheet_to_db(get_conn)
-        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
         conn = get_conn()
         cur = conn.cursor()
         settings = get_app_settings(cur)

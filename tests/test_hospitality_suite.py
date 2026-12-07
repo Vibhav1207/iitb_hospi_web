@@ -203,14 +203,31 @@ class FakeSpreadsheet:
         return ws
 
     def values_batch_get(self, ranges):
+        import re as _re
         vrs = []
         for rng in ranges:
-            # "'Tab Name'!1:1" or "'Tab Name'!A:Z"
-            title = rng.split("!")[0].strip("'")
+            # "'Tab Name'!1:1", "'Tab Name'!A:Z", or "'Tab Name'!A3"
+            title, cell_rng = rng.split("!", 1)
+            title = title.strip("'")
             ws = self._tabs.get(title)
             vals = []
             if ws:
-                vals = [ws.rows[0]] if rng.endswith("!1:1") and ws.rows else ws.rows
+                m = _re.fullmatch(r"([A-Z]+)(\d+)", cell_rng.strip())
+                m_rc = _re.fullmatch(r"R(\d+)C(\d+)", cell_rng.strip())
+                if m or m_rc:
+                    if m:
+                        col_str, row_num = m.group(1), int(m.group(2))
+                        col_idx = 0
+                        for ch in col_str:
+                            col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
+                        col_idx -= 1
+                    else:
+                        row_num, col_idx = int(m_rc.group(1)), int(m_rc.group(2)) - 1
+                    r_idx = row_num - 1
+                    cell_val = ws.rows[r_idx][col_idx] if (0 <= r_idx < len(ws.rows) and 0 <= col_idx < len(ws.rows[r_idx])) else ""
+                    vals = [[cell_val]]
+                else:
+                    vals = [ws.rows[0]] if cell_rng == "1:1" and ws.rows else ws.rows
             vrs.append({"values": [list(r) for r in vals]})
         return {"valueRanges": vrs}
 
@@ -2531,6 +2548,216 @@ class TestTechfestHospitality(unittest.TestCase):
             self.assertEqual(fix_res2.status_code, 200)
             self.assertEqual(len(manual_ws.rows), 601)
             self.assertEqual([r[0] for r in manual_ws.rows[1:5]], ["pay_reg_0001", "pay_reg_0003", "pay_reg_0005", "pay_reg_0020"])
+
+    def test_quota_optimizations_polling_delta_and_429_backoff(self):
+        """Verify polling makes 0 Sheets calls, manual refresh works, delta coloring works, and 429 retries with backoff."""
+        from unittest import mock
+
+        self._seed_reg("pay_opt_1", "Opt 1", "opt1@t.org", 2, 0)
+        self._seed_reg("pay_opt_2", "Opt 2", "opt2@t.org", 2, 0)
+        self._seed_room("Hostel 4", 101, "Boys", 4)
+
+        reg_headers = [
+            "Payment ID", "Name", "Email", "Team Name", "Phone",
+            "Total Males", "Total Females", "Ticket Type", "Amount",
+            "Status", "Registered At", "QR Generated", "Merged Into",
+        ]
+        reg_rows = [
+            reg_headers,
+            ["pay_opt_1", "Opt 1", "opt1@t.org", "T1", "999", "2", "0", "Std", "100", "paid", "2026-12-01", "TRUE", ""],
+            ["pay_opt_2", "Opt 2", "opt2@t.org", "T2", "998", "2", "0", "Std", "100", "paid", "2026-12-01", "TRUE", ""],
+        ]
+        h4_rows = [
+            ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+            ["Hostel 4", "101", "Boys", "4", "4", "TRUE", "pwd_101", "TRUE"],
+        ]
+        fake_ss = FakeSpreadsheet({
+            "Registrations": FakeWorksheet("Registrations", [list(r) for r in reg_rows]),
+            "Hostel 4": FakeWorksheet("Hostel 4", [list(r) for r in h4_rows]),
+            "Allocations": FakeWorksheet("Allocations", [["Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5", "Confirm Delete", "Sync Status"]]),
+        })
+
+        # 1. Dashboard polling & read endpoints make ZERO Google Sheets API calls
+        sheets_calls = {"count": 0}
+        def counting_get_ss():
+            sheets_calls["count"] += 1
+            return fake_ss
+
+        with mock.patch("sheets_sync._get_spreadsheet", side_effect=counting_get_ss), \
+             mock.patch("sheets_sync.is_configured", return_value=True), \
+             mock.patch("sheets_sync.wake_outbox_worker", lambda *a, **kw: None):
+            for ep in ("/api/stats", "/api/hostels/summary", "/api/rooms/available", "/api/settings/fill-order", "/api/app/status/pay_opt_1"):
+                self.assertEqual(self.client.get(ep).status_code, 200)
+            self.assertEqual(self.client.post("/api/app/login", json={"email": "opt1@t.org"}).status_code, 200)
+            self.assertEqual(sheets_calls["count"], 0)
+
+            # 2. Explicit manual refresh STILL pulls from Google Sheets
+            sync_res = self.client.post("/api/sync")
+            self.assertEqual(sync_res.status_code, 200)
+            self.assertTrue(sync_res.get_json().get("synced"))
+            self.assertGreater(sheets_calls["count"], 0)
+
+        # 3. Delta registration green highlighting: first call reads once; second call does 0 sheet reads and only delta batch_update
+        sheets_sync._reg_color_cache.clear()
+        sheets_sync._last_reg_color_sig = None
+        reg_ws = fake_ss.worksheet("Registrations")
+        get_all_calls = {"count": 0}
+        orig_get_all = reg_ws.get_all_values
+        def tracked_get_all(*a, **kw):
+            get_all_calls["count"] += 1
+            return orig_get_all(*a, **kw)
+        batch_reqs = []
+        orig_batch = fake_ss.batch_update
+        def tracked_batch(body):
+            batch_reqs.append(body)
+            return orig_batch(body)
+
+        with mock.patch.object(reg_ws, "get_all_values", side_effect=tracked_get_all), \
+             mock.patch.object(fake_ss, "batch_update", side_effect=tracked_batch):
+            sheets_sync._sync_registrations_green_colors(fake_ss, {"pay_opt_1"})
+            self.assertEqual(get_all_calls["count"], 1)
+            self.assertEqual(len(batch_reqs), 1)
+            # Second update adds pay_opt_2 -> 0 get_all_values reads, and only 1 row (index 2) updated in batch_update
+            sheets_sync._sync_registrations_green_colors(fake_ss, {"pay_opt_1", "pay_opt_2"})
+            self.assertEqual(get_all_calls["count"], 1)
+            self.assertEqual(len(batch_reqs), 2)
+            delta_req = batch_reqs[1]["requests"][0]["repeatCell"]
+            self.assertEqual(delta_req["range"]["startRowIndex"], 2)
+            self.assertEqual(delta_req["range"]["endRowIndex"], 3)
+
+        # 4. HTTP 429 bounded exponential backoff in validate_rooms_from_sheet (preserves cache, succeeds on retry)
+        sheets_sync._last_rooms_pull_ts = 0.0
+        sheets_sync._last_pull_ts = 0.0
+        sheets_sync._invalidate_room_tabs_cache()
+        attempts = {"n": 0}
+        class Fake429(Exception):
+            def __init__(self):
+                self.response = type("Resp", (), {"status_code": 429})()
+        def flaky_read_rooms(ss, use_cache=False):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise Fake429()
+            return [{"Hostel Name": "Hostel 4", "Room Number": 101, "Hostel Type": "Boys", "Capacity": 4, "Bed": 4, "Lock Put": "TRUE", "Password": "p", "Cleaning": "TRUE"}]
+
+        sleeps = []
+        with mock.patch("sheets_sync._get_spreadsheet", return_value=fake_ss), \
+             mock.patch("sheets_sync.is_configured", return_value=True), \
+             mock.patch("sheets_sync.read_room_records", side_effect=flaky_read_rooms), \
+             mock.patch("sheets_sync.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            v_res = sheets_sync.validate_rooms_from_sheet(web_app.get_conn, max_age=0.0, total_timeout=8.0)
+            self.assertTrue(v_res["ok"])
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(len(sleeps), 2)
+            self.assertGreater(sleeps[1], sleeps[0])  # Exponential backoff
+
+        # 5. Persistent 429 still fails closed (blocks allotment)
+        sheets_sync._last_rooms_pull_ts = 0.0
+        with mock.patch("sheets_sync._get_spreadsheet", return_value=fake_ss), \
+             mock.patch("sheets_sync.is_configured", return_value=True), \
+             mock.patch("sheets_sync.read_room_records", side_effect=Fake429()), \
+             mock.patch("sheets_sync.time.sleep", return_value=None):
+            r_blk = self.client.post("/api/scan", json={"payment_id": "pay_opt_1"})
+            self.assertEqual(r_blk.status_code, 503)
+
+    def test_reg_color_cache_edge_cases_and_lookup_merge(self):
+        """Review Section 5: lookup/merge 0 Sheets calls, cache invalidation/restart/concurrency, insert/delete/sort/ID change, 429 outbox retry."""
+        from unittest import mock
+        import concurrent.futures
+
+        self._seed_reg("pay_rc_1", "RC 1", "rc1@t.org", 1, 0)
+        self._seed_reg("pay_rc_2", "RC 2", "rc2@t.org", 1, 0)
+        self._seed_reg("pay_rc_3", "RC 3", "rc3@t.org", 1, 0)
+        self._seed_room("Hostel 4", 101, "Boys", 4)
+
+        reg_headers = [
+            "Payment ID", "Name", "Email", "Team Name", "Phone",
+            "Total Males", "Total Females", "Ticket Type", "Amount",
+            "Status", "Registered At", "QR Generated", "Merged Into",
+        ]
+        fake_ss = FakeSpreadsheet({
+            "Registrations": FakeWorksheet("Registrations", [
+                reg_headers,
+                ["pay_rc_1", "RC 1", "rc1@t.org", "T1", "1", "1", "0", "Std", "100", "paid", "2026-12-01", "TRUE", ""],
+                ["pay_rc_2", "RC 2", "rc2@t.org", "T2", "2", "1", "0", "Std", "100", "paid", "2026-12-01", "TRUE", ""],
+                ["pay_rc_3", "RC 3", "rc3@t.org", "T3", "3", "1", "0", "Std", "100", "paid", "2026-12-01", "TRUE", ""],
+            ]),
+        })
+
+        # 1. /api/app/lookup and /api/app/merge make ZERO Google Sheets API calls
+        sheets_calls = {"count": 0}
+        def counting_ss():
+            sheets_calls["count"] += 1
+            return fake_ss
+
+        with mock.patch("sheets_sync._get_spreadsheet", side_effect=counting_ss), \
+             mock.patch("sheets_sync.is_configured", return_value=True), \
+             mock.patch("sheets_sync.wake_outbox_worker", lambda *a, **kw: None):
+            self.assertEqual(self.client.post("/api/app/lookup", json={"query": "pay_rc_1"}).status_code, 200)
+            self.assertEqual(self.client.post("/api/app/merge", json={"leader_payment_id": "pay_rc_1", "member_payment_id": "pay_rc_2"}).status_code, 200)
+            self.assertEqual(sheets_calls["count"], 0)
+
+        green_bg = {"red": 0.7176, "green": 0.8824, "blue": 0.8039}
+        reg_ws = fake_ss.worksheet("Registrations")
+        sheets_sync.invalidate_reg_color_cache()
+        sheets_sync._last_reg_color_sig = None
+
+        # 2. Initial build + row insertion shifts pay_rc_2 from row 2 -> row 3; verification detects shift and highlights row 3 (not row 2!)
+        sheets_sync._sync_registrations_green_colors(fake_ss, {"pay_rc_1"})
+        self.assertEqual(reg_ws.row_colors.get(1), green_bg)
+        reg_ws.rows.insert(2, ["pay_rc_new", "New", "n@t.org", "TN", "9", "1", "0", "Std", "100", "paid", "2026-12-01", "TRUE", ""])
+        sheets_sync._sync_registrations_green_colors(fake_ss, {"pay_rc_1", "pay_rc_2"})
+        self.assertEqual(reg_ws.row_colors.get(1), green_bg)   # pay_rc_1
+        self.assertIsNone(reg_ws.row_colors.get(2))            # pay_rc_new (NOT green!)
+        self.assertEqual(reg_ws.row_colors.get(3), green_bg)   # pay_rc_2 (shifted to row 3!)
+
+        # 3. Row deletion + sort: remove pay_rc_new and reverse order (pay_rc_3, pay_rc_2, pay_rc_1)
+        reg_ws.rows = [reg_headers, reg_ws.rows[4], reg_ws.rows[3], reg_ws.rows[1]]
+        sheets_sync._sync_registrations_green_colors(fake_ss, {"pay_rc_1", "pay_rc_2", "pay_rc_3"})
+        self.assertEqual(reg_ws.row_colors.get(1), green_bg)
+        self.assertEqual(reg_ws.row_colors.get(2), green_bg)
+        self.assertEqual(reg_ws.row_colors.get(3), green_bg)
+
+        # 4. Payment ID change in-place: row 1 changes pay_rc_3 -> pay_rc_edited
+        reg_ws.rows[1][0] = "pay_rc_edited"
+        sheets_sync._sync_registrations_green_colors(fake_ss, {"pay_rc_1", "pay_rc_2"})
+        self.assertIsNone(reg_ws.row_colors.get(1))            # pay_rc_edited cleared!
+        self.assertEqual(reg_ws.row_colors.get(2), green_bg)   # pay_rc_2
+        self.assertEqual(reg_ws.row_colors.get(3), green_bg)   # pay_rc_1
+
+        # 5. Process restart recovery (empty cache) + explicit invalidation
+        sheets_sync.invalidate_reg_color_cache()
+        sheets_sync._last_reg_color_sig = None
+        sheets_sync._sync_registrations_green_colors(fake_ss, set())
+        self.assertIsNone(reg_ws.row_colors.get(2))
+        self.assertIsNone(reg_ws.row_colors.get(3))
+
+        # 6. Concurrent registration color updates across threads remain thread-safe
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [
+                ex.submit(sheets_sync._sync_registrations_green_colors, fake_ss, {"pay_rc_1"} if i % 2 == 0 else {"pay_rc_1", "pay_rc_2"})
+                for i in range(8)
+            ]
+            for f in futs:
+                f.result()
+        sheets_sync._sync_registrations_green_colors(fake_ss, {"pay_rc_1", "pay_rc_2"})
+        self.assertEqual(reg_ws.row_colors.get(2), green_bg)
+        self.assertEqual(reg_ws.row_colors.get(3), green_bg)
+
+        # 7. Outbox retry after HTTP 429: _fail_outbox_job schedules retry and later claim succeeds
+        conn = web_app.get_conn()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM public.sheet_sync_outbox")
+        job_id = sheets_sync.enqueue_outbox(cur, "allocations")
+        conn.commit()
+        conn.close()
+        job = sheets_sync._claim_next_outbox_job(web_app.get_conn, ignore_backoff=True)
+        self.assertIsNotNone(job)
+        sheets_sync._fail_outbox_job(web_app.get_conn, job["id"], job["claim_token"], job["attempts"], "HTTP 429 Too Many Requests")
+        job_retry = sheets_sync._claim_next_outbox_job(web_app.get_conn, ignore_backoff=True)
+        self.assertIsNotNone(job_retry)
+        self.assertEqual(job_retry["attempts"], 1)
+        sheets_sync._complete_outbox_job(web_app.get_conn, job_retry["id"], job_retry["claim_token"])
+        self.assertIsNone(sheets_sync._claim_next_outbox_job(web_app.get_conn, ignore_backoff=True))
 
 
 if __name__ == "__main__":
