@@ -1,7 +1,16 @@
 # Local Netlify folder
 .netlify
 
-# Local dependencies and bytecode
+# Local dependencies, bytecode, and temp files
 .venv/
 __pycache__/
 *.pyc
+*.pyo
+*.db
+*.tmp
+
+# Credentials and environment files
+.env
+.env.*
+*service*account*.json
+credentials*.json
