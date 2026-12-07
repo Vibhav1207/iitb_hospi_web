@@ -1386,6 +1386,97 @@ def _compute_full_rooms(cur):
     return full_rooms
 
 
+_last_reg_color_sig = None
+
+
+def _get_allotted_payment_ids(cur):
+    """Return set of all committed allotted Payment IDs, including merged group members."""
+    cur.execute('SELECT "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" FROM Allocations')
+    direct = set()
+    for row in cur.fetchall():
+        for m in row:
+            if m and str(m).strip():
+                direct.add(str(m).strip())
+    if not direct:
+        return set()
+    allotted = set(direct)
+    cur.execute('SELECT "Payment ID", "Merged Into" FROM Registrations WHERE "Merged Into" IS NOT NULL')
+    for pid, merged_into in cur.fetchall():
+        if pid and merged_into and str(merged_into).strip() in direct:
+            allotted.add(str(pid).strip())
+    return allotted
+
+
+def _apply_row_colors_for_tab(ss, ws, values, row_is_green):
+    """Apply light green background to flagged rows and clear others using minimal repeatCell requests."""
+    if not hasattr(ss, "batch_update") or not callable(ss.batch_update):
+        return
+    sheet_id = getattr(ws, "id", None)
+    if sheet_id is None or len(values) < 2:
+        return
+    num_cols = max((len(r) for r in values), default=1)
+    num_cols = max(num_cols, 13)
+    green_bg = {"red": 0.7176, "green": 0.8824, "blue": 0.8039}
+    requests = []
+    i = 0
+    while i < len(row_is_green):
+        start_row, flag = row_is_green[i]
+        end_row = start_row + 1
+        while i + 1 < len(row_is_green) and row_is_green[i + 1][0] == end_row and row_is_green[i + 1][1] == flag:
+            i += 1
+            end_row += 1
+        fmt = {"backgroundColor": green_bg} if flag else {}
+        requests.append({
+            "repeatCell": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": start_row,
+                    "endRowIndex": end_row,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": num_cols,
+                },
+                "cell": {"userEnteredFormat": fmt},
+                "fields": "userEnteredFormat.backgroundColor",
+            }
+        })
+        i += 1
+    if requests:
+        ss.batch_update({"requests": requests})
+
+
+def _sync_registrations_green_colors(ss, allotted_pids, force=False):
+    """Highlight allotted registration rows in light green without reordering Registrations."""
+    global _last_reg_color_sig
+    if not hasattr(ss, "batch_update") or not callable(ss.batch_update):
+        return
+    sig = (getattr(ss, "id", id(ss)), frozenset(allotted_pids))
+    if not force and _last_reg_color_sig == sig:
+        return
+    try:
+        try:
+            ws = ss.worksheet("Registrations")
+        except Exception:
+            return
+        vals = ws.get_all_values()
+        if len(vals) < 2:
+            _last_reg_color_sig = sig
+            return
+        headers = [str(h).strip() for h in vals[0]]
+        if "Payment ID" not in headers:
+            return
+        pid_col = headers.index("Payment ID")
+        row_flags = []
+        for r_idx, row in enumerate(vals[1:], start=1):
+            if not any(str(c).strip() for c in row):
+                continue
+            pid = str(row[pid_col]).strip() if len(row) > pid_col else ""
+            row_flags.append((r_idx, bool(pid and pid in allotted_pids)))
+        _apply_row_colors_for_tab(ss, ws, vals, row_flags)
+        _last_reg_color_sig = sig
+    except Exception:
+        log.debug("Failed to update Registrations green highlighting", exc_info=True)
+
+
 def _sync_room_full_colors(ss, full_rooms):
     """Highlight fully booked room rows green (and clear non-full rows) in each hostel tab."""
     global _last_full_color_sig
@@ -1603,10 +1694,12 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
             except Exception:
                 sheet_map = db_map
             conn_v = None
+            allotted_pids = set()
             try:
                 conn_v = get_conn()
                 cur_v = conn_v.cursor()
                 last_pushed = _pushed_allocation_version_get(cur_v)
+                allotted_pids = _get_allotted_payment_ids(cur_v)
                 conn_v.rollback()
             finally:
                 if conn_v is not None:
@@ -1625,6 +1718,7 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
             ws.clear()
             ws.update("A1", [ALLOC_HEADERS] + padded, value_input_option="USER_ENTERED")
             _sync_room_full_colors(ss, full_rooms)
+            _sync_registrations_green_colors(ss, allotted_pids)
     finally:
         _release_dist_sheet_lock(lock_conn)
     after_ver = _read_allotments_version(get_conn)
@@ -2657,6 +2751,81 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
         return {"kind": "registrations", "changed": changed}
 
     return {"kind": "ignored", "changed": 0}
+
+
+def fix_manual_registrations_sheet(get_conn, check_only=False):
+    """Copy Registrations into existing Manual sheet with committed allotted rows on top and pending below."""
+    if not is_configured():
+        raise RuntimeError("Google Sheets env vars (GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_JSON) are not set.")
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        allotted_pids = _get_allotted_payment_ids(cur)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    with _sheet_lock:
+        ss = _get_spreadsheet()
+        ws_reg = ss.worksheet("Registrations")
+        try:
+            ws_manual = ss.worksheet("Manual")
+        except Exception as exc:
+            raise RuntimeError("Existing 'Manual' worksheet not found in Master Spreadsheet.") from exc
+
+        if check_only:
+            m_vals = ws_manual.get_all_values()
+            m_data_rows = sum(1 for r in (m_vals[1:] if len(m_vals) > 1 else []) if any(str(c).strip() for c in r))
+            return {
+                "ok": True,
+                "manual_has_data": m_data_rows > 0,
+                "manual_rows": m_data_rows,
+                "allotted_count": len(allotted_pids),
+            }
+
+        try:
+            reg_vals = ws_reg.get_all_values(value_render_option="FORMULA")
+        except TypeError:
+            reg_vals = ws_reg.get_all_values()
+        if not reg_vals:
+            return {"ok": True, "total_rows": 0, "allotted_rows": 0, "pending_rows": 0}
+
+        _sync_registrations_green_colors(ss, allotted_pids, force=True)
+
+        header = list(reg_vals[0])
+        clean_hdr = [str(h).strip() for h in header]
+        if "Payment ID" not in clean_hdr:
+            raise RuntimeError("'Registrations' worksheet is missing 'Payment ID' header.")
+        pid_col = clean_hdr.index("Payment ID")
+
+        data_rows = [list(r) for r in reg_vals[1:] if any(str(c).strip() for c in r)]
+        green_rows = []
+        pending_rows = []
+        for row in data_rows:
+            pid = str(row[pid_col]).strip() if len(row) > pid_col else ""
+            if pid and pid in allotted_pids:
+                green_rows.append(row)
+            else:
+                pending_rows.append(row)
+
+        sorted_vals = [header] + green_rows + pending_rows
+        ws_manual.clear()
+        ws_manual.update("A1", sorted_vals, value_input_option="USER_ENTERED")
+
+        manual_flags = [(i, i <= len(green_rows)) for i in range(1, len(sorted_vals))]
+        _apply_row_colors_for_tab(ss, ws_manual, sorted_vals, manual_flags)
+
+        return {
+            "ok": True,
+            "total_rows": len(data_rows),
+            "allotted_rows": len(green_rows),
+            "pending_rows": len(pending_rows),
+        }
 
 
 def refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0):

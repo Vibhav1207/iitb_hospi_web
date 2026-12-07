@@ -1803,6 +1803,22 @@ def upload_registrations_csv():
             conn.close()
 
 
+@app.post("/api/registrations/fix-manual")
+def fix_manual_registrations_api():
+    """Admin-only: sync Registrations green highlights and copy sorted list to Manual."""
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if ident and ident.get("role") != "admin":
+        return jsonify(ok=False, error="Only administrators can run Fix."), 403
+    body = request.get_json(silent=True) or {}
+    check_only = bool(body.get("check_only", False))
+    try:
+        res = sheets_sync.fix_manual_registrations_sheet(get_conn, check_only=check_only)
+        return jsonify(**res)
+    except Exception as e:
+        app.logger.exception("fix_manual_registrations_api failed")
+        return jsonify(ok=False, error=str(e)), 500
+
+
 @app.get("/api/allotments")
 def list_allotments():
     """Return all currently allotted groups with group name, email, rooms, and timestamps."""

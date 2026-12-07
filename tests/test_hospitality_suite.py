@@ -164,16 +164,19 @@ import sheets_sync
 class FakeWorksheet:
     def __init__(self, title, rows=None):
         self.title = title
+        self.id = abs(hash(title)) % 1000000 + 1
         self.rows = rows or []
+        self.row_colors = {}
 
     def row_values(self, idx):
         return self.rows[idx - 1] if 0 <= idx - 1 < len(self.rows) else []
 
-    def get_all_values(self):
+    def get_all_values(self, value_render_option=None):
         return [list(r) for r in self.rows]
 
     def clear(self):
         self.rows = []
+        self.row_colors = {}
 
     def update(self, rng, values, value_input_option=None):
         self.rows = [list(r) for r in values]
@@ -210,6 +213,20 @@ class FakeSpreadsheet:
                 vals = [ws.rows[0]] if rng.endswith("!1:1") and ws.rows else ws.rows
             vrs.append({"values": [list(r) for r in vals]})
         return {"valueRanges": vrs}
+
+    def batch_update(self, body):
+        by_id = {ws.id: ws for ws in self._tabs.values()}
+        for req in (body or {}).get("requests", []):
+            rc = req.get("repeatCell")
+            if not rc:
+                continue
+            rng = rc.get("range") or {}
+            ws = by_id.get(rng.get("sheetId"))
+            if not ws:
+                continue
+            bg = (((rc.get("cell") or {}).get("userEnteredFormat") or {}).get("backgroundColor"))
+            for r_idx in range(rng.get("startRowIndex", 0), rng.get("endRowIndex", 0)):
+                ws.row_colors[r_idx] = bg
 
 
 def init_schema(db_path):
@@ -2350,6 +2367,153 @@ class TestTechfestHospitality(unittest.TestCase):
             self.assertEqual(st2["Boys"]["priority_2_free_beds"], 0)
         finally:
             os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
+
+    def test_registration_highlighting_and_fix_manual(self):
+        """Registration light-green highlighting + admin-only Fix button -> Manual."""
+        reg_headers = [
+            "Payment ID", "Name", "Email", "Team Name", "Phone",
+            "Total Males", "Total Females", "Ticket Type", "Amount",
+            "Status", "Registered At", "QR Generated", "Merged Into",
+        ]
+        # Build 600 synthetic registrations in original order (preserving formulas too)
+        reg_rows = [reg_headers]
+        sq = sqlite3.connect(self.db_path)
+        for i in range(1, 601):
+            pid = f"pay_reg_{i:04d}"
+            m = 2 if i % 2 == 1 else 0
+            f = 0 if i % 2 == 1 else 2
+            team = f"Team {i:04d}"
+            reg_rows.append([
+                pid, f"Leader {i}", f"u{i}@t.org", team, f"90000{i:05d}",
+                str(m), str(f), "Std", "=500*2", "paid", "2026-12-01", "TRUE", "",
+            ])
+            sq.execute(
+                """INSERT INTO Registrations
+                   ("Payment ID","Name","Email","Team Name","Phone","Total Males","Total Females","Ticket Type","Amount","Status","Registered At","QR Generated","Merged Into")
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (pid, f"Leader {i}", f"u{i}@t.org", team, f"90000{i:05d}", m, f, "Std", 1000, "paid", "2026-12-01", "TRUE", None),
+            )
+        # Seed plenty of boys & girls rooms so allotments succeed cleanly
+        for rnum in range(101, 131):
+            sq.execute(
+                'INSERT OR IGNORE INTO Rooms ("Hostel Name","Room Number","Hostel Type","Capacity","Bed","Lock Put","Password","Cleaning") VALUES (?,?,?,?,?,?,?,?)',
+                ("Hostel 4", rnum, "Boys", 4, 4, 1, f"pwd_b_{rnum}", 1),
+            )
+            sq.execute(
+                'INSERT OR IGNORE INTO Rooms ("Hostel Name","Room Number","Hostel Type","Capacity","Bed","Lock Put","Password","Cleaning") VALUES (?,?,?,?,?,?,?,?)',
+                ("Hostel 10", rnum, "Girls", 4, 4, 1, f"pwd_g_{rnum}", 1),
+            )
+        sq.commit()
+        sq.close()
+
+        # Merge pay_reg_0005 into pay_reg_0003
+        self.assertEqual(
+            self.client.post("/api/merge", json={"leader_payment_id": "pay_reg_0003", "member_payment_ids": ["pay_reg_0005"]}).status_code,
+            200,
+        )
+        # Also mark pay_reg_0001 as fail-test candidate by trying an invalid/missing payment ID
+        self.assertEqual(
+            self.client.post("/api/allot", json={"payment_id": "pay_missing_9999"}).status_code,
+            404,
+        )
+
+        # Fake spreadsheet with Registrations + pre-populated Manual (emergency edit warning check)
+        manual_initial = [list(reg_headers), ["pay_old_manual", "Old", "", "", "", "1", "0", "", "", "", "", "", ""]]
+        fake_ss = FakeSpreadsheet({
+            "Registrations": FakeWorksheet("Registrations", [list(r) for r in reg_rows]),
+            "Manual": FakeWorksheet("Manual", [list(r) for r in manual_initial]),
+            "Allocations": FakeWorksheet("Allocations", [["Payment ID", "Leader Name", "Email", "Team Name", "Total Males", "Total Females", "Total Persons", "Hostel Name", "Room Number", "Hostel Type", "Password", "Allotted At", "Allotted By", "Note", "Beds Used"]]),
+            "Fill Order": FakeWorksheet("Fill Order", [["Boys", "Girls"], ["Hostel 4", "Hostel 10"]]),
+        })
+
+        green_bg = {"red": 0.7176, "green": 0.8824, "blue": 0.8039}
+        with mock.patch("sheets_sync._open_spreadsheet", return_value=fake_ss), \
+             mock.patch("sheets_sync._sync_enabled", return_value=True):
+            # 1. Website allotment (pay_reg_0001) + Android app allotment (pay_reg_0003 merged w/ pay_reg_0005) + pay_reg_0010 (girls)
+            self.assertEqual(self.client.post("/api/allot", json={"payment_id": "pay_reg_0001"}).status_code, 200)
+            self.assertEqual(self.client.post("/api/app/allot", json={"leader_payment_id": "pay_reg_0003"}).status_code, 200)
+            self.assertEqual(self.client.post("/api/app/allot", json={"leader_payment_id": "pay_reg_0010"}).status_code, 200)
+
+            # Run outbox sync
+            sheets_sync._push_allocations_sync(db.get_conn)
+
+            reg_ws = fake_ss.worksheet("Registrations")
+            manual_ws = fake_ss.worksheet("Manual")
+
+            # Verify Manual was NOT touched during normal allotment
+            self.assertEqual(len(manual_ws.rows), 2)
+            self.assertEqual(manual_ws.rows[1][0], "pay_old_manual")
+
+            # Verify Registrations order is unchanged (601 rows: header + 600)
+            self.assertEqual(len(reg_ws.rows), 601)
+            self.assertEqual([r[0] for r in reg_ws.rows[1:6]], ["pay_reg_0001", "pay_reg_0002", "pay_reg_0003", "pay_reg_0004", "pay_reg_0005"])
+
+            # Verify light green on allotted + merged rows, white/None on non-allotted
+            self.assertEqual(reg_ws.row_colors.get(1), green_bg)   # pay_reg_0001
+            self.assertIsNone(reg_ws.row_colors.get(2))            # pay_reg_0002
+            self.assertEqual(reg_ws.row_colors.get(3), green_bg)   # pay_reg_0003 (leader)
+            self.assertIsNone(reg_ws.row_colors.get(4))            # pay_reg_0004
+            self.assertEqual(reg_ws.row_colors.get(5), green_bg)   # pay_reg_0005 (merged)
+            self.assertEqual(reg_ws.row_colors.get(10), green_bg)  # pay_reg_0010 (girls)
+
+            # 2. Room transfer preserves green highlight
+            r_xfer = self.client.post("/api/allotments/pay_reg_0001/rooms", json={
+                "assignments": [{"hostel": "Hostel 4", "room": 120, "beds": 2}],
+                "note": "Transfer test",
+            })
+            self.assertEqual(r_xfer.status_code, 200)
+            sheets_sync._push_allocations_sync(db.get_conn)
+            self.assertEqual(reg_ws.row_colors.get(1), green_bg)
+
+            # 3. Reset removes green highlight
+            self.assertEqual(self.client.post("/api/allotments/pay_reg_0010/reset").status_code, 200)
+            sheets_sync._push_allocations_sync(db.get_conn)
+            self.assertIsNone(reg_ws.row_colors.get(10))
+
+            # 4. Non-admin desk user cannot call Fix (403)
+            desk_client = app.app.test_client()
+            with desk_client.session_transaction() as sess:
+                sess["auth_user"] = {"username": "desk1", "role": "desk"}
+            self.assertEqual(desk_client.post("/api/registrations/fix-manual", json={"check_only": False}).status_code, 403)
+
+            # 5. Admin pre-check warns about existing Manual rows
+            chk = self.client.post("/api/registrations/fix-manual", json={"check_only": True})
+            self.assertEqual(chk.status_code, 200)
+            chk_d = chk.get_json()
+            self.assertTrue(chk_d["manual_has_data"])
+            self.assertEqual(chk_d["manual_data_rows"], 1)
+            self.assertEqual(chk_d["committed_allotted_count"], 3)  # 0001, 0003, 0005
+
+            # 6. Simulate pending sync (allot pay_reg_0020 WITHOUT running outbox first), then click Fix
+            self.assertEqual(self.client.post("/api/allot", json={"payment_id": "pay_reg_0020"}).status_code, 200)
+            fix_res = self.client.post("/api/registrations/fix-manual", json={"check_only": False})
+            self.assertEqual(fix_res.status_code, 200)
+            fix_d = fix_res.get_json()
+            self.assertEqual(fix_d["total_rows"], 600)
+            self.assertEqual(fix_d["allotted_rows"], 4)  # 0001, 0003, 0005, 0020
+            self.assertEqual(fix_d["pending_rows"], 596)
+
+            # Registrations still untouched in original order, AND pay_reg_0020 now green on Registrations
+            self.assertEqual(len(reg_ws.rows), 601)
+            self.assertEqual([r[0] for r in reg_ws.rows[1:6]], ["pay_reg_0001", "pay_reg_0002", "pay_reg_0003", "pay_reg_0004", "pay_reg_0005"])
+            self.assertEqual(reg_ws.row_colors.get(20), green_bg)
+
+            # Manual has header + 4 green rows on top in relative order, then 596 pending rows in relative order
+            self.assertEqual(len(manual_ws.rows), 601)
+            self.assertEqual(manual_ws.rows[0], reg_headers)
+            self.assertEqual([r[0] for r in manual_ws.rows[1:5]], ["pay_reg_0001", "pay_reg_0003", "pay_reg_0005", "pay_reg_0020"])
+            self.assertEqual([r[0] for r in manual_ws.rows[5:8]], ["pay_reg_0002", "pay_reg_0004", "pay_reg_0006"])
+            self.assertEqual(manual_ws.rows[1][8], "=500*2")  # Formula preserved
+            for idx in range(1, 5):
+                self.assertEqual(manual_ws.row_colors.get(idx), green_bg)
+            for idx in range(5, 10):
+                self.assertIsNone(manual_ws.row_colors.get(idx))
+
+            # 7. Repeated Fix click is idempotent
+            fix_res2 = self.client.post("/api/registrations/fix-manual", json={"check_only": False})
+            self.assertEqual(fix_res2.status_code, 200)
+            self.assertEqual(len(manual_ws.rows), 601)
+            self.assertEqual([r[0] for r in manual_ws.rows[1:5]], ["pay_reg_0001", "pay_reg_0003", "pay_reg_0005", "pay_reg_0020"])
 
 
 if __name__ == "__main__":

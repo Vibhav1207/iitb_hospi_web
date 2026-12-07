@@ -103,7 +103,12 @@
                 <h2 class="tf-heading">Registrations</h2>
                 <div class="muted">Bookings in the database, ready for QR lookup and room allotment.</div>
               </div>
-              <button class="secondary sm" type="button" onclick="loadRegistrations()">Refresh</button>
+              <div style="display:flex;gap:8px;align-items:center">
+                {% if is_admin %}
+                <button id="fixManualBtn" class="secondary sm" type="button" onclick="runFixManual()" title="Sync allotment highlights and prepare sorted Manual emergency sheet">Fix</button>
+                {% endif %}
+                <button class="secondary sm" type="button" onclick="loadRegistrations()">Refresh</button>
+              </div>
             </div>
             {% if is_admin %}
             <div class="tf-subpanel">
@@ -1176,6 +1181,56 @@
       }
       html += `</tbody></table></div>`;
       box.innerHTML = html;
+    }
+
+    async function runFixManual() {
+      const btn = document.getElementById("fixManualBtn");
+      if (btn) btn.disabled = true;
+      try {
+        const pre = await fetch("/api/registrations/fix-manual", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ check_only: true }),
+        });
+        const preData = await pre.json();
+        if (!pre.ok || !preData.ok) {
+          alert(preData.error || "Failed to check Manual sheet status.");
+          return;
+        }
+        const warnManual = preData.manual_has_data
+          ? `WARNING: The "Manual" worksheet already contains ${preData.manual_data_rows} row(s) (including any emergency edits). Proceeding will overwrite "Manual" with a fresh sorted snapshot of "Registrations".\n\n`
+          : "";
+        const msg =
+          warnManual +
+          `This will:\n` +
+          `1. Sync light-green highlighting on "Registrations" for all ${preData.committed_allotted_count} committed allotted Payment IDs (without reordering "Registrations").\n` +
+          `2. Copy "Registrations" into "Manual" with allotted green rows at the top and pending non-green rows at the bottom.\n\n` +
+          `IMPORTANT: Before starting emergency manual allotments, operators MUST stop automated allotments to prevent double-booking.\n\n` +
+          `Proceed?`;
+        if (!confirm(msg)) return;
+
+        const res = await fetch("/api/registrations/fix-manual", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ check_only: false }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(data.error || "Fix operation failed.");
+          return;
+        }
+        alert(
+          `Manual emergency list prepared.\n` +
+          `Total rows: ${data.total_rows}\n` +
+          `Allotted (top, green): ${data.allotted_rows}\n` +
+          `Pending (bottom): ${data.pending_rows}\n\n` +
+          `Reminder: Stop automated allotments before beginning emergency manual allotments.`
+        );
+      } catch (e) {
+        alert("Network error while preparing Manual sheet.");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     document.addEventListener("keydown", e => {
