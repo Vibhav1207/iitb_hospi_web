@@ -711,7 +711,7 @@ def load_rooms(cur, gender):
         'r."Cleaning", r."Lock Put", r."Bed" '
         'FROM Rooms r LEFT JOIN Allocations a '
         'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
-        'WHERE r."Hostel Type" = %s AND COALESCE(r."edit_frozen", FALSE) = FALSE'
+        'WHERE r."Hostel Type" = %s'
     )
     if only_ready:
         sql += (
@@ -1169,8 +1169,7 @@ def stats():
             f'FROM (SELECT r."Hostel Type" AS htype, ({cap_expr}) AS eff_cap, ({used_expr}) AS used_cnt, ({prio_expr}) AS prio '
             f'FROM Rooms r LEFT JOIN Allocations a '
             f'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
-            f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\') '
-            f'AND COALESCE(r."edit_frozen", FALSE) = FALSE{where_ready}) sub '
+            f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\'){where_ready}) sub '
             f'GROUP BY htype'
         )
         out = {
@@ -1965,8 +1964,7 @@ def hostels_summary():
             pass
         eligible_cond = (
             '(r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
-            'AND COALESCE(r."Bed", r."Capacity") > 0 '
-            'AND COALESCE(r."edit_frozen", FALSE) = FALSE)'
+            'AND COALESCE(r."Bed", r."Capacity") > 0)'
             if only_ready else '(1=1)'
         )
         cap_expr = (
@@ -2407,129 +2405,6 @@ def manual_push():
                 pass
 
 
-@app.post("/api/rooms/freeze")
-def freeze_rooms_api():
-    """Freeze a room or entire hostel (edit_frozen = TRUE) before manual Google Sheets edits."""
-    body = request.get_json(silent=True) or {}
-    hostel = str(body.get("hostel") or "").strip()
-    room_no = body.get("room")
-    if not hostel:
-        return jsonify(ok=False, error="Hostel name is required."), 400
-
-    def _tx():
-        conn = None
-        try:
-            conn = get_conn()
-            cur = conn.cursor()
-            lock_for_allotment(cur)
-            ensure_phase3_schema(cur)
-            if room_no is not None and str(room_no).strip() != "":
-                cur.execute(
-                    'UPDATE Rooms SET "edit_frozen" = TRUE, "config_version" = COALESCE("config_version", 1) + 1 '
-                    'WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                    (hostel, int(room_no)),
-                )
-            else:
-                cur.execute(
-                    'UPDATE Rooms SET "edit_frozen" = TRUE, "config_version" = COALESCE("config_version", 1) + 1 '
-                    'WHERE "Hostel Name" = %s',
-                    (hostel,),
-                )
-            affected = cur.rowcount
-            sheets_sync._bump_sync_state(cur, "rooms_config")
-            bump_allotments_version(cur)
-            conn.commit()
-            return jsonify(ok=True, frozen=affected, hostel=hostel, room=room_no)
-        except Exception:
-            if conn is not None:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-            raise
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-    return run_endpoint_tx(_tx, "freeze_rooms")
-
-
-@app.post("/api/rooms/unfreeze")
-def unfreeze_rooms_api():
-    """Verify updated Google Sheets room config first, then unfreeze (edit_frozen = FALSE)."""
-    body = request.get_json(silent=True) or {}
-    hostel = str(body.get("hostel") or "").strip()
-    room_no = body.get("room")
-    if not hostel:
-        return jsonify(ok=False, error="Hostel name is required."), 400
-
-    # Never auto-unfreeze without verifying latest Google Sheets configuration when configured.
-    if sheets_sync.is_configured():
-        val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=0.0, total_timeout=2.0)
-        if not val_res.get("ok", False):
-            return jsonify(
-                ok=False,
-                retryable=True,
-                error=val_res.get("error") or "Cannot verify updated Sheet configuration before unfreezing.",
-            ), 503
-
-    def _tx():
-        conn = None
-        try:
-            conn = get_conn()
-            cur = conn.cursor()
-            lock_for_allotment(cur)
-            ensure_phase3_schema(cur)
-            sessions = sheets_sync._load_connected_edit_sessions(cur)
-            if room_no is not None and str(room_no).strip() != "":
-                target_keys = [f"{hostel}::{int(room_no)}"]
-            else:
-                prefix = f"{hostel}::"
-                target_keys = [k for k in sessions if k.startswith(prefix)]
-            if any(isinstance(sessions.get(k), dict) and sessions[k].get("state") == "frozen" for k in target_keys):
-                conn.rollback()
-                return jsonify(
-                    ok=False,
-                    pending_connected_sync=True,
-                    error="Cannot manually unfreeze while a connected hostel editing session is pending synchronization.",
-                ), 409
-            if room_no is not None and str(room_no).strip() != "":
-                cur.execute(
-                    'UPDATE Rooms SET "edit_frozen" = FALSE, "config_version" = COALESCE("config_version", 1) + 1 '
-                    'WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                    (hostel, int(room_no)),
-                )
-            else:
-                cur.execute(
-                    'UPDATE Rooms SET "edit_frozen" = FALSE, "config_version" = COALESCE("config_version", 1) + 1 '
-                    'WHERE "Hostel Name" = %s',
-                    (hostel,),
-                )
-            affected = cur.rowcount
-            sheets_sync._bump_sync_state(cur, "rooms_config")
-            bump_allotments_version(cur)
-            conn.commit()
-            return jsonify(ok=True, unfrozen=affected, hostel=hostel, room=room_no)
-        except Exception:
-            if conn is not None:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-            raise
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-    return run_endpoint_tx(_tx, "unfreeze_rooms")
-
-
 @app.post("/api/webhooks/sheets-edit")
 def webhook_sheets_edit():
     """Authenticated Google Apps Script onEdit webhook with replay protection."""
@@ -2646,23 +2521,12 @@ def webhook_sheets_edit():
                 payload.update({k: v for k, v in res.items() if k != "ok"})
                 return jsonify(payload)
 
-            connected_edit = bool(body.get("connected_edit"))
-            connected_finalize = bool(body.get("connected_finalize"))
-            edit_session_id = str(body.get("edit_session_id") or "").strip() or None
-            if (connected_edit or connected_finalize) and not edit_session_id:
-                conn.rollback()
-                timer.log(400)
-                return jsonify(ok=False, error="edit_session_id is required for connected hostel editing."), 400
-
             res = sheets_sync.apply_webhook_rows(
                 cur,
                 body.get("tab"),
                 body.get("headers") or [],
                 body.get("rows") or [],
                 edited_at_ms=body.get("edited_at_ms"),
-                connected_edit=connected_edit,
-                connected_finalize=connected_finalize,
-                edit_session_id=edit_session_id,
             )
             timer.mark("apply_rows")
             conn.commit()

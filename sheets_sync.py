@@ -1239,7 +1239,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
     # Room inventory and current committed allocations (authoritative base).
     cur.execute(
         'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
-        '"Lock Put", "Cleaning", COALESCE("edit_frozen", FALSE) FROM Rooms'
+        '"Lock Put", "Cleaning" FROM Rooms'
     )
     rooms = {}
     for row in cur.fetchall():
@@ -1253,7 +1253,6 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
             "eff_cap": max(0, min(cap_raw, bed_raw, 5)),
             "lock_put": bool(row[5]),
             "cleaning": bool(row[6]),
-            "frozen": bool(row[7]),
         }
 
     cur.execute(
@@ -1317,9 +1316,6 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
             errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is not in the validated hostel inventory"})
             continue
         meta = rooms[key]
-        if meta["frozen"]:
-            errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is frozen (Editing Mode)"})
-            continue
         if only_ready and (
             not meta["cleaning"] or not meta["lock_put"]
             or meta["bed"] <= 0
@@ -2326,14 +2322,6 @@ _last_rooms_pull_ts = 0.0
 _rooms_pull_lock = threading.Lock()
 
 
-def _get_editing_flag(rec):
-    """Return True/False if the record has an Editing column, or None if absent."""
-    for k, v in rec.items():
-        if str(k).strip().lower() == "editing":
-            return _to_bool(v)
-    return None
-
-
 DEFAULT_FILL_ORDER = {
     "Boys": ["Hostel 16A", "Hostel 15A", "Hostel 4"],
     "Girls": ["Hostel 16C", "H10"],
@@ -2394,54 +2382,8 @@ def append_new_hostels_to_fill_order(cur, hostel_types, prune_missing=True):
     return added
 
 
-_CONNECTED_EDIT_SESSIONS_KEY = "connected_edit_sessions"
-
-
-def _load_connected_edit_sessions(cur):
-    """Load per-room connected-hostel editing sessions from app_settings."""
-    try:
-        cur.execute(
-            "SELECT value FROM public.app_settings WHERE key = %s",
-            (_CONNECTED_EDIT_SESSIONS_KEY,),
-        )
-        row = cur.fetchone()
-        if row and row[0]:
-            data = json.loads(row[0])
-            if isinstance(data, dict):
-                return data
-    except Exception:
-        pass
-    return {}
-
-
-def _save_connected_edit_sessions(cur, sessions):
-    """Persist per-room connected-hostel editing sessions inside caller's transaction."""
-    clean = dict(sessions or {})
-    # Keep active frozen sessions always; bound historical finalized entries to last 500
-    finalized_keys = [k for k, v in clean.items() if isinstance(v, dict) and v.get("state") == "finalized"]
-    if len(finalized_keys) > 500:
-        finalized_keys.sort(key=lambda k: int((clean[k] or {}).get("updated_at_ms") or 0))
-        for k in finalized_keys[: len(finalized_keys) - 500]:
-            clean.pop(k, None)
-    payload = json.dumps(clean)
-    cur.execute(
-        "INSERT INTO public.app_settings (key, value, updated_at) VALUES (%s, %s, NOW()) "
-        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
-        (_CONNECTED_EDIT_SESSIONS_KEY, payload),
-    )
-
-
-def _upsert_room_records_diff(
-    cur,
-    room_records,
-    edited_at_ms=None,
-    return_details=False,
-    allow_unfreeze=False,
-    connected_edit=False,
-    connected_finalize=False,
-    edit_session_id=None,
-):
-    """Upsert room rows into DB only when values actually changed; handles Editing Mode safely."""
+def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_details=False):
+    """Upsert room rows into DB only when values actually changed."""
     t0 = time.perf_counter()
     hostels_in_batch = sorted({
         str(rm.get("Hostel Name", "")).strip()
@@ -2453,16 +2395,14 @@ def _upsert_room_records_diff(
         ph = ", ".join(["%s"] * len(hostels_in_batch))
         cur.execute(
             'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
-            '"Lock Put", "Password", "Cleaning", COALESCE("edit_frozen", FALSE), "sheet_updated_at", '
-            'COALESCE("config_version", 1) '
+            '"Lock Put", "Password", "Cleaning", "sheet_updated_at" '
             f'FROM Rooms WHERE "Hostel Name" IN ({ph})',
             tuple(hostels_in_batch),
         )
     else:
         cur.execute(
             'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
-            '"Lock Put", "Password", "Cleaning", COALESCE("edit_frozen", FALSE), "sheet_updated_at", '
-            'COALESCE("config_version", 1) '
+            '"Lock Put", "Password", "Cleaning", "sheet_updated_at" '
             'FROM Rooms'
         )
     existing = {}
@@ -2475,19 +2415,12 @@ def _upsert_room_records_diff(
             "lock_put": bool(row[5]),
             "pwd": row[6],
             "cleaning": bool(row[7]),
-            "frozen": bool(row[8]),
-            "sheet_updated_at": row[9],
-            "config_version": int(row[10] or 1),
+            "sheet_updated_at": row[8],
         }
     t_rooms = time.perf_counter()
 
-    sessions = _load_connected_edit_sessions(cur)
-    sessions_dirty = False
-    req_session_id = str(edit_session_id or "").strip() or None
-
-    need_alloc_check = any(_get_editing_flag(rm) is False for rm in (room_records or []))
     occupied = {}
-    if need_alloc_check:
+    if room_records:
         if scoped:
             ph = ", ".join(["%s"] * len(hostels_in_batch))
             cur.execute(
@@ -2511,7 +2444,6 @@ def _upsert_room_records_diff(
         edited_dt = datetime.fromtimestamp(float(edited_at_ms) / 1000.0, tz=timezone.utc).replace(tzinfo=None)
 
     changed_params = []
-    freeze_params = []
     skipped_older = 0
     statuses = []
     errors = []
@@ -2533,131 +2465,7 @@ def _upsert_room_records_diff(
             except Exception:
                 pass
 
-        editing_flag = _get_editing_flag(rm)
         used_beds = occupied.get((hostel, room_no), 0)
-        sess_key = f"{hostel}::{room_no}"
-        sess = sessions.get(sess_key)
-        has_active_connected = bool(isinstance(sess, dict) and sess.get("state") == "frozen")
-
-        # Case 1: Editing = TRUE -> freeze ONLY this room; keep existing occupants & config intact.
-        if editing_flag is True:
-            if prev:
-                if not prev["frozen"]:
-                    freeze_params.append((hostel, room_no, edited_dt))
-                elif edited_dt:
-                    freeze_params.append((hostel, room_no, edited_dt))
-                next_ver = prev["config_version"] + 1
-                if connected_edit and req_session_id:
-                    sessions[sess_key] = {
-                        "session_id": req_session_id,
-                        "config_version": next_ver,
-                        "state": "frozen",
-                        "updated_at_ms": edited_at_ms,
-                    }
-                    sessions_dirty = True
-                st_entry = {
-                    "hostel": hostel,
-                    "room": room_no,
-                    "sync_status": "Safe to edit",
-                    "frozen": True,
-                }
-                if connected_edit and req_session_id:
-                    st_entry["edit_session_id"] = req_session_id
-                    st_entry["config_version"] = next_ver
-                statuses.append(st_entry)
-                continue
-            # Brand-new room added with Editing = TRUE: insert as frozen so it is not allottable yet.
-            cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
-            cap = max(1, _to_int(cap_raw, default=1))
-            bed = max(0, _to_int(rm.get("Bed"), default=cap))
-            raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
-            htype = "Girls" if raw_type in ("girls", "girl", "female", "f") else "Boys"
-            pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
-            cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
-            lock_put = _to_bool(rm.get("Lock Put"))
-            changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, True, edited_dt))
-            if connected_edit and req_session_id:
-                sessions[sess_key] = {
-                    "session_id": req_session_id,
-                    "config_version": 1,
-                    "state": "frozen",
-                    "updated_at_ms": edited_at_ms,
-                }
-                sessions_dirty = True
-            st_entry = {
-                "hostel": hostel,
-                "room": room_no,
-                "sync_status": "Safe to edit",
-                "frozen": True,
-            }
-            if connected_edit and req_session_id:
-                st_entry["edit_session_id"] = req_session_id
-                st_entry["config_version"] = 1
-            statuses.append(st_entry)
-            continue
-
-        # Background / read-only syncs must NEVER prematurely unfreeze an active connected-hostel session.
-        if prev and prev["frozen"] and has_active_connected and not allow_unfreeze:
-            continue
-
-        # Idempotent retry recovery: finalization already committed & unfrozen, but HTTP response was lost.
-        if (
-            allow_unfreeze
-            and editing_flag is False
-            and req_session_id
-            and isinstance(sess, dict)
-            and sess.get("state") == "finalized"
-            and sess.get("session_id") == req_session_id
-            and prev
-            and not prev["frozen"]
-        ):
-            statuses.append({
-                "hostel": hostel,
-                "room": room_no,
-                "sync_status": "Synced",
-                "frozen": False,
-                "edit_session_id": req_session_id,
-                "config_version": prev["config_version"],
-                "idempotent_replay": True,
-            })
-            continue
-
-        # Connected-hostel guard: do not let premature or stale webhooks unfreeze an active connected session.
-        if editing_flag is False and has_active_connected:
-            if not req_session_id:
-                statuses.append({
-                    "hostel": hostel,
-                    "room": room_no,
-                    "sync_status": "Pending connected sync",
-                    "frozen": True,
-                    "pending_connected_sync": True,
-                })
-                continue
-            if req_session_id != sess.get("session_id"):
-                err_msg = "Stale or mismatched edit_session_id"
-                statuses.append({
-                    "hostel": hostel,
-                    "room": room_no,
-                    "sync_status": f"Error: {err_msg}",
-                    "frozen": True,
-                    "error": err_msg,
-                })
-                errors.append({"hostel": hostel, "room": room_no, "error": err_msg})
-                continue
-
-        # Delayed finalization webhook for an already-closed/non-matching session must not alter a newer state.
-        if allow_unfreeze and connected_finalize and req_session_id and not has_active_connected:
-            if not (isinstance(sess, dict) and sess.get("session_id") == req_session_id):
-                err_msg = "Stale or unknown edit_session_id"
-                statuses.append({
-                    "hostel": hostel,
-                    "room": room_no,
-                    "sync_status": f"Error: {err_msg}",
-                    "frozen": bool(prev["frozen"]) if prev else False,
-                    "error": err_msg,
-                })
-                errors.append({"hostel": hostel, "room": room_no, "error": err_msg})
-                continue
 
         cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
         cap_parsed = _to_int(cap_raw, default=-1)
@@ -2676,45 +2484,39 @@ def _upsert_room_records_diff(
             htype = (prev["type"] if prev else None) or "Boys"
             type_err = f"Invalid Hostel Type '{raw_type}'"
 
-        if editing_flag is False:
-            err_msg = None
-            if cap_parsed < 1 or bed_parsed < 0:
-                err_msg = "Invalid Capacity or Bed count"
-            elif type_err:
-                err_msg = type_err
-            elif used_beds > 0 and prev and prev["type"] != htype:
-                err_msg = f"Room has {used_beds} allotted bed(s); cannot change Hostel Type"
-            else:
-                eff_cap = min(cap_parsed, bed_parsed, 5)
-                if used_beds > eff_cap:
-                    err_msg = f"{used_beds} beds already allotted (min effective capacity {used_beds})"
-
-            if err_msg:
-                # Keep room frozen (or freeze it) and do NOT apply invalid/unsafe configuration.
-                if prev and not prev["frozen"]:
-                    freeze_params.append((hostel, room_no, edited_dt))
-                statuses.append({
-                    "hostel": hostel,
-                    "room": room_no,
-                    "sync_status": f"Error: {err_msg}",
-                    "frozen": True,
-                    "error": err_msg,
-                })
-                errors.append({"hostel": hostel, "room": room_no, "error": err_msg})
-                continue
-
         if prev is None and (
             cap_parsed < 1
             or raw_type not in ("boys", "boy", "male", "m", "girls", "girl", "female", "f")
         ):
+            if return_details:
+                err_msg = type_err or "Invalid Capacity or Hostel Type"
+                statuses.append({"hostel": hostel, "room": room_no, "sync_status": f"Error: {err_msg}", "error": err_msg})
+                errors.append({"hostel": hostel, "room": room_no, "error": err_msg})
             continue
 
-        cap = cap_parsed if cap_parsed >= 1 else 1
-        bed = bed_parsed if bed_parsed >= 0 else cap
+        err_msg = None
+        if cap_parsed < 1 or bed_parsed < 0:
+            err_msg = "Invalid Capacity or Bed count"
+        elif type_err:
+            err_msg = type_err
+        elif used_beds > 0 and prev and prev["type"] != htype:
+            err_msg = f"Room has {used_beds} allotted bed(s); cannot change Hostel Type"
+        else:
+            eff_cap = min(cap_parsed, bed_parsed, 5)
+            if used_beds > eff_cap:
+                err_msg = f"{used_beds} beds already allotted (min effective capacity {used_beds})"
+
+        if err_msg:
+            if return_details:
+                statuses.append({"hostel": hostel, "room": room_no, "sync_status": f"Error: {err_msg}", "error": err_msg})
+            errors.append({"hostel": hostel, "room": room_no, "error": err_msg})
+            continue
+
+        cap = cap_parsed
+        bed = bed_parsed
         pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
         cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
         lock_put = _to_bool(rm.get("Lock Put"))
-        target_frozen = False if editing_flag is False else (prev["frozen"] if prev else False)
 
         unchanged = bool(
             prev
@@ -2724,47 +2526,12 @@ def _upsert_room_records_diff(
             and prev["lock_put"] == lock_put
             and prev["pwd"] == pwd
             and prev["cleaning"] == cleaning
-            and prev["frozen"] == target_frozen
         )
-        if editing_flag is False:
-            next_ver = (prev["config_version"] if prev else 0) + (0 if unchanged else 1)
-            if has_active_connected and req_session_id:
-                sessions[sess_key] = {
-                    "session_id": req_session_id,
-                    "config_version": next_ver,
-                    "state": "finalized",
-                    "updated_at_ms": edited_at_ms,
-                }
-                sessions_dirty = True
-            st_entry = {
-                "hostel": hostel,
-                "room": room_no,
-                "sync_status": "Synced",
-                "frozen": False,
-            }
-            if req_session_id and (has_active_connected or connected_finalize):
-                st_entry["edit_session_id"] = req_session_id
-                st_entry["config_version"] = next_ver
-            statuses.append(st_entry)
+        if return_details:
+            statuses.append({"hostel": hostel, "room": room_no, "sync_status": "Synced"})
         if unchanged:
             continue
-        changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, target_frozen, edited_dt))
-
-    if freeze_params:
-        if edited_dt:
-            cur.executemany(
-                'UPDATE Rooms SET "edit_frozen" = TRUE, "sheet_updated_at" = %s, '
-                '"config_version" = COALESCE("config_version", 1) + 1 '
-                'WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                [(p[2], p[0], p[1]) for p in freeze_params],
-            )
-        else:
-            cur.executemany(
-                'UPDATE Rooms SET "edit_frozen" = TRUE, '
-                '"config_version" = COALESCE("config_version", 1) + 1 '
-                'WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                [(p[0], p[1]) for p in freeze_params],
-            )
+        changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, edited_dt))
 
     if changed_params:
         discovered_pairs = {(p[0], p[2]) for p in changed_params if p[0] and p[2] in ("Boys", "Girls")}
@@ -2772,13 +2539,12 @@ def _upsert_room_records_diff(
         if edited_dt:
             cur.executemany(
                 'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
-                '"Bed", "Lock Put", "Password", "Cleaning", "edit_frozen", "sheet_updated_at", "config_version") '
-                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1) '
+                '"Bed", "Lock Put", "Password", "Cleaning", "sheet_updated_at", "config_version") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1) '
                 'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
                 '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
                 '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
                 '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning", '
-                '"edit_frozen" = EXCLUDED."edit_frozen", '
                 '"sheet_updated_at" = EXCLUDED."sheet_updated_at", '
                 '"config_version" = COALESCE(Rooms."config_version", 1) + 1',
                 changed_params,
@@ -2786,21 +2552,17 @@ def _upsert_room_records_diff(
         else:
             cur.executemany(
                 'INSERT INTO Rooms ("Hostel Name", "Room Number", "Hostel Type", "Capacity", '
-                '"Bed", "Lock Put", "Password", "Cleaning", "edit_frozen", "config_version") '
-                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1) '
+                '"Bed", "Lock Put", "Password", "Cleaning", "config_version") '
+                'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1) '
                 'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
                 '"Hostel Type" = EXCLUDED."Hostel Type", "Capacity" = EXCLUDED."Capacity", '
                 '"Bed" = EXCLUDED."Bed", "Lock Put" = EXCLUDED."Lock Put", '
                 '"Password" = EXCLUDED."Password", "Cleaning" = EXCLUDED."Cleaning", '
-                '"edit_frozen" = EXCLUDED."edit_frozen", '
                 '"config_version" = COALESCE(Rooms."config_version", 1) + 1',
                 [p[:-1] for p in changed_params],
             )
 
-    if sessions_dirty:
-        _save_connected_edit_sessions(cur, sessions)
-
-    total_changed = len(changed_params) + len(freeze_params)
+    total_changed = len(changed_params)
     t_end = time.perf_counter()
     log.info(
         "TIMING_SYNC op=upsert_rooms rows=%d changed=%d rooms_ms=%.2f allocs_ms=%.2f write_ms=%.2f",
@@ -2994,7 +2756,6 @@ def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=None):
                     if stale_rooms:
                         cur.executemany(
                             'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
-                            'AND COALESCE("edit_frozen", FALSE) = FALSE '
                             'AND NOT EXISTS (SELECT 1 FROM Allocations a '
                             'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
                             stale_rooms,
@@ -3036,16 +2797,7 @@ def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=None):
     return {"ok": True, "started": True}
 
 
-def apply_webhook_rows(
-    cur,
-    tab_name,
-    headers,
-    rows,
-    edited_at_ms=None,
-    connected_edit=False,
-    connected_finalize=False,
-    edit_session_id=None,
-):
+def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
     """Apply incremental Google Apps Script onEdit rows inside caller's hospi_allot transaction."""
     clean_hdr = [str(h).strip() for h in (headers or [])]
     vals = [clean_hdr] + [list(r) for r in (rows or [])]
@@ -3064,10 +2816,6 @@ def apply_webhook_rows(
             recs,
             edited_at_ms=edited_at_ms,
             return_details=True,
-            allow_unfreeze=True,
-            connected_edit=connected_edit,
-            connected_finalize=connected_finalize,
-            edit_session_id=edit_session_id,
         )
         if changed > 0:
             _invalidate_room_tabs_cache()
@@ -3484,7 +3232,6 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
             if stale_rooms:
                 cur.executemany(
                     'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
-                    'AND COALESCE("edit_frozen", FALSE) = FALSE '
                     'AND NOT EXISTS (SELECT 1 FROM Allocations a '
                     'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
                     stale_rooms,
@@ -3576,7 +3323,6 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
             if sheet_room_keys and stale_rooms:
                 cur.executemany(
                     'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
-                    'AND COALESCE("edit_frozen", FALSE) = FALSE '
                     'AND NOT EXISTS (SELECT 1 FROM Allocations a '
                     'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
                     stale_rooms,

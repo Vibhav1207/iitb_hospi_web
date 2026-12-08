@@ -1002,19 +1002,13 @@ class TestTechfestHospitality(unittest.TestCase):
             sheets_sync._get_spreadsheet = orig_get_ss
             sheets_sync.wake_outbox_worker = orig_wake
 
-    def test_phase3_freeze_webhook_replay_stale_snapshot_and_claim_abort(self):
+    def test_phase3_webhook_replay_stale_snapshot_and_claim_abort(self):
         import hashlib, hmac, json as _json
         self._seed_room("Hostel 16A", 101, "Boys", 3, cleaning=1, lock_put=1, pwd="pw1")
         self._seed_room("Hostel 16A", 102, "Boys", 3, cleaning=1, lock_put=1, pwd="pw2")
         self._seed_reg("pay_p3_1", "P3 User", "p3@t.org", 2, 0)
 
-        # 1. Freeze room 101 -> excluded from stats & allotment; picks 102 instead
-        rf = self.client.post("/api/rooms/freeze", json={"hostel": "Hostel 16A", "room": 101})
-        self.assertEqual(rf.status_code, 200)
-        stats = self.client.get("/api/stats").get_json()
-        self.assertEqual(stats["Boys"]["free_beds"], 3)
-
-        # 2. Webhook auth, replay protection, out-of-order rejection, and frozen preservation
+        # 1. Webhook auth, replay protection, and out-of-order rejection
         os.environ["SHEETS_WEBHOOK_SECRET"] = "test_secret_123"
         try:
             def send_wh(payload_dict, ts_offset=0, nonce="n1", bad_sig=False):
@@ -1039,7 +1033,7 @@ class TestTechfestHospitality(unittest.TestCase):
             }
             # Bad signature -> 401
             self.assertEqual(send_wh(wh_payload, nonce="n_bad", bad_sig=True).status_code, 401)
-            # Valid webhook -> 200, updates Bed=2 but keeps edit_frozen=TRUE
+            # Valid webhook -> 200, updates Bed=2
             r_wh = send_wh(wh_payload, nonce="n_ok_1")
             self.assertEqual(r_wh.status_code, 200)
             self.assertEqual(r_wh.get_json()["changed"], 1)
@@ -1051,44 +1045,28 @@ class TestTechfestHospitality(unittest.TestCase):
             self.assertEqual(r_old.status_code, 200)
             self.assertEqual(r_old.get_json()["skipped_older"], 1)
 
-            # Room 101 must STILL be frozen!
-            sq = sqlite3.connect(self.db_path)
-            frozen_val = sq.execute('SELECT "edit_frozen" FROM Rooms WHERE "Room Number"=101').fetchone()[0]
-            sq.close()
-            self.assertEqual(frozen_val, 1)
-
-            # 3. Unfreeze fails closed (503) if Sheets is configured and unreachable
+            # 2. Unchanged Sheet pull must NOT bump allotments ETag
             sheets_sync.is_configured = lambda: True
             orig_get_ss = sheets_sync._get_spreadsheet
-            sheets_sync._get_spreadsheet = lambda: (_ for _ in ()).throw(RuntimeError("Sheets down"))
+            fake_ss = FakeSpreadsheet({
+                "Hostel 16A": FakeWorksheet("Hostel 16A", [
+                    ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                    ["Hostel 16A", "101", "Boys", "3", "2", "TRUE", "pw1", "TRUE"],
+                    ["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "pw2", "TRUE"],
+                ]),
+                "Registrations": FakeWorksheet("Registrations", [sheets_sync.REG_HEADERS]),
+                "Allotments": FakeWorksheet("Allotments", [sheets_sync.ALLOC_HEADERS]),
+                "Allotted Rooms": FakeWorksheet("Allotted Rooms", [sheets_sync.ALLOTTED_HEADERS]),
+            })
+            sheets_sync._get_spreadsheet = lambda: fake_ss
             try:
-                r_unf_fail = self.client.post("/api/rooms/unfreeze", json={"hostel": "Hostel 16A", "room": 101})
-                self.assertEqual(r_unf_fail.status_code, 503)
-
-                # Once Sheets responds, unfreeze succeeds
-                fake_ss = FakeSpreadsheet({
-                    "Hostel 16A": FakeWorksheet("Hostel 16A", [
-                        ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
-                        ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "pw1", "TRUE"],
-                        ["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "pw2", "TRUE"],
-                    ]),
-                    "Registrations": FakeWorksheet("Registrations", [sheets_sync.REG_HEADERS]),
-                    "Allotments": FakeWorksheet("Allotments", [sheets_sync.ALLOC_HEADERS]),
-                    "Allotted Rooms": FakeWorksheet("Allotted Rooms", [sheets_sync.ALLOTTED_HEADERS]),
-                })
-                sheets_sync._get_spreadsheet = lambda: fake_ss
-                r_unf_ok = self.client.post("/api/rooms/unfreeze", json={"hostel": "Hostel 16A", "room": 101})
-                self.assertEqual(r_unf_ok.status_code, 200)
-                self.assertEqual(self.client.get("/api/stats").get_json()["Boys"]["free_beds"], 6)
-
-                # Unchanged Sheet pull must NOT bump allotments ETag
                 etag_before = self.client.get("/api/allotments").headers.get("ETag")
                 sheets_sync._last_rooms_pull_ts = 0.0
                 sheets_sync.validate_rooms_from_sheet(web_app.get_conn, max_age=0.0, total_timeout=1.5)
                 etag_after = self.client.get("/api/allotments").headers.get("ETag")
                 self.assertEqual(etag_before, etag_after)
 
-                # 4. Expired outbox worker claim aborts BEFORE external Sheet write
+                # 3. Expired outbox worker claim aborts BEFORE external Sheet write
                 conn = web_app.get_conn()
                 cur = conn.cursor()
                 sheets_sync.enqueue_outbox(cur, "allocations")
@@ -1161,12 +1139,6 @@ class TestTechfestHospitality(unittest.TestCase):
             self.assertTrue("pg_advisory_xact_lock" in executed_sql[0], f"First SQL must be advisory lock, got: {executed_sql[0]}")
             self.assertFalse(any("ALTER TABLE" in s.upper() or "CREATE INDEX" in s.upper() for s in executed_sql))
 
-            executed_sql.clear()
-            r_fr = self.client.post("/api/rooms/freeze", json={"hostel": "Hostel 16A", "room": 101})
-            self.assertEqual(r_fr.status_code, 200)
-            self.assertTrue("pg_advisory_xact_lock" in executed_sql[0])
-            self.assertFalse(any("ALTER TABLE" in s.upper() or "CREATE TABLE" in s.upper() for s in executed_sql))
-
             # 3. Verify /api/scan, /api/app/allot, /api/stats execute ZERO CREATE TABLE / ALTER TABLE / CREATE INDEX
             self._seed_reg("pay_nodd", "No DDL", "nd@t.org", 1, 0)
             executed_sql.clear()
@@ -1202,10 +1174,6 @@ class TestTechfestHospitality(unittest.TestCase):
             r2 = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_dl_503"}})
             self.assertEqual(r2.status_code, 503)
             self.assertTrue(r2.get_json().get("retryable"))
-
-            r3 = self.client.post("/api/rooms/freeze", json={"hostel": "Hostel 16A", "room": 102})
-            self.assertEqual(r3.status_code, 503)
-            self.assertTrue(r3.get_json().get("retryable"))
         finally:
             web_app.lock_for_allotment = orig_lock
 
@@ -1330,51 +1298,30 @@ class TestTechfestHospitality(unittest.TestCase):
 
             base_ms = int(time.time() * 1000)
 
-            # 1 & 2 & 18: Freeze Hostel 17 room 101 only; Hostel 17 room 102 and Hostel 15/16A stay allottable
+            # 1: Normal 8-column and legacy 10-column room updates apply directly and return Synced
             r1 = send_wh(
                 "Hostel 17",
-                [["Hostel 17", "101", "Boys", "3", "3", "TRUE", "p171", "TRUE", "TRUE", ""]],
+                [["Hostel 17", "101", "Boys", "3", "2", "TRUE", "p171", "TRUE"]],
                 "ed_n1", base_ms,
+                headers=["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
             )
             self.assertEqual(r1.status_code, 200)
-            d1 = r1.get_json()
-            self.assertEqual(d1["statuses"][0]["sync_status"], "Safe to edit")
-            self.assertTrue(d1["statuses"][0]["frozen"])
+            self.assertEqual(r1.get_json()["statuses"][0]["sync_status"], "Synced")
 
-            # Verify only Hostel 17 room 101 is frozen; room 102 is not
-            sq = sqlite3.connect(self.db_path)
-            r101_f = sq.execute('SELECT "edit_frozen" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 17", 101)).fetchone()[0]
-            r102_f = sq.execute('SELECT "edit_frozen" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 17", 102)).fetchone()[0]
-            sq.close()
-            self.assertEqual(r101_f, 1)
-            self.assertEqual(r102_f, 0)
-
-            # 3: While frozen (Editing=TRUE), changing Bed 3->1 does NOT apply yet
+            # Legacy 10-column sheet with Editing=TRUE / Sync Status is tolerated without freezing
             r2 = send_wh(
                 "Hostel 17",
-                [["Hostel 17", "101", "Boys", "3", "1", "TRUE", "p171", "TRUE", "TRUE", "Safe to edit"]],
+                [["Hostel 17", "101", "Boys", "3", "3", "TRUE", "p171", "TRUE", "TRUE", "Safe to edit"]],
                 "ed_n2", base_ms + 100,
             )
             self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.get_json()["statuses"][0]["sync_status"], "Synced")
             sq = sqlite3.connect(self.db_path)
-            bed_during = sq.execute('SELECT "Bed", "edit_frozen" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 17", 101)).fetchone()
+            bed_after = sq.execute('SELECT "Bed" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 17", 101)).fetchone()
             sq.close()
-            self.assertEqual(bed_during, (3, 1))
+            self.assertEqual(bed_after, (3,))
 
-            # 4: Untick Editing=FALSE with Bed 3->2 -> applies and unfreezes ("Synced")
-            r3 = send_wh(
-                "Hostel 17",
-                [["Hostel 17", "101", "Boys", "3", "2", "TRUE", "p171", "TRUE", "FALSE", "Safe to edit"]],
-                "ed_n3", base_ms + 200,
-            )
-            self.assertEqual(r3.status_code, 200)
-            self.assertEqual(r3.get_json()["statuses"][0]["sync_status"], "Synced")
-            sq = sqlite3.connect(self.db_path)
-            bed_after = sq.execute('SELECT "Bed", "edit_frozen" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 17", 101)).fetchone()
-            sq.close()
-            self.assertEqual(bed_after, (2, 0))
-
-            # 5 & 6 & 17: Allot 3 beds, then try reducing Bed to 2 on that allotted room while Editing=FALSE -> blocked!
+            # 2: Allot 3 beds, then try reducing Bed to 2 or changing Hostel Type on that allotted room -> blocked!
             with self.client.session_transaction() as sess:
                 sess["desk_auth"] = True
             a_res = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_edit_2"})
@@ -1386,120 +1333,71 @@ class TestTechfestHospitality(unittest.TestCase):
             ).fetchone()
             sq.close()
             occ_hostel, occ_room = occ_row[0], occ_row[1]
-            occ_beds = sum(1 for m in occ_row[2:] if m)
-            self.assertEqual(occ_beds, 3)
-
-            r_frz15 = send_wh(
-                occ_hostel,
-                [[occ_hostel, str(occ_room), "Boys", "3", "3", "TRUE", "p15", "TRUE", "TRUE", ""]],
-                "ed_n4", base_ms + 300,
-            )
-            self.assertEqual(r_frz15.get_json()["statuses"][0]["sync_status"], "Safe to edit")
+            self.assertEqual(sum(1 for m in occ_row[2:] if m), 3)
 
             r_bad_cap = send_wh(
                 occ_hostel,
-                [[occ_hostel, str(occ_room), "Boys", "2", "2", "TRUE", "p15", "TRUE", "FALSE", "Safe to edit"]],
-                "ed_n5", base_ms + 400,
+                [[occ_hostel, str(occ_room), "Boys", "2", "2", "TRUE", "p15", "TRUE"]],
+                "ed_n3", base_ms + 200,
+                headers=["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
             )
             self.assertEqual(r_bad_cap.status_code, 200)
             d_bad = r_bad_cap.get_json()
             self.assertTrue(d_bad["statuses"][0]["sync_status"].startswith("Error:"))
-            self.assertTrue(d_bad["statuses"][0]["frozen"])
             self.assertEqual(len(d_bad["errors"]), 1)
 
-            # 7: Occupied room cannot change Hostel Type Boys -> Girls
             r_bad_type = send_wh(
                 occ_hostel,
-                [[occ_hostel, str(occ_room), "Girls", "3", "3", "TRUE", "p15", "TRUE", "FALSE", ""]],
-                "ed_n6", base_ms + 500,
-            )
-            self.assertTrue(r_bad_type.get_json()["statuses"][0]["sync_status"].startswith("Error:"))
-            self.assertTrue(r_bad_type.get_json()["statuses"][0]["frozen"])
-
-            # Fix back to valid Capacity=3, Boys and untick Editing=FALSE -> Synced & unfrozen; occupant preserved
-            r_fix15 = send_wh(
-                occ_hostel,
-                [[occ_hostel, str(occ_room), "Boys", "3", "3", "TRUE", "p15", "TRUE", "FALSE", ""]],
-                "ed_n7", base_ms + 600,
-            )
-            self.assertEqual(r_fix15.get_json()["statuses"][0]["sync_status"], "Synced")
-            self.assertFalse(r_fix15.get_json()["statuses"][0]["frozen"])
-
-            # 8: Invalid capacity 0 keeps room frozen
-            send_wh("Hostel 16A", [["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "p16a1", "TRUE", "TRUE", ""]], "ed_n8", base_ms + 700)
-            r_zero = send_wh("Hostel 16A", [["Hostel 16A", "101", "Boys", "0", "0", "TRUE", "p16a1", "TRUE", "FALSE", ""]], "ed_n9", base_ms + 800)
-            self.assertTrue(r_zero.get_json()["statuses"][0]["sync_status"].startswith("Error:"))
-            self.assertTrue(r_zero.get_json()["statuses"][0]["frozen"])
-
-            # 9: Batch edit multiple rooms simultaneously (101 valid unfreeze, 102 freeze)
-            r_batch = send_wh(
-                "Hostel 16A",
-                [
-                    ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "p16a1", "TRUE", "FALSE", ""],
-                    ["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "p16a2", "TRUE", "TRUE", ""],
-                ],
-                "ed_n10", base_ms + 900,
-            )
-            st_map = {s["room"]: s for s in r_batch.get_json()["statuses"]}
-            self.assertEqual(st_map[101]["sync_status"], "Synced")
-            self.assertEqual(st_map[102]["sync_status"], "Safe to edit")
-
-            # 10: New room added with Editing=TRUE is frozen until Editing=FALSE
-            r_new = send_wh(
-                "Hostel 16A",
-                [["Hostel 16A", "199", "Boys", "2", "2", "TRUE", "p199", "TRUE", "TRUE", ""]],
-                "ed_n11", base_ms + 1000,
-            )
-            self.assertEqual(r_new.get_json()["statuses"][0]["sync_status"], "Safe to edit")
-            sq = sqlite3.connect(self.db_path)
-            f199 = sq.execute('SELECT "edit_frozen" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 199)).fetchone()[0]
-            sq.close()
-            self.assertEqual(f199, 1)
-
-            # 11: Out-of-order delayed Editing=FALSE cannot unfreeze a newer Editing=TRUE
-            r_stale = send_wh(
-                "Hostel 16A",
-                [["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "p16a2", "TRUE", "FALSE", ""]],
-                "ed_n12", base_ms + 50,
-            )
-            self.assertEqual(r_stale.get_json()["skipped_older"], 1)
-            sq = sqlite3.connect(self.db_path)
-            f102 = sq.execute('SELECT "edit_frozen" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102)).fetchone()[0]
-            sq.close()
-            self.assertEqual(f102, 1)
-
-            # 12 & 13: Duplicate nonce -> 401; duplicate Editing=TRUE with new nonce -> 200 Safe to edit
-            self.assertEqual(send_wh("Hostel 16A", [["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "p16a2", "TRUE", "TRUE", ""]], "ed_n12", base_ms + 1100).status_code, 401)
-            r_dup = send_wh("Hostel 16A", [["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "p16a2", "TRUE", "TRUE", ""]], "ed_n13", base_ms + 1100)
-            self.assertEqual(r_dup.status_code, 200)
-            self.assertEqual(r_dup.get_json()["statuses"][0]["sync_status"], "Safe to edit")
-
-            # 14: Legacy sheet without Editing column preserves edit_frozen=TRUE on 102
-            r_leg = send_wh(
-                "Hostel 16A",
-                [["Hostel 16A", "102", "Boys", "3", "2", "TRUE", "p16a2", "TRUE"]],
-                "ed_n14", base_ms + 1200,
+                [[occ_hostel, str(occ_room), "Girls", "3", "3", "TRUE", "p15", "TRUE"]],
+                "ed_n4", base_ms + 300,
                 headers=["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
             )
-            self.assertEqual(r_leg.status_code, 200)
-            sq = sqlite3.connect(self.db_path)
-            f102_leg = sq.execute('SELECT "edit_frozen" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102)).fetchone()[0]
-            sq.close()
-            self.assertEqual(f102_leg, 1)
+            self.assertTrue(r_bad_type.get_json()["statuses"][0]["sync_status"].startswith("Error:"))
 
-            # 15 & 16: validate_rooms_from_sheet and sync_all_from_sheet preserve frozen rooms (102 & 199)
+            # Invalid capacity 0 is rejected
+            r_zero = send_wh(
+                "Hostel 16A",
+                [["Hostel 16A", "101", "Boys", "0", "0", "TRUE", "p16a1", "TRUE"]],
+                "ed_n5", base_ms + 400,
+                headers=["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+            )
+            self.assertTrue(r_zero.get_json()["statuses"][0]["sync_status"].startswith("Error:"))
+
+            # New 8-column room added via webhook is immediately synced & available
+            r_new = send_wh(
+                "Hostel 16A",
+                [["Hostel 16A", "199", "Boys", "2", "2", "TRUE", "p199", "TRUE"]],
+                "ed_n6", base_ms + 500,
+                headers=["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+            )
+            self.assertEqual(r_new.get_json()["statuses"][0]["sync_status"], "Synced")
+
+            # Out-of-order delayed webhook is skipped
+            r_stale = send_wh(
+                "Hostel 16A",
+                [["Hostel 16A", "199", "Boys", "3", "3", "TRUE", "p199", "TRUE"]],
+                "ed_n7", base_ms + 50,
+                headers=["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+            )
+            self.assertEqual(r_stale.get_json()["skipped_older"], 1)
+
+            # Duplicate nonce -> 401
+            self.assertEqual(send_wh("Hostel 16A", [["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "p16a2", "TRUE"]], "ed_n7", base_ms + 600).status_code, 401)
+
+            # validate_rooms_from_sheet and pull_sheet_to_db sync 8-column sheets cleanly while preserving occupants
+            HDR8 = ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"]
             fake_ss = FakeSpreadsheet({
-                "Hostel 15": FakeWorksheet("Hostel 15", [HDR, ["Hostel 15", "101", "Boys", "3", "3", "TRUE", "p15", "TRUE", "FALSE", "Synced"]]),
+                "Hostel 15": FakeWorksheet("Hostel 15", [HDR8, ["Hostel 15", "101", "Boys", "3", "3", "TRUE", "p15", "TRUE"]]),
                 "Hostel 16A": FakeWorksheet("Hostel 16A", [
-                    HDR,
-                    ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "p16a1", "TRUE", "FALSE", "Synced"],
-                    ["Hostel 16A", "102", "Boys", "3", "2", "TRUE", "p16a2", "TRUE", "TRUE", "Safe to edit"],
-                    ["Hostel 16A", "199", "Boys", "2", "2", "TRUE", "p199", "TRUE", "TRUE", "Safe to edit"],
+                    HDR8,
+                    ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "p16a1", "TRUE"],
+                    ["Hostel 16A", "102", "Boys", "3", "2", "TRUE", "p16a2", "TRUE"],
+                    ["Hostel 16A", "199", "Boys", "2", "2", "TRUE", "p199", "TRUE"],
                 ]),
                 "Hostel 17": FakeWorksheet("Hostel 17", [
-                    HDR,
-                    ["Hostel 17", "101", "Boys", "3", "2", "TRUE", "p171", "TRUE", "FALSE", "Synced"],
-                    ["Hostel 17", "102", "Boys", "3", "3", "TRUE", "p172", "TRUE", "FALSE", "Synced"],
+                    HDR8,
+                    ["Hostel 17", "101", "Boys", "3", "3", "TRUE", "p171", "TRUE"],
+                    ["Hostel 17", "102", "Boys", "3", "3", "TRUE", "p172", "TRUE"],
                 ]),
                 "Registrations": FakeWorksheet("Registrations", [sheets_sync.REG_HEADERS]),
                 "Allotments": FakeWorksheet("Allotments", [sheets_sync.ALLOC_HEADERS]),
@@ -1515,12 +1413,8 @@ class TestTechfestHospitality(unittest.TestCase):
                 pull_res = sheets_sync.pull_sheet_to_db(web_app.get_conn, force=True)
                 self.assertTrue(pull_res["synced"])
                 sq = sqlite3.connect(self.db_path)
-                f102_after = sq.execute('SELECT "edit_frozen" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102)).fetchone()[0]
-                f199_after = sq.execute('SELECT "edit_frozen" FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 199)).fetchone()[0]
                 alloc_cnt = sq.execute('SELECT COUNT(*) FROM Allocations WHERE "Mem 1"=?', ("pay_edit_2",)).fetchone()[0]
                 sq.close()
-                self.assertEqual(f102_after, 1)
-                self.assertEqual(f199_after, 1)
                 self.assertEqual(alloc_cnt, 1)
             finally:
                 sheets_sync._get_spreadsheet = orig_get_ss
@@ -1642,7 +1536,7 @@ class TestTechfestHospitality(unittest.TestCase):
         self._seed_room("Hostel 16A", 203, "Boys", 3, cleaning=1, lock_put=0, pwd="p5")
         self._seed_room("Hostel 16A", 204, "Boys", 3, cleaning=1, lock_put=1, pwd="p6")
         sq = sqlite3.connect(self.db_path)
-        sq.execute('UPDATE Rooms SET "edit_frozen"=1 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 201))
+        sq.execute('UPDATE Rooms SET "Cleaning"=0 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 201))
         sq.execute('UPDATE Rooms SET "Bed"=2 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 204))
         sq.commit(); sq.close()
 
@@ -2065,8 +1959,6 @@ class TestTechfestHospitality(unittest.TestCase):
     def test_sheet_allocation_transfer_rejections_preserve_original(self):
         self._seed_transfer_fixture()
         sq = sqlite3.connect(self.db_path)
-        sq.execute('UPDATE Rooms SET edit_frozen=1 WHERE "Hostel Name"="Hostel 16A" AND "Room Number"=206')
-        sq.commit(); sq.close()
         os.environ["SHEETS_WEBHOOK_SECRET"] = "test_alloc_secret"
         sheets_sync.is_configured = lambda: True
         base_rows = self._db_alloc_rows()
@@ -2077,7 +1969,6 @@ class TestTechfestHospitality(unittest.TestCase):
                 ("full", ["Hostel 16A", 205, "pay_tr_group", "pay_tr_group", "pay_tr_group", "pay_tr_other", "pay_tr_single", ""]),
                 ("gender", ["Hostel 16C", 301, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]),
                 ("missing", ["Hostel 16A", 999, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]),
-                ("frozen", ["Hostel 16A", 206, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]),
                 ("ineligible", ["Hostel 16A", 207, "pay_tr_group", "pay_tr_group", "pay_tr_group", "", "", ""]),
             ]
             for idx, (label, dest_row) in enumerate(cases):
@@ -2317,13 +2208,11 @@ class TestTechfestHospitality(unittest.TestCase):
         self._seed_room("Hostel 16A", 102, "Boys", 3, cleaning=1, lock_put=1, pwd="p2")  # will set Bed=2 -> P2 (2 free)
         self._seed_room("Hostel 16A", 103, "Boys", 3, cleaning=0, lock_put=1, pwd="p3")  # uncleaned -> ineligible
         self._seed_room("Hostel 16A", 104, "Boys", 3, cleaning=1, lock_put=0, pwd="p4")  # unlocked -> ineligible
-        self._seed_room("Hostel 16A", 105, "Boys", 3, cleaning=1, lock_put=1, pwd="p5")  # frozen -> ineligible
         self._seed_room("Hostel 16A", 106, "Boys", 3, cleaning=1, lock_put=1, pwd="p6")  # Bed=0 -> ineligible
         self._seed_room("Hostel 16C", 201, "Girls", 2, cleaning=1, lock_put=1, pwd="g1") # P1 (2 beds)
         self._seed_room("Hostel 16C", 202, "Girls", 3, cleaning=1, lock_put=1, pwd="g2") # will set Bed=1 -> P2 (1 bed)
         sq = sqlite3.connect(self.db_path)
         sq.execute('UPDATE Rooms SET "Bed"=2 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102))
-        sq.execute('UPDATE Rooms SET "Bed"=2, "edit_frozen"=1 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 105))
         sq.execute('UPDATE Rooms SET "Bed"=0 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 106))
         sq.execute('UPDATE Rooms SET "Bed"=1 WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16C", 202))
         sq.commit(); sq.close()
@@ -2553,24 +2442,19 @@ class TestTechfestHospitality(unittest.TestCase):
             self.assertEqual(len(manual_ws.rows), 601)
             self.assertEqual([r[0] for r in manual_ws.rows[1:5]], ["pay_reg_0001", "pay_reg_0003", "pay_reg_0005", "pay_reg_0020"])
 
-    def test_frozen_room_blocked_even_when_only_ready_rooms_false(self):
+    def test_unready_room_blocked_even_when_only_ready_rooms_false(self):
         self._seed_room("Hostel 16A", 101, "Boys", 3, cleaning=0, lock_put=1)
         self._seed_room("Hostel 16A", 102, "Boys", 3, cleaning=1, lock_put=1)
         sq = sqlite3.connect(self.db_path)
-        sq.execute("UPDATE Rooms SET edit_frozen = 1 WHERE \"Hostel Name\"='Hostel 16A' AND \"Room Number\"=101")
+        sq.execute("UPDATE Rooms SET \"Bed\" = 0 WHERE \"Hostel Name\"='Hostel 16A' AND \"Room Number\"=101")
         sq.execute("INSERT INTO app_settings (key, value) VALUES ('only_ready_rooms', 'false')")
         sq.commit()
         sq.close()
 
-        self._seed_reg("pay_frz_1", "Frozen Test 1", "f1@t.org", 2, 0)
-        self._seed_reg("pay_frz_2", "Frozen Test 2", "f2@t.org", 2, 0)
-
+        self._seed_reg("pay_frz_1", "Unready Test 1", "f1@t.org", 2, 0)
+        self._seed_reg("pay_frz_2", "Unready Test 2", "f2@t.org", 2, 0)
         st = self.client.get("/api/stats").get_json()
-        self.assertEqual(st["Boys"]["total_beds"], 3)
         self.assertEqual(st["Boys"]["free_beds"], 3)
-
-        avail = self.client.get("/api/rooms/available").get_json()
-        self.assertEqual([r["room"] for r in avail["rooms"]], [102])
 
         r1 = self.client.post("/api/scan", json={"payment_id": "pay_frz_1"}).get_json()
         self.assertTrue(r1["ok"])
@@ -2583,7 +2467,7 @@ class TestTechfestHospitality(unittest.TestCase):
             "/api/allotments/pay_frz_1/rooms",
             json={"assignments": [{"hostel": "Hostel 16A", "room": 101, "beds": 2}]},
         )
-        self.assertEqual(r3.status_code, 404)
+        self.assertEqual(r3.status_code, 400)
 
     def test_failed_outbox_blocks_stale_sheet_overwrite_and_stats_no_sheets(self):
         self._seed_room("Hostel 16A", 101, "Boys", 3)
@@ -3045,8 +2929,8 @@ class TestTechfestHospitality(unittest.TestCase):
 
             # Verify ALL 6 missed webhook categories recovered via /api/stats:
             sq = sqlite3.connect(self.db_path)
-            r101 = sq.execute('SELECT Capacity, Cleaning, edit_frozen FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 101)).fetchone()
-            r102 = sq.execute('SELECT edit_frozen FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102)).fetchone()
+            r101 = sq.execute('SELECT Capacity, Cleaning FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 101)).fetchone()
+            r102 = sq.execute('SELECT Bed FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102)).fetchone()
             r105 = sq.execute('SELECT Capacity FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 105)).fetchone()
             h99 = sq.execute('SELECT Capacity FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 99", 201)).fetchone()
             fo_row = sq.execute("SELECT value FROM app_settings WHERE key='fill_order'").fetchone()
@@ -3055,8 +2939,8 @@ class TestTechfestHospitality(unittest.TestCase):
             reg3_mi = sq.execute('SELECT "Merged Into" FROM Registrations WHERE "Payment ID"=?', ("pay_rec_3",)).fetchone()
             sq.close()
 
-            self.assertEqual(r101, (4, 0, 0))
-            self.assertEqual(r102, (1,))
+            self.assertEqual(r101, (4, 0))
+            self.assertEqual(r102, (3,))
             self.assertEqual(r105, (2,))
             self.assertEqual(h99, (3,))
             self.assertIn("Hostel 99", json.loads(fo_row[0])["Boys"])
@@ -3064,17 +2948,17 @@ class TestTechfestHospitality(unittest.TestCase):
             self.assertEqual(reg2, ("Rec 2",))
             self.assertEqual(reg3_mi, ("pay_rec_1",))
 
-            # Missed unfreeze webhook also recovers once 45s cooldown elapses
-            tabs["Hostel 16A"].rows[2][8] = "FALSE"
+            # Missed room bed update also recovers once 45s cooldown elapses
+            tabs["Hostel 16A"].rows[2][4] = "2"
             sheets_sync._last_pull_ts = time.monotonic() - 46.0
             self.assertEqual(self.client.get("/api/stats").status_code, 200)
             deadline = time.time() + 5.0
             while sheets_sync._pull_in_flight and time.time() < deadline:
                 time.sleep(0.02)
             sq = sqlite3.connect(self.db_path)
-            r102_unfrozen = sq.execute('SELECT edit_frozen FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102)).fetchone()
+            r102_bed = sq.execute('SELECT Bed FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102)).fetchone()
             sq.close()
-            self.assertEqual(r102_unfrozen, (0,))
+            self.assertEqual(r102_bed, (2,))
 
             # 3. Pending, processing, and failed outgoing allocation outbox jobs protect DB Allocations from stale Sheet data
             for ob_status in ("pending", "processing", "failed"):
@@ -3108,183 +2992,6 @@ class TestTechfestHospitality(unittest.TestCase):
             sheets_sync.wake_outbox_worker = orig_wake
             sheets_sync._pull_in_flight = False
             sheets_sync._invalidate_room_tabs_cache()
-
-    def test_connected_hostel_edit_guard(self):
-        """Connected-hostel editing guard prevents premature unfreeze and handles session IDs, retries, and non-connected rooms."""
-        import hashlib, hmac, json as _json
-        from unittest import mock
-
-        self._seed_room("Hostel 16A", 101, "Boys", 3, pwd="old_pwd")
-        self._seed_room("Hostel 16A", 102, "Boys", 3, pwd="p102")
-        self._seed_room("Hostel 4", 201, "Boys", 3, pwd="p201")
-        self._seed_reg("pay_ch_1", "CH 1", "c1@t.org", 2, 0)
-        self._seed_reg("pay_ch_2", "CH 2", "c2@t.org", 2, 0)
-
-        HDR = ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning", "Editing", "Sync Status"]
-        # Master temporarily has Editing=FALSE and OLD values during Steps 7-10
-        fake_ss = FakeSpreadsheet({
-            "Hostel 16A": FakeWorksheet("Hostel 16A", [
-                HDR,
-                ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "old_pwd", "TRUE", "FALSE", "Safe to edit"],
-                ["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "p102", "TRUE", "FALSE", "Synced"],
-            ]),
-            "Hostel 4": FakeWorksheet("Hostel 4", [
-                HDR,
-                ["Hostel 4", "201", "Boys", "3", "3", "TRUE", "p201", "TRUE", "FALSE", "Synced"],
-            ]),
-            "Allocations": FakeWorksheet("Allocations", [["Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5", "Confirm Delete", "Sync Status"]]),
-        })
-
-        os.environ["SHEETS_WEBHOOK_SECRET"] = "ch_sec"
-        try:
-            def send_wh(payload_dict, nonce):
-                raw = _json.dumps(payload_dict)
-                ts = str(int(time.time()))
-                sig = hmac.new(b"ch_sec", f"{ts}.{nonce}.{raw}".encode(), hashlib.sha256).hexdigest()
-                return self.client.post(
-                    "/api/webhooks/sheets-edit",
-                    data=raw,
-                    content_type="application/json",
-                    headers={"X-Webhook-Timestamp": ts, "X-Webhook-Nonce": nonce, "X-Webhook-Signature": sig},
-                )
-
-            # Missing edit_session_id when connected_edit=True -> 400
-            r_bad = send_wh({
-                "tab": "Hostel 16A", "headers": HDR,
-                "rows": [["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "old_pwd", "TRUE", "TRUE", ""]],
-                "connected_edit": True, "edited_at_ms": int(time.time() * 1000),
-            }, "ch_n0")
-            self.assertEqual(r_bad.status_code, 400)
-
-            # 1. Step 2: Connected Freeze webhook (Hostel 16A Room 101, session sess_1)
-            r_fr = send_wh({
-                "tab": "Hostel 16A", "headers": HDR,
-                "rows": [["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "old_pwd", "TRUE", "TRUE", ""]],
-                "connected_edit": True, "edit_session_id": "sess_1",
-                "edited_at_ms": int(time.time() * 1000),
-            }, "ch_n1")
-            self.assertEqual(r_fr.status_code, 200)
-            fr_j = r_fr.get_json()
-            self.assertEqual(fr_j["statuses"][0]["sync_status"], "Safe to edit")
-            self.assertTrue(fr_j["statuses"][0]["frozen"])
-            self.assertEqual(fr_j["statuses"][0]["edit_session_id"], "sess_1")
-
-            with mock.patch("sheets_sync._get_spreadsheet", return_value=fake_ss), \
-                 mock.patch("sheets_sync.is_configured", return_value=True), \
-                 mock.patch("sheets_sync.wake_outbox_worker", lambda *a, **kw: None):
-
-                # 2. Premature Master Editing=FALSE webhook (no edit_session_id) -> held frozen!
-                r_prem = send_wh({
-                    "tab": "Hostel 16A", "headers": HDR,
-                    "rows": [["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "old_pwd", "TRUE", "FALSE", ""]],
-                    "edited_at_ms": int(time.time() * 1000),
-                }, "ch_n2")
-                self.assertEqual(r_prem.status_code, 200)
-                self.assertTrue(r_prem.get_json()["statuses"][0]["frozen"])
-                self.assertEqual(r_prem.get_json()["statuses"][0]["sync_status"], "Pending connected sync")
-
-                # 3. Mandatory validation, background pull, discovery, and forced sync MUST NOT unfreeze Room 101
-                sheets_sync._last_rooms_pull_ts = 0.0
-                self.assertTrue(sheets_sync.validate_rooms_from_sheet(web_app.get_conn, max_age=0.0)["ok"])
-                sheets_sync._last_pull_ts = 0.0
-                sheets_sync._run_pull_once(web_app.get_conn, max_age=0.0, include_allocations=False)
-                self.assertTrue(sheets_sync.discover_new_hostels_from_sheet(web_app.get_conn, force=True)["ok"])
-                self.assertEqual(self.client.post("/api/sync").status_code, 200)
-
-                # 4. Manual unfreeze endpoint blocked with 409 while connected session is pending
-                r_man_unf = self.client.post("/api/rooms/unfreeze", json={"hostel": "Hostel 16A", "room": 101})
-                self.assertEqual(r_man_unf.status_code, 409)
-                self.assertTrue(r_man_unf.get_json()["pending_connected_sync"])
-
-                # 5. Concurrent allotment skips frozen Room 101 and allots Room 102 instead
-                r_allot = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_ch_1"})
-                self.assertEqual(r_allot.status_code, 200)
-                self.assertEqual(r_allot.get_json()["rooms"][0]["room"], 102)
-
-                # 6. Invalid configuration in finalization webhook keeps Room 101 frozen
-                r_inv = send_wh({
-                    "tab": "Hostel 16A", "headers": HDR,
-                    "rows": [["Hostel 16A", "101", "Boys", "0", "0", "TRUE", "new_pwd", "TRUE", "FALSE", ""]],
-                    "connected_finalize": True, "edit_session_id": "sess_1",
-                    "edited_at_ms": int(time.time() * 1000),
-                }, "ch_n3")
-                self.assertEqual(r_inv.status_code, 200)
-                self.assertTrue(r_inv.get_json()["statuses"][0]["frozen"])
-                self.assertTrue(r_inv.get_json()["statuses"][0]["sync_status"].startswith("Error:"))
-
-                # 7. Valid finalization webhook with sess_1 updates DB atomically and unfreezes
-                r_fin = send_wh({
-                    "tab": "Hostel 16A", "headers": HDR,
-                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "FALSE", ""]],
-                    "connected_finalize": True, "edit_session_id": "sess_1",
-                    "edited_at_ms": int(time.time() * 1000),
-                }, "ch_n4")
-                self.assertEqual(r_fin.status_code, 200)
-                fin_j = r_fin.get_json()
-                self.assertEqual(fin_j["statuses"][0]["sync_status"], "Synced")
-                self.assertFalse(fin_j["statuses"][0]["frozen"])
-
-                # 8. Lost-response recovery: retry same sess_1 with fresh nonce returns Synced idempotently
-                r_fin_retry = send_wh({
-                    "tab": "Hostel 16A", "headers": HDR,
-                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "FALSE", ""]],
-                    "connected_finalize": True, "edit_session_id": "sess_1",
-                    "edited_at_ms": int(time.time() * 1000),
-                }, "ch_n5")
-                self.assertEqual(r_fin_retry.status_code, 200)
-                self.assertEqual(r_fin_retry.get_json()["statuses"][0]["sync_status"], "Synced")
-                self.assertTrue(r_fin_retry.get_json()["statuses"][0]["idempotent_replay"])
-
-                # Duplicate nonce is still rejected (401)
-                r_dup = send_wh({
-                    "tab": "Hostel 16A", "headers": HDR,
-                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "FALSE", ""]],
-                    "connected_finalize": True, "edit_session_id": "sess_1",
-                    "edited_at_ms": int(time.time() * 1000),
-                }, "ch_n5")
-                self.assertEqual(r_dup.status_code, 401)
-
-                # Room 101 is now updated (new_pwd, cap 4) and eligible for allotment!
-                fake_ss.worksheet("Hostel 16A").rows[1] = ["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "FALSE", "Synced"]
-                sheets_sync._last_rooms_pull_ts = 0.0
-                r_allot2 = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_ch_2"})
-                self.assertEqual(r_allot2.status_code, 200)
-                self.assertEqual(r_allot2.get_json()["rooms"][0]["room"], 101)
-                self.assertEqual(r_allot2.get_json()["rooms"][0]["password"], "new_pwd")
-
-                # 9. Delayed finalization from sess_1 CANNOT unfreeze newer sess_2!
-                self.assertEqual(send_wh({
-                    "tab": "Hostel 16A", "headers": HDR,
-                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "TRUE", ""]],
-                    "connected_edit": True, "edit_session_id": "sess_2",
-                    "edited_at_ms": int(time.time() * 1000),
-                }, "ch_n6").status_code, 200)
-                r_stale = send_wh({
-                    "tab": "Hostel 16A", "headers": HDR,
-                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "old_pwd", "TRUE", "FALSE", ""]],
-                    "connected_finalize": True, "edit_session_id": "sess_1",
-                    "edited_at_ms": int(time.time() * 1000),
-                }, "ch_n7")
-                self.assertEqual(r_stale.status_code, 200)
-                self.assertTrue(r_stale.get_json()["statuses"][0]["frozen"])
-                self.assertTrue(r_stale.get_json()["statuses"][0]["sync_status"].startswith("Error:"))
-
-                # 10. Non-connected hostel (Hostel 4) keeps existing Editing=TRUE/FALSE behavior
-                r_nc1 = send_wh({
-                    "tab": "Hostel 4", "headers": HDR,
-                    "rows": [["Hostel 4", "201", "Boys", "3", "3", "TRUE", "p201", "TRUE", "TRUE", ""]],
-                    "edited_at_ms": int(time.time() * 1000),
-                }, "ch_n8")
-                self.assertEqual(r_nc1.get_json()["statuses"][0]["sync_status"], "Safe to edit")
-                r_nc2 = send_wh({
-                    "tab": "Hostel 4", "headers": HDR,
-                    "rows": [["Hostel 4", "201", "Boys", "3", "2", "TRUE", "p201_b", "TRUE", "FALSE", ""]],
-                    "edited_at_ms": int(time.time() * 1000),
-                }, "ch_n9")
-                self.assertEqual(r_nc2.get_json()["statuses"][0]["sync_status"], "Synced")
-                self.assertFalse(r_nc2.get_json()["statuses"][0]["frozen"])
-        finally:
-            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
 
 
 if __name__ == "__main__":

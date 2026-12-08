@@ -20,10 +20,19 @@ function onSheetEdit(e) {
   var sheet = e.range.getSheet();
   var tabName = sheet.getName();
 
-  // "Allotted Rooms" is a backend-generated, read-only summary tab. The
-  // allocation worksheet ("Allocations" or legacy "Allotments") is editable by
-  // organizers and must send its changes to the backend.
-  if (tabName === "Allotted Rooms") {
+  var tabLower = String(tabName || "").trim().toLowerCase();
+  if (tabLower === "allotted rooms" || tabLower === "manual" || tabLower === "fill order") {
+    return;
+  }
+
+  // Skip no-op single-cell edits where value did not change
+  if (
+    e.range.getNumRows() === 1 &&
+    e.range.getNumColumns() === 1 &&
+    e.oldValue !== undefined &&
+    e.value !== undefined &&
+    String(e.oldValue) === String(e.value)
+  ) {
     return;
   }
 
@@ -67,28 +76,6 @@ function onSheetEdit(e) {
   var headers = sheet
     .getRange(1, 1, 1, lastCol)
     .getValues()[0];
-
-  var syncStatusCol = 0;
-  var roomCol = 0;
-  var hostelCol = 0;
-  for (var c = 0; c < headers.length; c++) {
-    var hLower = String(headers[c] || "").trim().toLowerCase();
-    if (hLower === "sync status") syncStatusCol = c + 1;
-    if (hLower === "room number" || hLower === "room no") roomCol = c + 1;
-    if (hLower === "hostel name" || hLower === "hostel") hostelCol = c + 1;
-  }
-
-  // Loop prevention: ignore edits strictly to the backend-managed Sync Status column.
-  // Google Sheets does not fire onEdit for API/script writes, and the backend
-  // writes the allocation tab only with its committed state, so a no-op webhook
-  // produces no further write.
-  if (
-    syncStatusCol > 0 &&
-    e.range.getColumn() === syncStatusCol &&
-    e.range.getNumColumns() === 1
-  ) {
-    return;
-  }
 
   var values = sheet
     .getRange(startRow, 1, numRows, lastCol)
@@ -175,39 +162,6 @@ function onSheetEdit(e) {
     );
   }
 
-  // Write per-room Sync Status ("Safe to edit", "Synced", or "Error: ...") back to the Sheet
-  var tWriteStart = Date.now();
-  if (syncStatusCol > 0) {
-    try {
-      var resData = JSON.parse(response.getContentText() || "{}");
-      if (resData && Array.isArray(resData.statuses) && resData.statuses.length > 0) {
-        var statusByRoom = {};
-        for (var s = 0; s < resData.statuses.length; s++) {
-          var item = resData.statuses[s];
-          if (item && item.room !== undefined && item.sync_status !== undefined) {
-            statusByRoom[String(item.room).trim()] = String(item.sync_status);
-          }
-        }
-        for (var i = 0; i < values.length; i++) {
-          var rmKey = roomCol > 0 ? String(values[i][roomCol - 1]).trim() : "";
-          var hostelKey = hostelCol > 0 ? String(values[i][hostelCol - 1]).trim() : "";
-          var combinedKey = hostelKey && rmKey ? (hostelKey + " " + rmKey) : rmKey;
-          var nextStatus = statusByRoom[combinedKey] !== undefined
-            ? statusByRoom[combinedKey]
-            : statusByRoom[rmKey];
-          if (rmKey && nextStatus !== undefined) {
-            if (String(values[i][syncStatusCol - 1] || "").trim() !== nextStatus) {
-              sheet.getRange(startRow + i, syncStatusCol).setValue(nextStatus);
-            }
-          }
-        }
-      }
-    } catch (parseErr) {
-      console.warn("Could not parse Sync Status from webhook response: " + parseErr);
-    }
-  }
-  var tWriteEnd = Date.now();
-
   // Log successful synchronization request with stage breakdown (no PII)
   console.log(
     "Webhook successful" +
@@ -216,8 +170,7 @@ function onSheetEdit(e) {
     " | Rows: " + numRows +
     " | Read: " + (tReadEnd - tStart) + " ms" +
     " | Webhook: " + duration + " ms" +
-    " | WriteStatus: " + (tWriteEnd - tWriteStart) + " ms" +
-    " | Total: " + (tWriteEnd - tStart) + " ms"
+    " | Total: " + (Date.now() - tStart) + " ms"
   );
 }
 
@@ -228,7 +181,7 @@ function onSheetEdit(e) {
 function onSheetChange(e) {
   if (!e) return;
   var ct = String(e.changeType || "").toUpperCase();
-  if (ct !== "INSERT_GRID" && ct !== "REMOVE_GRID" && ct !== "OTHER") return;
+  if (ct !== "INSERT_GRID" && ct !== "REMOVE_GRID") return;
 
   var props = PropertiesService.getScriptProperties();
   var url = props.getProperty("WEBHOOK_URL");
