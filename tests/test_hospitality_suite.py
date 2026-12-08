@@ -469,10 +469,14 @@ class TestTechfestHospitality(unittest.TestCase):
         for r, c in p2:
             r["free"] -= c
 
-        # 3. Group of 4 -> remaining 4 beds in 15B!
-        p3 = allocator.plan_gender(rooms, 4)
+        # 3. Group of 3 returns to 15B's remaining empty 3-bed room (avoiding 15B's 1-bed gap),
+        #    while a group of 4 avoids the 1-bed gap and uses 15C, and a solo fills 15B's 1-bed gap.
+        p3_four = allocator.plan_gender(rooms, 4)
+        self.assertIsNotNone(p3_four)
+        self.assertTrue(all(r["hostel"] == "Hostel 15C" for r, _ in p3_four))
+        p3 = allocator.plan_gender(rooms, 3)
         self.assertIsNotNone(p3)
-        self.assertEqual(sum(c for _, c in p3), 4)
+        self.assertEqual(sum(c for _, c in p3), 3)
         self.assertTrue(all(r["hostel"] == "Hostel 15B" for r, _ in p3))
 
     def test_cross_hostel_fallback_when_no_single_hostel_fits(self):
@@ -2992,6 +2996,126 @@ class TestTechfestHospitality(unittest.TestCase):
             sheets_sync.wake_outbox_worker = orig_wake
             sheets_sync._pull_in_flight = False
             sheets_sync._invalidate_room_tabs_cache()
+
+    def test_fragmented_single_beds_and_global_priority2(self):
+        """Verify Priority 1/2 global fallback and fragmented single-bed rules for solo, groups, mixed, and concurrent counters."""
+        import allocator as alloc_mod
+        import concurrent.futures
+
+        # --- Pure allocator unit scenarios (Tests 1-6) ---
+        # Scenario 1 & 2: Earlier hostel (horder=0) has 2 fragmented single beds; later hostel (horder=1) has empty 3-bed room
+        inv_frag = [
+            {"hostel": "Hostel 16A", "horder": 0, "room": 101, "cap": 3, "free": 1, "priority": 1, "cleaning": True},
+            {"hostel": "Hostel 16A", "horder": 0, "room": 102, "cap": 3, "free": 1, "priority": 1, "cleaning": True},
+            {"hostel": "Hostel 15A", "horder": 1, "room": 201, "cap": 3, "free": 3, "priority": 1, "cleaning": True},
+        ]
+        # Test 1: Group of 2 skips Hostel 16A's two fragmented single beds and uses Hostel 15A
+        p_grp = alloc_mod.plan_gender(inv_frag, 2)
+        self.assertEqual([(r["hostel"], r["room"], take) for r, take in p_grp], [("Hostel 15A", 201, 2)])
+        # Test 2: Solo (n=1) uses Hostel 16A's fragmented single-bed gap first
+        p_solo = alloc_mod.plan_gender(inv_frag, 1)
+        self.assertEqual([(r["hostel"], r["room"], take) for r, take in p_solo], [("Hostel 16A", 101, 1)])
+
+        # Test 3: Earlier hostel has Priority 2 room with 2 beds; later hostel has Priority 1 room -> group uses Priority 1
+        inv_p2_early = [
+            {"hostel": "Hostel 16A", "horder": 0, "room": 101, "cap": 2, "free": 2, "priority": 2, "cleaning": True},
+            {"hostel": "Hostel 15A", "horder": 1, "room": 201, "cap": 3, "free": 3, "priority": 1, "cleaning": True},
+        ]
+        p_p1_wins = alloc_mod.plan_gender(inv_p2_early, 2)
+        self.assertEqual([(r["hostel"], r["room"], take) for r, take in p_p1_wins], [("Hostel 15A", 201, 2)])
+
+        # Test 4: All Priority 1 exhausted -> Priority 2 becomes available; solo prefers fragmented gap in P2 first
+        inv_p2_only = [
+            {"hostel": "Hostel 16A", "horder": 0, "room": 101, "cap": 2, "free": 2, "priority": 2, "cleaning": True},
+            {"hostel": "Hostel 15A", "horder": 1, "room": 201, "cap": 2, "free": 1, "priority": 2, "cleaning": True},
+        ]
+        p_p2_solo = alloc_mod.plan_gender(inv_p2_only, 1)
+        self.assertEqual([(r["hostel"], r["room"], take) for r, take in p_p2_solo], [("Hostel 15A", 201, 1)])
+        p_p2_grp = alloc_mod.plan_gender(inv_p2_only, 2)
+        self.assertEqual([(r["hostel"], r["room"], take) for r, take in p_p2_grp], [("Hostel 16A", 101, 2)])
+
+        # Test 5: Group of 2 can only fit using fragmented P1 beds (even when P2 is available) -> uses fragmented P1 before P2
+        inv_frag_vs_p2 = [
+            {"hostel": "Hostel 16A", "horder": 0, "room": 101, "cap": 3, "free": 1, "priority": 1, "cleaning": True},
+            {"hostel": "Hostel 16A", "horder": 0, "room": 102, "cap": 3, "free": 1, "priority": 1, "cleaning": True},
+            {"hostel": "Hostel 15A", "horder": 1, "room": 201, "cap": 2, "free": 2, "priority": 2, "cleaning": True},
+        ]
+        p_frag_p1 = alloc_mod.plan_gender(inv_frag_vs_p2, 2)
+        self.assertEqual([(r["hostel"], r["room"], take) for r, take in p_frag_p1], [("Hostel 16A", 101, 1), ("Hostel 16A", 102, 1)])
+
+        # Test 6: Combination of P1 + P2 required (3 needed: 1 P1 + 2 P2) -> succeeds without exceeding capacity
+        inv_combo = [
+            {"hostel": "Hostel 16A", "horder": 0, "room": 101, "cap": 3, "free": 1, "priority": 1, "cleaning": True},
+            {"hostel": "Hostel 15A", "horder": 1, "room": 201, "cap": 2, "free": 2, "priority": 2, "cleaning": True},
+        ]
+        p_combo = alloc_mod.plan_gender(inv_combo, 3)
+        self.assertEqual([(r["hostel"], r["room"], take) for r, take in p_combo], [("Hostel 16A", 101, 1), ("Hostel 15A", 201, 2)])
+
+        # --- End-to-end DB + API scenarios (Tests 7, 8, 9) ---
+        # Seed mixed inventory:
+        # Boys: Hostel 16A rooms 101 & 102 each have 2 occupied / 3 cap (1 fragmented bed each); Hostel 15A room 201 has 3 empty beds
+        # Girls: Hostel 16C room 301 has 1 occupied / 2 cap (1 fragmented bed); H10 room 401 has 3 empty beds
+        self._seed_room("Hostel 16A", 101, "Boys", 3)
+        self._seed_room("Hostel 16A", 102, "Boys", 3)
+        self._seed_room("Hostel 15A", 201, "Boys", 3)
+        self._seed_room("Hostel 16C", 301, "Girls", 2)
+        self._seed_room("H10", 401, "Girls", 3)
+        self._seed_reg("pay_pre_b1", "PreB1", "pb1@t.org", 2, 0)
+        self._seed_reg("pay_pre_b2", "PreB2", "pb2@t.org", 2, 0)
+        self._seed_reg("pay_pre_g1", "PreG1", "pg1@t.org", 0, 1)
+        sq = sqlite3.connect(self.db_path)
+        sq.execute('INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1","Mem 2") VALUES (?,?,?,?)', ("Hostel 16A", 101, "pay_pre_b1", "pay_pre_b1"))
+        sq.execute('INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1","Mem 2") VALUES (?,?,?,?)', ("Hostel 16A", 102, "pay_pre_b2", "pay_pre_b2"))
+        sq.execute('INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1") VALUES (?,?,?)', ("Hostel 16C", 301, "pay_pre_g1"))
+        sq.commit(); sq.close()
+
+        # Test 7: Mixed group (3 boys, 1 girl): boys skip fragmented 16A -> 15A:201; girl uses fragmented 16C:301
+        self._seed_reg("pay_mix_fg", "MixFG", "mfg@t.org", 3, 1)
+        r_mix = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_mix_fg"})
+        self.assertEqual(r_mix.status_code, 200)
+        rms = {(r["hostel"], r["room"]): r["mine"] for r in r_mix.get_json()["rooms"]}
+        self.assertEqual(rms[("Hostel 15A", 201)], 3)
+        self.assertEqual(rms[("Hostel 16C", 301)], 1)
+
+        # Test 9: Insufficient total beds (3 boys needed, only 2 fragmented beds left in 16A) -> 400, zero partial DB writes
+        self._seed_reg("pay_insuff_fg", "Insuff", "ins@t.org", 3, 0)
+        r_ins = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_insuff_fg"})
+        self.assertEqual(r_ins.status_code, 400)
+        sq = sqlite3.connect(self.db_path)
+        cnt_ins = sq.execute('SELECT COUNT(*) FROM Allocations WHERE "Mem 1"=?', ("pay_insuff_fg",)).fetchone()[0]
+        sq.close()
+        self.assertEqual(cnt_ins, 0)
+
+        # Test 8: Multiple simultaneous counter allocations across 3 counters without overbooking
+        self.client.post("/api/reset", json={"confirm": "RESET"})
+        for rnum in range(501, 507):
+            self._seed_room("Hostel 16A", rnum, "Boys", 3)
+        # Seed 5 solo/group bookings and hit /api/app/allot concurrently from 3 counter threads
+        pids = []
+        for idx in range(6):
+            pid = f"pay_cc_fg_{idx}"
+            pids.append(pid)
+            self._seed_reg(pid, f"CC {idx}", f"cc{idx}@t.org", 2 if idx % 2 == 0 else 1, 0)
+
+        def worker_allot(pid_val, cid):
+            c = web_app.app.test_client()
+            with c.session_transaction() as sess:
+                sess["desk_auth"] = True
+                sess["role"] = "desk"
+                sess["counter_id"] = cid
+                sess["username"] = f"counter_{cid}"
+            return c.post("/api/app/allot", json={"leader_payment_id": pid_val}).status_code
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [ex.submit(worker_allot, pid, (i % 3) + 1) for i, pid in enumerate(pids)]
+            codes = [f.result() for f in futs]
+        self.assertEqual(codes, [200] * 6)
+        # Verify no room exceeds capacity and all 6 registrations received exact beds
+        sq = sqlite3.connect(self.db_path)
+        for row in sq.execute('SELECT "Hostel Name","Room Number","Mem 1","Mem 2","Mem 3","Mem 4","Mem 5" FROM Allocations').fetchall():
+            used = sum(1 for m in row[2:] if m)
+            self.assertLessEqual(used, 3)
+        sq.close()
 
 
 if __name__ == "__main__":

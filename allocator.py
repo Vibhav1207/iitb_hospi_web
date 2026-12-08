@@ -152,14 +152,43 @@ def _plan_single_phase(rooms, n):
     return plan if remaining == 0 else None
 
 
+def _is_fragmented_single(room):
+    """Return True when a partially occupied room has exactly 1 remaining usable bed."""
+    return room["free"] == 1 and room["free"] < room["cap"]
+
+
+def _plan_solo(rooms_subset):
+    """For n == 1: prefer fragmented single-bed gaps in fill order, else normal allocation."""
+    if not rooms_subset:
+        return None
+    frag = [r for r in sorted(rooms_subset, key=_sort_key) if _is_fragmented_single(r)]
+    if frag:
+        return [(frag[0], 1)]
+    return _plan_single_phase(rooms_subset, 1)
+
+
+def _plan_group(rooms_subset, n):
+    """For n >= 2: avoid fragmented single-bed gaps across the entire fill order before using them."""
+    if not rooms_subset:
+        return None
+    non_frag = [r for r in rooms_subset if not _is_fragmented_single(r)]
+    plan = _plan_single_phase(non_frag, n)
+    if plan is not None:
+        return plan
+    return _plan_single_phase(rooms_subset, n)
+
+
 def plan_gender(rooms, n):
     """
     rooms: list of dicts with keys hostel, horder, room, cap, free, and optional priority (1 or 2).
            (only rooms of the right gender, with their CURRENT free beds).
     n: number of people of this gender in the group.
-    Phase 1: Use ONLY Priority 1 rooms. If a complete plan fits, return it without touching Priority 2.
-    Phase 2: Global fallback when Priority 1 cannot fit all n; use all available Priority 1 beds
-             plus the minimum needed Priority 2 beds using the same allocation preferences.
+    Phase 1 (Priority 1 only):
+      - Solo (n == 1): prefer fragmented single-bed gaps in fill order, else normal Priority 1.
+      - Group (n >= 2): try Priority 1 excluding fragmented single beds across all hostels first;
+        if that cannot fit all n, retry Priority 1 including fragmented single beds.
+    Phase 2 (Global Priority 2 fallback when Priority 1 total free < n):
+      - Use all eligible Priority 1 beds plus minimum needed Priority 2 beds using the same rules.
     """
     if n <= 0:
         return []
@@ -168,7 +197,7 @@ def plan_gender(rooms, n):
         return None
 
     p1_rooms = [r for r in rooms if r.get("priority", 1) == 1]
-    p1_plan = _plan_single_phase(p1_rooms, n)
+    p1_plan = _plan_solo(p1_rooms) if n == 1 else _plan_group(p1_rooms, n)
     if p1_plan is not None:
         return p1_plan
 
@@ -176,7 +205,7 @@ def plan_gender(rooms, n):
     p1_free = sum(r["free"] for r in p1_rooms)
     need_p2 = n - p1_free
     p2_rooms = [r for r in rooms if r.get("priority", 1) == 2]
-    p2_plan = _plan_single_phase(p2_rooms, need_p2)
+    p2_plan = _plan_solo(p2_rooms) if need_p2 == 1 else _plan_group(p2_rooms, need_p2)
     if p2_plan is None:
         return None
     p1_part = [(r, r["free"]) for r in sorted(p1_rooms, key=_sort_key)]
