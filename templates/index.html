@@ -593,9 +593,11 @@
             ? `Merged into ${esc(r.merged_into)}`
             : (r.allotted ? "Allotted" : "Waiting");
           const emailStatus = !r.allotted ? "—" : !d.email_configured ? "Not configured"
-            : r.email_notice === "sent" ? "Accepted by mail server"
+            : r.email_notice === "sent" ? "Accepted by SMTP server"
             : r.email_notice === "sending" ? "Sending"
             : r.email_notice === "pending" ? "Queued"
+            : r.email_notice === "recovery" ? "Enqueue recovery pending"
+            : r.email_notice === "superseded" ? "Superseded"
             : r.email_notice === "failed" ? "Failed"
             : !r.email ? "No lead email" : "Not queued";
           html += `<tr>

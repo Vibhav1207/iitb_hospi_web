@@ -32,24 +32,50 @@ The upload validates the entire file before saving. It adds new bookings and upd
 
 After the first successful upload, PostgreSQL becomes the registration source. Subsequent Google Sheets pulls and webhooks skip registration rows, and pushes do not create or update a Registrations tab. Room and allotment Sheet sync continues. This source setting is stored in `public.app_settings`; existing installations should run `migrate_runtime_tables.sql` before enabling the feature.
 
-## Allocation emails
+## Allocation emails on Render
 
-Apply `migrate_allocation_emails.sql` before enabling email. Configure these environment variables on the web service:
+### Activation
 
-| Variable | Purpose |
-| --- | --- |
-| `SMTP_HOST` | SMTP submission host from your email provider |
-| `SMTP_PORT` | Port; defaults to 587 for STARTTLS or 465 for SSL |
-| `SMTP_SECURITY` | `starttls` (default) or `ssl` |
-| `SMTP_USERNAME` | SMTP login, if required |
-| `SMTP_PASSWORD` | SMTP password or provider API key, if required |
-| `ALLOCATION_EMAIL_FROM` | Verified sender email address |
-| `ALLOCATION_EMAIL_FROM_NAME` | Sender name; defaults to Techfest Hospitality |
+1. Check that `public.allotment_history`, `public.allotment_logs`, `public.app_settings` and `public.allocation_email_outbox` exist. The existing migrations are `migrate_allotment_history.sql`, `migrate_runtime_tables.sql` and `migrate_allocation_emails.sql`. Apply missing prerequisites before activation. This change needs no additional schema migration. Check for old pending or sending rows before starting a worker.
+2. In the chosen [SES region](https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html), verify the sender identity, obtain production access for arbitrary recipients, and create regional SMTP credentials. Check both the rolling 24-hour quota and the per-second rate. Allow headroom for other senders, retries and the expected 7,000 recipients. Never store credentials in the repository.
+3. Test with a separate database, workbook and a controlled inbox. Configure the **web service** in Render → Environment with the existing `DATABASE_URL`, `SMTP_HOST`, `ALLOCATION_EMAIL_FROM` and `ALLOCATION_EMAIL_WORKER=standalone`. In this mode the web service needs no SMTP password. Save and deploy the updated web service before allowing real scans. Stop older senders before switching versions.
+4. Create one always-on Render Background Worker on the same revision. Use the existing requirements and start command `python -m allocation_emails`. Set the same database URL and sender/host on the worker, plus the following worker settings. Replace every placeholder. Use the exact endpoint listed for your region.
 
-When both `SMTP_HOST` and `ALLOCATION_EMAIL_FROM` are present, each successful new room allotment through the desk scanner or mobile app queues one email to the booking lead's `Email` address. The queue entry is committed with the room assignment. A background worker attempts delivery immediately, retries temporary failures with exponential delays, and records `pending`, `sending`, `sent`, or `failed` in `public.allocation_email_outbox`. The Registrations tab displays the latest status. `sent` means the SMTP server accepted the message; it does not prove delivery to the recipient's inbox. Use the email provider's delivery logs and the recipient's message headers for downstream delays.
+```dotenv
+DATABASE_URL=<existing PostgreSQL URL>
+ALLOCATION_EMAIL_WORKER=standalone
+SMTP_HOST=email-smtp.<region>.amazonaws.com
+SMTP_PORT=2587
+SMTP_SECURITY=starttls
+SMTP_USERNAME=<regional SES SMTP username>
+SMTP_PASSWORD=<regional SES SMTP password>
+ALLOCATION_EMAIL_FROM=<verified sender address>
+ALLOCATION_EMAIL_FROM_NAME=Techfest Hospitality
+SMTP_MAX_PER_SECOND=1
+```
 
-No real emails are sent until the SMTP settings are configured. If a booking lacks a valid lead email, the allocation still succeeds and no notice is queued. New allocations do not wait for SMTP, and rescanning an already allotted booking does not create another email.
+5. Save and deploy. Scan one synthetic leader in staging and check Registrations, worker logs, SES delivery events and the inbox. Rescan and verify only one event. Repeat from Android with another test booking. Monitor the queue before increasing traffic.
 
-For Resend SMTP, use `SMTP_HOST=smtp.resend.com`, `SMTP_USERNAME=resend`, and a sending API key as `SMTP_PASSWORD`. Set `SMTP_SECURITY=ssl` and `SMTP_PORT=2465` on a Render Free web service: Render blocks outbound ports 25, 465, and 587 on Free, while Resend supports 2465. Use a sender address at a domain verified with the provider. An event with more than 100 lead emails in one day exceeds Resend's current Free daily limit; check the provider plan before the event.
+Generic SMTP is supported. STARTTLS defaults to port 587. For implicit TLS use `SMTP_SECURITY=ssl` and port 465 or SES port 2465. Both modes verify hostnames and certificates. Authentication runs when a username is set. For Resend use `smtp.resend.com`, username `resend`, a sending key and SSL on 2465. Render Free web services block ports 25, 465 and 587.
 
-For reliable retries when an idle web service can sleep, run `python -m allocation_emails` as a separate always-running worker with the same `DATABASE_URL` and SMTP variables. The web service still attempts immediate sending after a new allocation; PostgreSQL claims prevent the two processes from taking the same pending job. A sleeping web service by itself cannot retry until it wakes on another request.
+The default `embedded` mode starts one poller at web process initialization when the host and sender are set. Configure all worker settings on the web service in that mode. Avoid Gunicorn preload and sleeping instances for embedded delivery. Use `standalone` on every web instance for predictable connection budgeting. Each worker uses at most one separate short-lived PostgreSQL connection at a time. Reserve database capacity for all web pools and Sheets jobs before scaling.
+
+### Delivery and monitoring
+
+Only new successful desk or Android allotments with a valid lead address create an intent. A savepoint protects the queue insert, which reuses registration and room data already loaded by the allotment transaction. On failure a separate bounded savepoint stores the history ID and lead payment ID under an `allocation_email_due:<id>` key in `app_settings`. Audit actions and reporting fields remain unchanged. If both writes fail, a critical log identifies the event for manual review and the allotment can still commit. The worker checks up to 50 markers every five seconds between deliveries. It rebuilds the message from committed Registrations and Allocations, retiring the marker atomically with enqueue or when superseded. It requires no Sheets credentials. Unique event keys prevent duplicate inserts. Disabled or historical bookings are never swept into the queue.
+
+The worker claims committed rows with `SKIP LOCKED`, releases the transaction and checks the current assignment before connecting and again before submission. Resets remove the live log. Transfers create newer history. Superseded jobs are retired with `last_error='superseded'`. Transfers do not send replacement emails. SMTP cannot recall an in-flight submission. A crash after acceptance but before recording success can still produce a duplicate on generic SMTP.
+
+`SMTP_MAX_PER_SECOND` is a positive number, default 1. All workers sharing this database coordinate attempt starts through the `allocation_email_next_send` row in `app_settings`. This is a ceiling on starts, not guaranteed throughput. Keep the same value on all workers. Monitor the [regional daily quota](https://docs.aws.amazon.com/ses/latest/dg/manage-sending-quotas.html) separately. Abandoned claims become eligible after two minutes. Eight failed attempts exhaust retries with delays of 15, 30, 60, 120, 240, 480 and 960 seconds.
+
+Registrations distinguishes configuration, recovery, queue, sending, acceptance and failure. Search worker logs for `accepted by SMTP server`, `retry_seconds`, `recovery pending`, `recovered` and `superseded`. Acceptance does not establish inbox delivery. Monitor SES bounces and delivery events separately.
+
+```sql
+SELECT status, count(*), min(created_at) AS oldest
+FROM public.allocation_email_outbox GROUP BY status;
+SELECT count(*) AS recovery_pending FROM public.app_settings WHERE starts_with(key,'allocation_email_due:');
+```
+
+### Pause and rollback
+
+Suspend the standalone worker to pause delivery while continuing to queue. To stop new email intents, remove `SMTP_HOST` on all web instances and deploy. Disable any embedded senders too. If immediate containment is required, deactivate the dedicated SMTP credentials. Preserve the outbox, history and rate row. Review pending, abandoned and failed events before resuming. Keep SMTP disabled if reverting to an earlier application revision because older workers do not check stale assignments or recover missed intents. Resume with the hardened worker after verification.

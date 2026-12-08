@@ -256,7 +256,6 @@ def protect_desk_routes():
             return jsonify(ok=False, error="Unauthorized. Please sign in."), 401
         return redirect(url_for("desk_login"))
     g.auth_identity = ident
-    allocation_emails.wake_worker(get_conn)
     return None
 
 PAY_ID_RE = re.compile(r"pay_[A-Za-z0-9_.-]+", re.IGNORECASE)
@@ -1088,7 +1087,7 @@ def scan():
                 write_group_plan(cur, p, booking, gender)
             given = rooms_of(cur, pid)
             history_id = upsert_allotment_log(cur, booking, given)
-            allocation_emails.enqueue(cur, booking, given, history_id)
+            allocation_emails.enqueue_safely(cur, booking, given, history_id)
             bump_allotments_version(cur)
             ident = getattr(g, "auth_identity", None) or get_auth_identity()
             live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
@@ -1101,7 +1100,6 @@ def scan():
             timer.log(200)
 
             sheets_sync.wake_outbox_worker(get_conn)
-            allocation_emails.wake_worker(get_conn)
 
             occupant_details(cur, given)
             return jsonify(ok=True, booking=booking, rooms=given,
@@ -1614,7 +1612,7 @@ def app_allot():
             given = rooms_of(cur, leader_pid)
             occupant_details(cur, given)
             history_id = upsert_allotment_log(cur, booking, given, note=note)
-            allocation_emails.enqueue(cur, booking, given, history_id)
+            allocation_emails.enqueue_safely(cur, booking, given, history_id)
             bump_allotments_version(cur)
             ident = getattr(g, "auth_identity", None) or get_auth_identity()
             live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
@@ -1631,7 +1629,6 @@ def app_allot():
             timer.mark("commit")
 
             sheets_sync.wake_outbox_worker(get_conn)
-            allocation_emails.wake_worker(get_conn)
             timer.mark("response_prep")
             timer.log(200)
             return jsonify(
@@ -1724,12 +1721,7 @@ def list_registrations():
         email_statuses = {}
         if email_enabled and rows:
             roots = list({merged.get(row[0], row[0]) for row in rows})
-            cur.execute(
-                'SELECT DISTINCT ON (payment_id) payment_id, status '
-                'FROM public.allocation_email_outbox WHERE payment_id = ANY(%s) '
-                'ORDER BY payment_id, id DESC', (roots,),
-            )
-            email_statuses = dict(cur.fetchall())
+            email_statuses = allocation_emails.statuses(cur, roots)
         registrations = [{
             "payment_id": row[0], "name": row[1], "email": row[2], "team": row[3],
             "phone": row[4], "males": int(row[5]), "females": int(row[6]),
@@ -2768,6 +2760,9 @@ def live_display_clear_api(counter_id=None):
             exp_ver = None
     return _clear_counter_display_tx(target_cid, expected_version=exp_ver)
 
+
+# Outside request handling. Dedicated deployments disable the embedded poller.
+allocation_emails.start_embedded_worker()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
