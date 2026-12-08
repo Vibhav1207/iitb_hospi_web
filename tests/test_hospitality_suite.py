@@ -3109,6 +3109,182 @@ class TestTechfestHospitality(unittest.TestCase):
             sheets_sync._pull_in_flight = False
             sheets_sync._invalidate_room_tabs_cache()
 
+    def test_connected_hostel_edit_guard(self):
+        """Connected-hostel editing guard prevents premature unfreeze and handles session IDs, retries, and non-connected rooms."""
+        import hashlib, hmac, json as _json
+        from unittest import mock
+
+        self._seed_room("Hostel 16A", 101, "Boys", 3, pwd="old_pwd")
+        self._seed_room("Hostel 16A", 102, "Boys", 3, pwd="p102")
+        self._seed_room("Hostel 4", 201, "Boys", 3, pwd="p201")
+        self._seed_reg("pay_ch_1", "CH 1", "c1@t.org", 2, 0)
+        self._seed_reg("pay_ch_2", "CH 2", "c2@t.org", 2, 0)
+
+        HDR = ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning", "Editing", "Sync Status"]
+        # Master temporarily has Editing=FALSE and OLD values during Steps 7-10
+        fake_ss = FakeSpreadsheet({
+            "Hostel 16A": FakeWorksheet("Hostel 16A", [
+                HDR,
+                ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "old_pwd", "TRUE", "FALSE", "Safe to edit"],
+                ["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "p102", "TRUE", "FALSE", "Synced"],
+            ]),
+            "Hostel 4": FakeWorksheet("Hostel 4", [
+                HDR,
+                ["Hostel 4", "201", "Boys", "3", "3", "TRUE", "p201", "TRUE", "FALSE", "Synced"],
+            ]),
+            "Allocations": FakeWorksheet("Allocations", [["Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5", "Confirm Delete", "Sync Status"]]),
+        })
+
+        os.environ["SHEETS_WEBHOOK_SECRET"] = "ch_sec"
+        try:
+            def send_wh(payload_dict, nonce):
+                raw = _json.dumps(payload_dict)
+                ts = str(int(time.time()))
+                sig = hmac.new(b"ch_sec", f"{ts}.{nonce}.{raw}".encode(), hashlib.sha256).hexdigest()
+                return self.client.post(
+                    "/api/webhooks/sheets-edit",
+                    data=raw,
+                    content_type="application/json",
+                    headers={"X-Webhook-Timestamp": ts, "X-Webhook-Nonce": nonce, "X-Webhook-Signature": sig},
+                )
+
+            # Missing edit_session_id when connected_edit=True -> 400
+            r_bad = send_wh({
+                "tab": "Hostel 16A", "headers": HDR,
+                "rows": [["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "old_pwd", "TRUE", "TRUE", ""]],
+                "connected_edit": True, "edited_at_ms": int(time.time() * 1000),
+            }, "ch_n0")
+            self.assertEqual(r_bad.status_code, 400)
+
+            # 1. Step 2: Connected Freeze webhook (Hostel 16A Room 101, session sess_1)
+            r_fr = send_wh({
+                "tab": "Hostel 16A", "headers": HDR,
+                "rows": [["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "old_pwd", "TRUE", "TRUE", ""]],
+                "connected_edit": True, "edit_session_id": "sess_1",
+                "edited_at_ms": int(time.time() * 1000),
+            }, "ch_n1")
+            self.assertEqual(r_fr.status_code, 200)
+            fr_j = r_fr.get_json()
+            self.assertEqual(fr_j["statuses"][0]["sync_status"], "Safe to edit")
+            self.assertTrue(fr_j["statuses"][0]["frozen"])
+            self.assertEqual(fr_j["statuses"][0]["edit_session_id"], "sess_1")
+
+            with mock.patch("sheets_sync._get_spreadsheet", return_value=fake_ss), \
+                 mock.patch("sheets_sync.is_configured", return_value=True), \
+                 mock.patch("sheets_sync.wake_outbox_worker", lambda *a, **kw: None):
+
+                # 2. Premature Master Editing=FALSE webhook (no edit_session_id) -> held frozen!
+                r_prem = send_wh({
+                    "tab": "Hostel 16A", "headers": HDR,
+                    "rows": [["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "old_pwd", "TRUE", "FALSE", ""]],
+                    "edited_at_ms": int(time.time() * 1000),
+                }, "ch_n2")
+                self.assertEqual(r_prem.status_code, 200)
+                self.assertTrue(r_prem.get_json()["statuses"][0]["frozen"])
+                self.assertEqual(r_prem.get_json()["statuses"][0]["sync_status"], "Pending connected sync")
+
+                # 3. Mandatory validation, background pull, discovery, and forced sync MUST NOT unfreeze Room 101
+                sheets_sync._last_rooms_pull_ts = 0.0
+                self.assertTrue(sheets_sync.validate_rooms_from_sheet(web_app.get_conn, max_age=0.0)["ok"])
+                sheets_sync._last_pull_ts = 0.0
+                sheets_sync._run_pull_once(web_app.get_conn, max_age=0.0, include_allocations=False)
+                self.assertTrue(sheets_sync.discover_new_hostels_from_sheet(web_app.get_conn, force=True)["ok"])
+                self.assertEqual(self.client.post("/api/sync").status_code, 200)
+
+                # 4. Manual unfreeze endpoint blocked with 409 while connected session is pending
+                r_man_unf = self.client.post("/api/rooms/unfreeze", json={"hostel": "Hostel 16A", "room": 101})
+                self.assertEqual(r_man_unf.status_code, 409)
+                self.assertTrue(r_man_unf.get_json()["pending_connected_sync"])
+
+                # 5. Concurrent allotment skips frozen Room 101 and allots Room 102 instead
+                r_allot = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_ch_1"})
+                self.assertEqual(r_allot.status_code, 200)
+                self.assertEqual(r_allot.get_json()["rooms"][0]["room"], 102)
+
+                # 6. Invalid configuration in finalization webhook keeps Room 101 frozen
+                r_inv = send_wh({
+                    "tab": "Hostel 16A", "headers": HDR,
+                    "rows": [["Hostel 16A", "101", "Boys", "0", "0", "TRUE", "new_pwd", "TRUE", "FALSE", ""]],
+                    "connected_finalize": True, "edit_session_id": "sess_1",
+                    "edited_at_ms": int(time.time() * 1000),
+                }, "ch_n3")
+                self.assertEqual(r_inv.status_code, 200)
+                self.assertTrue(r_inv.get_json()["statuses"][0]["frozen"])
+                self.assertTrue(r_inv.get_json()["statuses"][0]["sync_status"].startswith("Error:"))
+
+                # 7. Valid finalization webhook with sess_1 updates DB atomically and unfreezes
+                r_fin = send_wh({
+                    "tab": "Hostel 16A", "headers": HDR,
+                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "FALSE", ""]],
+                    "connected_finalize": True, "edit_session_id": "sess_1",
+                    "edited_at_ms": int(time.time() * 1000),
+                }, "ch_n4")
+                self.assertEqual(r_fin.status_code, 200)
+                fin_j = r_fin.get_json()
+                self.assertEqual(fin_j["statuses"][0]["sync_status"], "Synced")
+                self.assertFalse(fin_j["statuses"][0]["frozen"])
+
+                # 8. Lost-response recovery: retry same sess_1 with fresh nonce returns Synced idempotently
+                r_fin_retry = send_wh({
+                    "tab": "Hostel 16A", "headers": HDR,
+                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "FALSE", ""]],
+                    "connected_finalize": True, "edit_session_id": "sess_1",
+                    "edited_at_ms": int(time.time() * 1000),
+                }, "ch_n5")
+                self.assertEqual(r_fin_retry.status_code, 200)
+                self.assertEqual(r_fin_retry.get_json()["statuses"][0]["sync_status"], "Synced")
+                self.assertTrue(r_fin_retry.get_json()["statuses"][0]["idempotent_replay"])
+
+                # Duplicate nonce is still rejected (401)
+                r_dup = send_wh({
+                    "tab": "Hostel 16A", "headers": HDR,
+                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "FALSE", ""]],
+                    "connected_finalize": True, "edit_session_id": "sess_1",
+                    "edited_at_ms": int(time.time() * 1000),
+                }, "ch_n5")
+                self.assertEqual(r_dup.status_code, 401)
+
+                # Room 101 is now updated (new_pwd, cap 4) and eligible for allotment!
+                fake_ss.worksheet("Hostel 16A").rows[1] = ["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "FALSE", "Synced"]
+                sheets_sync._last_rooms_pull_ts = 0.0
+                r_allot2 = self.client.post("/api/app/allot", json={"leader_payment_id": "pay_ch_2"})
+                self.assertEqual(r_allot2.status_code, 200)
+                self.assertEqual(r_allot2.get_json()["rooms"][0]["room"], 101)
+                self.assertEqual(r_allot2.get_json()["rooms"][0]["password"], "new_pwd")
+
+                # 9. Delayed finalization from sess_1 CANNOT unfreeze newer sess_2!
+                self.assertEqual(send_wh({
+                    "tab": "Hostel 16A", "headers": HDR,
+                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "new_pwd", "TRUE", "TRUE", ""]],
+                    "connected_edit": True, "edit_session_id": "sess_2",
+                    "edited_at_ms": int(time.time() * 1000),
+                }, "ch_n6").status_code, 200)
+                r_stale = send_wh({
+                    "tab": "Hostel 16A", "headers": HDR,
+                    "rows": [["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "old_pwd", "TRUE", "FALSE", ""]],
+                    "connected_finalize": True, "edit_session_id": "sess_1",
+                    "edited_at_ms": int(time.time() * 1000),
+                }, "ch_n7")
+                self.assertEqual(r_stale.status_code, 200)
+                self.assertTrue(r_stale.get_json()["statuses"][0]["frozen"])
+                self.assertTrue(r_stale.get_json()["statuses"][0]["sync_status"].startswith("Error:"))
+
+                # 10. Non-connected hostel (Hostel 4) keeps existing Editing=TRUE/FALSE behavior
+                r_nc1 = send_wh({
+                    "tab": "Hostel 4", "headers": HDR,
+                    "rows": [["Hostel 4", "201", "Boys", "3", "3", "TRUE", "p201", "TRUE", "TRUE", ""]],
+                    "edited_at_ms": int(time.time() * 1000),
+                }, "ch_n8")
+                self.assertEqual(r_nc1.get_json()["statuses"][0]["sync_status"], "Safe to edit")
+                r_nc2 = send_wh({
+                    "tab": "Hostel 4", "headers": HDR,
+                    "rows": [["Hostel 4", "201", "Boys", "3", "2", "TRUE", "p201_b", "TRUE", "FALSE", ""]],
+                    "edited_at_ms": int(time.time() * 1000),
+                }, "ch_n9")
+                self.assertEqual(r_nc2.get_json()["statuses"][0]["sync_status"], "Synced")
+                self.assertFalse(r_nc2.get_json()["statuses"][0]["frozen"])
+        finally:
+            os.environ.pop("SHEETS_WEBHOOK_SECRET", None)
 
 
 if __name__ == "__main__":
