@@ -574,8 +574,11 @@
         document.getElementById("registrationsSummary").textContent =
           `${d.total_bookings} bookings · ${d.total_males + d.total_females} people (${d.total_males} boys, ${d.total_females} girls)`;
         const emailNotice = document.getElementById("registrationsEmailNotice");
-        emailNotice.style.display = d.email_configured ? "none" : "block";
-        if (!d.email_configured) emailNotice.textContent = "Allocation emails are not configured yet. Add SMTP settings and run the email migration before sending live notices.";
+        const missingNotices = [];
+        if (!d.email_configured) missingNotices.push("Allocation emails are not configured yet (add SMTP settings and run migrate_allocation_emails.sql).");
+        if (!d.whatsapp_configured) missingNotices.push("WhatsApp notices are not configured yet (add Meta Cloud API settings and run migrate_allocation_whatsapp.sql).");
+        emailNotice.style.display = missingNotices.length ? "block" : "none";
+        if (missingNotices.length) emailNotice.textContent = missingNotices.join(" ");
         document.getElementById("registrationsPageInfo").textContent =
           `${d.filtered} matching · Page ${d.page} of ${registrationsPages}`;
         document.getElementById("registrationsPrev").disabled = d.page <= 1;
@@ -586,20 +589,24 @@
         }
         let html = `<div class="table-scroll"><table><thead><tr>
           <th>Payment ID</th><th>Name / Team</th><th>Email</th><th>Boys</th><th>Girls</th>
-          <th>QR</th><th>Room status</th><th>Email notice</th>
+          <th>QR</th><th>Room status</th><th>Email notice</th><th>WhatsApp notice</th>
         </tr></thead><tbody>`;
         for (const r of list) {
           const roomStatus = r.merged_into
             ? `Merged into ${esc(r.merged_into)}`
             : (r.allotted ? "Allotted" : "Waiting");
+          const formatNotice = (val, configured, emptyLabel) => !r.allotted ? "—" : !configured ? "Not configured"
+            : val === "sent" ? "Sent"
+            : val === "sending" ? "Sending"
+            : val === "pending" ? "Queued"
+            : val === "recovery" ? "Enqueue recovery pending"
+            : val === "superseded" ? "Superseded"
+            : val === "failed" ? "Failed"
+            : emptyLabel;
           const emailStatus = !r.allotted ? "—" : !d.email_configured ? "Not configured"
             : r.email_notice === "sent" ? "Accepted by SMTP server"
-            : r.email_notice === "sending" ? "Sending"
-            : r.email_notice === "pending" ? "Queued"
-            : r.email_notice === "recovery" ? "Enqueue recovery pending"
-            : r.email_notice === "superseded" ? "Superseded"
-            : r.email_notice === "failed" ? "Failed"
-            : !r.email ? "No lead email" : "Not queued";
+            : formatNotice(r.email_notice, d.email_configured, !r.email ? "No lead email" : "Not queued");
+          const waStatus = formatNotice(r.whatsapp_notice, d.whatsapp_configured, !r.phone ? "No lead phone" : "Not queued");
           html += `<tr>
             <td class="mono">${esc(r.payment_id)}</td>
             <td><b>${esc(r.name)}</b><div class="muted">${esc(r.team || "")}</div></td>
@@ -608,6 +615,7 @@
             <td>${esc(r.qr_generated || "No")}</td>
             <td>${roomStatus}</td>
             <td>${esc(emailStatus)}</td>
+            <td>${esc(waStatus)}</td>
           </tr>`;
         }
         box.innerHTML = html + '</tbody></table></div>';

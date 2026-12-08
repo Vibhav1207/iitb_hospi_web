@@ -31,6 +31,7 @@ from werkzeug.security import check_password_hash
 
 from allocator import plan_gender
 import allocation_emails
+import allocation_whatsapp
 from registrations_csv import CsvImportError, HEADERS as REG_CSV_HEADERS, MAX_CSV_BYTES, parse_registration_csv, upsert_registrations
 import sheets_sync
 
@@ -613,6 +614,7 @@ def _build_booking(cur, row):
         "name": row[1],
         "team": row[2],
         "email": row[3],
+        "phone": row[7] if len(row) > 7 else None,
         "own_males": own_m,
         "own_females": own_f,
         "males": own_m + extra_m,
@@ -625,7 +627,7 @@ def _build_booking(cur, row):
 
 def find_booking(cur, pid):
     cur.execute(
-        'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females", "Merged Into" '
+        'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females", "Merged Into", "Phone" '
         'FROM Registrations WHERE "Payment ID" = %s', (pid,))
     row = cur.fetchone()
     return _build_booking(cur, row) if row else None
@@ -633,7 +635,7 @@ def find_booking(cur, pid):
 
 def find_booking_by_email(cur, email):
     cur.execute(
-        'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females", "Merged Into" '
+        'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females", "Merged Into", "Phone" '
         'FROM Registrations WHERE LOWER(BTRIM("Email")) = LOWER(%s)', (email.strip(),))
     row = cur.fetchone()
     return _build_booking(cur, row) if row else None
@@ -1088,6 +1090,7 @@ def scan():
             given = rooms_of(cur, pid)
             history_id = upsert_allotment_log(cur, booking, given)
             allocation_emails.enqueue_safely(cur, booking, given, history_id)
+            allocation_whatsapp.enqueue_safely(cur, booking, given, history_id)
             bump_allotments_version(cur)
             ident = getattr(g, "auth_identity", None) or get_auth_identity()
             live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
@@ -1613,6 +1616,7 @@ def app_allot():
             occupant_details(cur, given)
             history_id = upsert_allotment_log(cur, booking, given, note=note)
             allocation_emails.enqueue_safely(cur, booking, given, history_id)
+            allocation_whatsapp.enqueue_safely(cur, booking, given, history_id)
             bump_allotments_version(cur)
             ident = getattr(g, "auth_identity", None) or get_auth_identity()
             live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
@@ -1718,10 +1722,15 @@ def list_registrations():
         merged = {pid: parent for pid, parent in cur.fetchall()}
         allotted_roots = {merged.get(pid, pid) for pid in occupied}
         email_enabled = allocation_emails.configured()
+        whatsapp_enabled = allocation_whatsapp.configured()
         email_statuses = {}
-        if email_enabled and rows:
+        whatsapp_statuses = {}
+        if rows and (email_enabled or whatsapp_enabled):
             roots = list({merged.get(row[0], row[0]) for row in rows})
-            email_statuses = allocation_emails.statuses(cur, roots)
+            if email_enabled:
+                email_statuses = allocation_emails.statuses(cur, roots)
+            if whatsapp_enabled:
+                whatsapp_statuses = allocation_whatsapp.statuses(cur, roots)
         registrations = [{
             "payment_id": row[0], "name": row[1], "email": row[2], "team": row[3],
             "phone": row[4], "males": int(row[5]), "females": int(row[6]),
@@ -1730,12 +1739,15 @@ def list_registrations():
             "allotted": (merged.get(row[0], row[0]) in allotted_roots),
             "email_notice": email_statuses.get(merged.get(row[0], row[0]))
             if email_enabled else None,
+            "whatsapp_notice": whatsapp_statuses.get(merged.get(row[0], row[0]))
+            if whatsapp_enabled else None,
         } for row in rows]
         conn.commit()
         return jsonify(ok=True, registrations=registrations, page=page, page_size=page_size,
                        filtered=filtered, total_bookings=total_bookings,
                        total_males=int(total_males), total_females=int(total_females),
-                       email_configured=email_enabled)
+                       email_configured=email_enabled,
+                       whatsapp_configured=whatsapp_enabled)
     except Exception as exc:
         app.logger.exception("list_registrations failed")
         return jsonify(ok=False, error=f"Server error: {exc}"), 500
@@ -2763,6 +2775,7 @@ def live_display_clear_api(counter_id=None):
 
 # Outside request handling. Dedicated deployments disable the embedded poller.
 allocation_emails.start_embedded_worker()
+allocation_whatsapp.start_embedded_worker()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
