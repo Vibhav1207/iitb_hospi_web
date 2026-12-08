@@ -2383,7 +2383,7 @@ def append_new_hostels_to_fill_order(cur, hostel_types, prune_missing=True):
 
 
 def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_details=False):
-    """Upsert room rows into DB only when values actually changed; handles Editing Mode safely."""
+    """Upsert room rows into DB only when values actually changed."""
     t0 = time.perf_counter()
     hostels_in_batch = sorted({
         str(rm.get("Hostel Name", "")).strip()
@@ -2812,7 +2812,10 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
             if not h and tname.lower() not in ("rooms", "room", "all rooms"):
                 rec["Hostel Name"] = tname
         changed, skipped, statuses, errors = _upsert_room_records_diff(
-            cur, recs, edited_at_ms=edited_at_ms, return_details=True
+            cur,
+            recs,
+            edited_at_ms=edited_at_ms,
+            return_details=True,
         )
         if changed > 0:
             _invalidate_room_tabs_cache()

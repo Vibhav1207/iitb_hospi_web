@@ -2994,6 +2994,5 @@ class TestTechfestHospitality(unittest.TestCase):
             sheets_sync._invalidate_room_tabs_cache()
 
 
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)
