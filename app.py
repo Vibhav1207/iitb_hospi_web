@@ -2483,6 +2483,19 @@ def unfreeze_rooms_api():
             cur = conn.cursor()
             lock_for_allotment(cur)
             ensure_phase3_schema(cur)
+            sessions = sheets_sync._load_connected_edit_sessions(cur)
+            if room_no is not None and str(room_no).strip() != "":
+                target_keys = [f"{hostel}::{int(room_no)}"]
+            else:
+                prefix = f"{hostel}::"
+                target_keys = [k for k in sessions if k.startswith(prefix)]
+            if any(isinstance(sessions.get(k), dict) and sessions[k].get("state") == "frozen" for k in target_keys):
+                conn.rollback()
+                return jsonify(
+                    ok=False,
+                    pending_connected_sync=True,
+                    error="Cannot manually unfreeze while a connected hostel editing session is pending synchronization.",
+                ), 409
             if room_no is not None and str(room_no).strip() != "":
                 cur.execute(
                     'UPDATE Rooms SET "edit_frozen" = FALSE, "config_version" = COALESCE("config_version", 1) + 1 '
@@ -2633,12 +2646,23 @@ def webhook_sheets_edit():
                 payload.update({k: v for k, v in res.items() if k != "ok"})
                 return jsonify(payload)
 
+            connected_edit = bool(body.get("connected_edit"))
+            connected_finalize = bool(body.get("connected_finalize"))
+            edit_session_id = str(body.get("edit_session_id") or "").strip() or None
+            if (connected_edit or connected_finalize) and not edit_session_id:
+                conn.rollback()
+                timer.log(400)
+                return jsonify(ok=False, error="edit_session_id is required for connected hostel editing."), 400
+
             res = sheets_sync.apply_webhook_rows(
                 cur,
                 body.get("tab"),
                 body.get("headers") or [],
                 body.get("rows") or [],
                 edited_at_ms=body.get("edited_at_ms"),
+                connected_edit=connected_edit,
+                connected_finalize=connected_finalize,
+                edit_session_id=edit_session_id,
             )
             timer.mark("apply_rows")
             conn.commit()
