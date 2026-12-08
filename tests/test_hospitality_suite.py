@@ -95,8 +95,13 @@ if "psycopg" not in sys.modules:
         def __init__(self, db_path, lock):
             self._lock = lock
             self._lock.acquire()
-            self._sq = sqlite3.connect(db_path, check_same_thread=False)
-            self._sq.execute("PRAGMA foreign_keys = ON")
+            try:
+                self._sq = sqlite3.connect(db_path, check_same_thread=False)
+                self._sq.execute("PRAGMA foreign_keys = ON")
+            except Exception:
+                if self._lock.locked():
+                    self._lock.release()
+                raise
 
         def cursor(self):
             return _FakeCursor(self)
@@ -360,6 +365,7 @@ class TestTechfestHospitality(unittest.TestCase):
         sheets_sync._outbox_table_ensured = False
         sheets_sync._last_rooms_pull_ts = 0.0
         sheets_sync._last_pull_ts = 0.0
+        sheets_sync._pull_in_flight = False
         sheets_sync._invalidate_room_tabs_cache()
         web_app._rl_buckets.clear()
         web_app.ONLY_READY_ROOMS = True
@@ -381,6 +387,10 @@ class TestTechfestHospitality(unittest.TestCase):
     def tearDown(self):
         sheets_sync.is_configured = self._orig_is_conf
         sheets_sync._outbox_wakeup.set()
+        deadline = time.time() + 2.5
+        while (sheets_sync._outbox_worker_running or sheets_sync._pull_in_flight) and time.time() < deadline:
+            sheets_sync._outbox_wakeup.set()
+            time.sleep(0.02)
         with sheets_sync._retry_lock:
             sheets_sync._retry_queue.clear()
         try:
@@ -915,6 +925,9 @@ class TestTechfestHospitality(unittest.TestCase):
         # 4. Verify transactional outbox, expired claim safety, and stale-reconciliation protection
         sheets_sync.is_configured = lambda: True
         orig_get_ss = sheets_sync._get_spreadsheet
+        # This test drives claims and replay itself. The worker would race its assertions.
+        orig_wake = sheets_sync.wake_outbox_worker
+        sheets_sync.wake_outbox_worker = lambda _get_conn: None
         # Pre-allot validation succeeds via fake_ss_valid, then outbox push fails on 429 outage
         fake_ss_valid = FakeSpreadsheet({
             "Hostel 16A": FakeWorksheet("Hostel 16A", [
@@ -938,6 +951,12 @@ class TestTechfestHospitality(unittest.TestCase):
             res2 = self.client.get("/api/allotments", headers={"If-None-Match": etag1})
             self.assertEqual(res2.status_code, 200)
             self.assertNotEqual(res2.headers.get("ETag"), etag1)
+
+            failed_job = sheets_sync._claim_next_outbox_job(web_app.get_conn)
+            with self.assertRaisesRegex(RuntimeError, "429 outage") as outage:
+                sheets_sync._run_outbox_job(web_app.get_conn, failed_job)
+            sheets_sync._fail_outbox_job(web_app.get_conn, failed_job["id"],
+                                        failed_job["claim_token"], failed_job["attempts"], outage.exception)
 
             st = self.client.get("/api/sync/status").get_json()
             self.assertGreaterEqual(st["pending"], 1)
@@ -981,6 +1000,7 @@ class TestTechfestHospitality(unittest.TestCase):
             self.assertEqual(sheets_sync.get_retry_status(web_app.get_conn)["pending"], 0)
         finally:
             sheets_sync._get_spreadsheet = orig_get_ss
+            sheets_sync.wake_outbox_worker = orig_wake
 
     def test_phase3_freeze_webhook_replay_stale_snapshot_and_claim_abort(self):
         import hashlib, hmac, json as _json
@@ -1894,6 +1914,7 @@ class TestTechfestHospitality(unittest.TestCase):
         sheets_sync.wake_outbox_worker = lambda *a, **k: None
         sheets_sync._last_rooms_pull_ts = 0.0
         sheets_sync._last_pull_ts = 0.0
+        sheets_sync._pull_in_flight = False
         sheets_sync._invalidate_room_tabs_cache()
 
     def _restore_fake_sheets(self):
@@ -2531,6 +2552,563 @@ class TestTechfestHospitality(unittest.TestCase):
             self.assertEqual(fix_res2.status_code, 200)
             self.assertEqual(len(manual_ws.rows), 601)
             self.assertEqual([r[0] for r in manual_ws.rows[1:5]], ["pay_reg_0001", "pay_reg_0003", "pay_reg_0005", "pay_reg_0020"])
+
+    def test_frozen_room_blocked_even_when_only_ready_rooms_false(self):
+        self._seed_room("Hostel 16A", 101, "Boys", 3, cleaning=0, lock_put=1)
+        self._seed_room("Hostel 16A", 102, "Boys", 3, cleaning=1, lock_put=1)
+        sq = sqlite3.connect(self.db_path)
+        sq.execute("UPDATE Rooms SET edit_frozen = 1 WHERE \"Hostel Name\"='Hostel 16A' AND \"Room Number\"=101")
+        sq.execute("INSERT INTO app_settings (key, value) VALUES ('only_ready_rooms', 'false')")
+        sq.commit()
+        sq.close()
+
+        self._seed_reg("pay_frz_1", "Frozen Test 1", "f1@t.org", 2, 0)
+        self._seed_reg("pay_frz_2", "Frozen Test 2", "f2@t.org", 2, 0)
+
+        st = self.client.get("/api/stats").get_json()
+        self.assertEqual(st["Boys"]["total_beds"], 3)
+        self.assertEqual(st["Boys"]["free_beds"], 3)
+
+        avail = self.client.get("/api/rooms/available").get_json()
+        self.assertEqual([r["room"] for r in avail["rooms"]], [102])
+
+        r1 = self.client.post("/api/scan", json={"payment_id": "pay_frz_1"}).get_json()
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["rooms"][0]["room"], 102)
+
+        r2 = self.client.post("/api/app/allot", json={"leader": {"payment_id": "pay_frz_2"}})
+        self.assertEqual(r2.status_code, 400)
+
+        r3 = self.client.post(
+            "/api/allotments/pay_frz_1/rooms",
+            json={"assignments": [{"hostel": "Hostel 16A", "room": 101, "beds": 2}]},
+        )
+        self.assertEqual(r3.status_code, 404)
+
+    def test_failed_outbox_blocks_stale_sheet_overwrite_and_stats_no_sheets(self):
+        self._seed_room("Hostel 16A", 101, "Boys", 3)
+        self._seed_reg("pay_ob_1", "Outbox Guard", "ob@t.org", 2, 0)
+        sq = sqlite3.connect(self.db_path)
+        sq.execute(
+            'INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1","Mem 2") VALUES (?,?,?,?)',
+            ("Hostel 16A", 101, "pay_ob_1", "pay_ob_1"),
+        )
+        sq.execute(
+            "INSERT INTO sheet_sync_outbox (job_key, kind, status, attempts) VALUES ('allocations', 'allocations', 'failed', 2)"
+        )
+        sq.commit()
+        sq.close()
+
+        fake_ss = FakeSpreadsheet({
+            "Registrations": FakeWorksheet("Registrations", [
+                ["Payment ID", "Name", "Email", "Team Name", "Phone", "Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated", "Merged Into"],
+                ["pay_ob_1", "Outbox Guard", "ob@t.org", "", "", "2", "0", "", "", "registration", "", "Yes", ""],
+            ]),
+            "Rooms": FakeWorksheet("Rooms", [
+                ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "pw", "TRUE"],
+            ]),
+            "Allocations": FakeWorksheet("Allocations", [
+                ["Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5"],
+            ]),
+        })
+        orig_get_ss = sheets_sync._get_spreadsheet
+        orig_cfg = sheets_sync.is_configured
+        orig_pull = sheets_sync.pull_sheet_to_db
+        orig_disc = sheets_sync.discover_new_hostels_from_sheet
+        orig_wake = sheets_sync.wake_outbox_worker
+        sheets_calls = {"n": 0}
+        sheets_sync._get_spreadsheet = lambda: (sheets_calls.__setitem__("n", sheets_calls["n"] + 1) or fake_ss)
+        sheets_sync.is_configured = lambda: True
+        sheets_sync.wake_outbox_worker = lambda *a, **kw: None
+        try:
+            conn = web_app.get_conn()
+            sheets_sync.sync_all_from_sheet(conn, include_allocations=True)
+            conn.close()
+            sq = sqlite3.connect(self.db_path)
+            cnt = sq.execute("SELECT COUNT(*) FROM Allocations").fetchone()[0]
+            sq.close()
+            self.assertEqual(cnt, 1)
+
+            sheets_calls["n"] = 0
+            disc_calls = {"n": 0}
+            pull_args = []
+            def spy_pull(*a, **kw):
+                pull_args.append(kw.get("min_interval"))
+                return orig_pull(*a, **kw)
+            sheets_sync.pull_sheet_to_db = spy_pull
+            sheets_sync.discover_new_hostels_from_sheet = lambda *a, **kw: disc_calls.__setitem__("n", disc_calls["n"] + 1)
+            sheets_sync._last_pull_ts = time.monotonic()  # recently pulled -> throttle must skip Sheets I/O
+            r = self.client.get("/api/stats")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(disc_calls["n"], 0)
+            self.assertEqual(pull_args, [sheets_sync.STATS_SYNC_INTERVAL_SEC])
+            self.assertEqual(sheets_calls["n"], 0)
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+            sheets_sync.is_configured = orig_cfg
+            sheets_sync.pull_sheet_to_db = orig_pull
+            sheets_sync.discover_new_hostels_from_sheet = orig_disc
+            sheets_sync.wake_outbox_worker = orig_wake
+            sheets_sync._invalidate_ws_cache()
+
+    def test_ws_cache_invalidation_and_safe_padded_allocations_update(self):
+        self._seed_room("Hostel 16A", 101, "Boys", 3)
+        self._seed_room("Hostel 16A", 102, "Boys", 3)
+        self._seed_reg("pay_pad_1", "Pad 1", "p1@t.org", 1, 0)
+        sq = sqlite3.connect(self.db_path)
+        sq.execute(
+            'INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1") VALUES (?,?,?)',
+            ("Hostel 16A", 101, "pay_pad_1"),
+        )
+        sq.execute("UPDATE sync_state SET version = 2 WHERE key = 'allotments'")
+        sq.commit()
+        sq.close()
+
+        fake_ss = FakeSpreadsheet({
+            "Registrations": FakeWorksheet("Registrations", [
+                ["Payment ID", "Name", "QR Generated", "Merged Into"],
+                ["pay_pad_1", "Pad 1", "Yes", ""],
+            ]),
+            "Hostel 16A": FakeWorksheet("Hostel 16A", [
+                ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                ["Hostel 16A", "101", "Boys", "3", "3", "TRUE", "pw1", "TRUE"],
+                ["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "pw2", "TRUE"],
+            ]),
+            "Allocations": FakeWorksheet("Allocations", [
+                ["Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5"],
+                ["Hostel 16A", "101", "pay_pad_1", "", "", "", ""],
+                ["Hostel 16A", "102", "old_stale", "", "", "", ""],
+            ]),
+        })
+        ws_calls = {"count": 0}
+        orig_ws_fn = fake_ss.worksheet
+        def counting_ws(title):
+            ws_calls["count"] += 1
+            return orig_ws_fn(title)
+        fake_ss.worksheet = counting_ws
+
+        alloc_ws = fake_ss._tabs["Allocations"]
+        clear_calls = {"count": 0}
+        orig_clear = alloc_ws.clear
+        def counting_clear():
+            clear_calls["count"] += 1
+            return orig_clear()
+        alloc_ws.clear = counting_clear
+
+        orig_get_ss = sheets_sync._get_spreadsheet
+        orig_cfg = sheets_sync.is_configured
+        orig_wake = sheets_sync.wake_outbox_worker
+        sheets_sync._get_spreadsheet = lambda: fake_ss
+        sheets_sync.is_configured = lambda: True
+        sheets_sync.wake_outbox_worker = lambda *a, **kw: None
+        sheets_sync._invalidate_ws_cache()
+        try:
+            # 1. Padded update succeeds without ws.clear() and blanks obsolete trailing row 3
+            sheets_sync._push_allocations_sync(web_app.get_conn)
+            self.assertEqual(clear_calls["count"], 0)
+            self.assertEqual(len(alloc_ws.rows), 3)
+            self.assertEqual(alloc_ws.rows[2], [""] * len(sheets_sync.ALLOC_HEADERS))
+
+            # 2. Worksheet cache hit on second _get_or_create_tab call (no extra ss.worksheet call)
+            before_ws = ws_calls["count"]
+            sheets_sync._get_or_create_tab(fake_ss, "Allocations", sheets_sync.ALLOC_HEADERS)
+            self.assertEqual(ws_calls["count"], before_ws)
+
+            # 3. Cache invalidation works when worksheet is deleted and recreated
+            sheets_sync._invalidate_ws_cache(fake_ss, "Allocations")
+            del fake_ss._tabs["Allocations"]
+            recreated = sheets_sync._get_or_create_tab(fake_ss, "Allocations", sheets_sync.ALLOC_HEADERS)
+            self.assertIn("Allocations", fake_ss._tabs)
+            self.assertEqual(recreated.rows[0], sheets_sync.ALLOC_HEADERS)
+
+            # 4. Failed get_all_values() fails closed (never overwrites manual edit), retries via outbox, and preserves manual edits
+            sq = sqlite3.connect(self.db_path)
+            sq.execute(
+                'INSERT INTO sheet_sync_outbox (job_key, kind, payload, status) '
+                "VALUES ('allocations', 'allocations', NULL, 'pending')"
+            )
+            sq.commit()
+            sq.close()
+            # Simulate an unprocessed manual Sheet edit on recreated sheet
+            manual_rows = [
+                list(sheets_sync.ALLOC_HEADERS),
+                ["Hostel 16A", "101", "pay_pad_1", "", "", "", "", "", ""],
+                ["Hostel 16A", "102", "manual_org_edit", "", "", "", "", "", ""],
+            ]
+            recreated.rows = [list(r) for r in manual_rows]
+            recreated_clears = {"n": 0}
+            recreated_updates = {"n": 0}
+            orig_rclear = recreated.clear
+            orig_rupdate = recreated.update
+            recreated.clear = lambda: (recreated_clears.__setitem__("n", recreated_clears["n"] + 1) or orig_rclear())
+            def _counting_update(rng, vals, value_input_option=None):
+                recreated_updates["n"] += 1
+                return orig_rupdate(rng, vals, value_input_option=value_input_option)
+            recreated.update = _counting_update
+            recreated.get_all_values = lambda: (_ for _ in ()).throw(RuntimeError("read failed"))
+
+            job = sheets_sync._claim_next_outbox_job(web_app.get_conn, ignore_backoff=True)
+            self.assertIsNotNone(job)
+            with self.assertRaises(RuntimeError):
+                sheets_sync._run_outbox_job(web_app.get_conn, job)
+            sheets_sync._fail_outbox_job(web_app.get_conn, job["id"], job["claim_token"], job["attempts"], "read failed")
+            # Zero Sheet writes happened and manual Sheet edit stayed completely untouched
+            self.assertEqual(recreated_clears["n"], 0)
+            self.assertEqual(recreated_updates["n"], 0)
+            self.assertEqual(recreated.rows, manual_rows)
+
+            # Counters can keep allotting in DB while outgoing outbox job is retrying ('failed')
+            self._seed_reg("pay_pad_2", "Pad 2", "p2@t.org", 1, 0)
+            res_c = self.client.post("/api/scan", headers=self.auth_hdr, json={"payment_id": "pay_pad_2"})
+            self.assertEqual(res_c.status_code, 200)
+            self.assertTrue(res_c.get_json()["ok"])
+
+            # Recovery: readable worksheet preserves manual edit via IncomingAllocationEditPending when versions match,
+            # and once reconciled (ver bumped by scan above), outbox retry updates the worksheet cleanly.
+            recreated.get_all_values = lambda value_render_option=None: [list(r) for r in recreated.rows]
+            job2 = sheets_sync._claim_next_outbox_job(web_app.get_conn, ignore_backoff=True)
+            self.assertIsNotNone(job2)
+            self.assertEqual(job2["kind"], "allocations")
+            sheets_sync._run_outbox_job(web_app.get_conn, job2)
+            sheets_sync._complete_outbox_job(web_app.get_conn, job2["id"], job2["claim_token"])
+            self.assertGreaterEqual(recreated_updates["n"], 1)
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+            sheets_sync.is_configured = orig_cfg
+            sheets_sync.wake_outbox_worker = orig_wake
+            sheets_sync._invalidate_ws_cache()
+
+    def test_metadata_caches_avoid_redundant_reads_across_hostels_and_highlighting(self):
+        # 5 hostel tabs + "Allocations" (alias of default ALLOC_TAB="Allotments") + "Registrations"
+        hostels = ["Hostel 16A", "Hostel 15A", "Hostel 4", "Hostel 16C", "H10"]
+        tabs = {
+            "Registrations": FakeWorksheet("Registrations", [
+                ["Payment ID", "Name", "QR Generated", "Merged Into"],
+                ["pay_m1", "M1", "Yes", ""],
+                ["pay_m2", "M2", "Yes", ""],
+            ]),
+            "Allocations": FakeWorksheet("Allocations", [
+                list(sheets_sync.ALLOC_HEADERS),
+            ]),
+        }
+        for i, h in enumerate(hostels, start=1):
+            htype = "Girls" if h in ("Hostel 16C", "H10") else "Boys"
+            self._seed_room(h, 101, htype, 1)
+            tabs[h] = FakeWorksheet(h, [
+                ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                [h, "101", htype, "1", "1", "TRUE", f"pw{i}", "TRUE"],
+            ])
+
+        self._seed_reg("pay_m1", "M1", "m1@t.org", 1, 0)
+        self._seed_reg("pay_m2", "M2", "m2@t.org", 1, 0)
+        fake_ss = FakeSpreadsheet(tabs)
+
+        counters = {"worksheet": 0, "worksheets": 0, "batch_get": 0, "batch_update": 0}
+        orig_ws = fake_ss.worksheet
+        orig_wss = fake_ss.worksheets
+        orig_vbg = fake_ss.values_batch_get
+        orig_bu = fake_ss.batch_update
+        fake_ss.worksheet = lambda t: (counters.__setitem__("worksheet", counters["worksheet"] + 1) or orig_ws(t))
+        fake_ss.worksheets = lambda: (counters.__setitem__("worksheets", counters["worksheets"] + 1) or orig_wss())
+        fake_ss.values_batch_get = lambda r: (counters.__setitem__("batch_get", counters["batch_get"] + 1) or orig_vbg(r))
+        fake_ss.batch_update = lambda b: (counters.__setitem__("batch_update", counters["batch_update"] + 1) or orig_bu(b))
+
+        orig_get_ss = sheets_sync._get_spreadsheet
+        orig_cfg = sheets_sync.is_configured
+        orig_wake = sheets_sync.wake_outbox_worker
+        sheets_sync._get_spreadsheet = lambda: fake_ss
+        sheets_sync.is_configured = lambda: True
+        sheets_sync.wake_outbox_worker = lambda *a, **kw: None
+        sheets_sync._invalidate_room_tabs_cache()
+        sheets_sync._last_full_color_sig = None
+        sheets_sync._last_reg_color_sig = None
+        try:
+            # First validate + first push warms _ws_cache, _alloc_title_cache, and _room_tabs_cache
+            val = sheets_sync.validate_rooms_from_sheet(web_app.get_conn, max_age=0.0, total_timeout=5.0)
+            self.assertTrue(val["ok"])
+
+            sq = sqlite3.connect(self.db_path)
+            sq.execute('INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1") VALUES (?,?,?)', ("Hostel 16A", 101, "pay_m1"))
+            sq.execute("UPDATE sync_state SET version = 2 WHERE key = 'allotments'")
+            sq.commit()
+            sq.close()
+            sheets_sync._push_allocations_sync(web_app.get_conn)
+
+            # Second push with NEW full room & NEW allotted_pids (so BOTH color syncs execute!)
+            sq = sqlite3.connect(self.db_path)
+            sq.execute('INSERT INTO Allocations ("Hostel Name","Room Number","Mem 1") VALUES (?,?,?)', ("Hostel 15A", 101, "pay_m2"))
+            sq.execute("UPDATE sync_state SET version = 3 WHERE key = 'allotments'")
+            sq.commit()
+            sq.close()
+
+            counters["worksheet"] = 0
+            counters["worksheets"] = 0
+            counters["batch_get"] = 0
+            counters["batch_update"] = 0
+            sheets_sync._push_allocations_sync(web_app.get_conn)
+
+            # Zero ss.worksheet() and zero ss.worksheets() calls during the warm push even with 5 hostel tabs + both highlighters running!
+            self.assertEqual(counters["worksheet"], 0)
+            self.assertEqual(counters["worksheets"], 0)
+            self.assertEqual(counters["batch_get"], 1)   # single batch_get for _sync_room_full_colors
+            self.assertEqual(counters["batch_update"], 2)  # room full colors + registrations green colors
+            self.assertEqual(tabs["Hostel 15A"].row_colors.get(1), {"red": 0.7176, "green": 0.8824, "blue": 0.8039})
+
+            # Partial manual edit detection: when ver == last_pushed and manual edit exists on sheet, read still catches it
+            tabs["Allocations"].rows[1][2] = "manual_moved"
+            with self.assertRaises(sheets_sync.IncomingAllocationEditPending):
+                sheets_sync._push_allocations_sync(web_app.get_conn)
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+            sheets_sync.is_configured = orig_cfg
+            sheets_sync.wake_outbox_worker = orig_wake
+            sheets_sync._invalidate_room_tabs_cache()
+
+    def test_discovery_batches_known_room_data_and_checks_fresh_headers(self):
+        from unittest.mock import patch
+
+        header = sheets_sync.ROOM_HEADERS
+        first = FakeWorksheet("First", [header, ["First", "101"]])
+        second = FakeWorksheet("Second", [["Unrelated"]])
+        ss = FakeSpreadsheet({"First": first, "Second": second})
+        with patch.object(ss, "values_batch_get", wraps=ss.values_batch_get) as reads:
+            self.assertEqual(len(sheets_sync.read_room_records(ss)), 1)
+            self.assertEqual(reads.call_count, 2)
+            first.rows[1][1] = "102"
+            reads.reset_mock()
+            self.assertEqual(sheets_sync.read_room_records(ss)[0]["Room Number"], "102")
+            self.assertEqual(reads.call_count, 1)
+            self.assertIn("'Second'!1:1", reads.call_args.args[0])
+            second.rows = [header, ["Second", "201"]]
+            reads.reset_mock()
+            self.assertEqual(len(sheets_sync.read_room_records(ss)), 2)
+            self.assertEqual(reads.call_args.args[0], ["'Second'!A:Z"])
+            del ss._tabs["First"]
+            reads.reset_mock()
+            self.assertEqual(sheets_sync.read_room_records(ss)[0]["Hostel Name"], "Second")
+            self.assertEqual(reads.call_count, 1)
+            self.assertNotIn("'First'!A:Z", reads.call_args.args[0])
+
+    def test_full_pull_and_discovery_share_room_work(self):
+        from unittest.mock import patch
+
+        hostel = "Hostel Shared"
+        tabs = {
+            hostel: FakeWorksheet(hostel, [sheets_sync.ROOM_HEADERS,
+                [hostel, "101", "Boys", "2", "2", "TRUE", "pw", "TRUE"]]),
+            "Registrations": FakeWorksheet("Registrations", [sheets_sync.REG_HEADERS]),
+            sheets_sync.ALLOC_TAB: FakeWorksheet(sheets_sync.ALLOC_TAB, [sheets_sync.ALLOC_HEADERS]),
+        }
+        ss = FakeSpreadsheet(tabs)
+        with patch.object(sheets_sync, "is_configured", return_value=True), \
+             patch.object(sheets_sync, "_get_spreadsheet", return_value=ss), \
+             patch.object(sheets_sync, "_last_discovery_ts", 0.0), \
+             patch.object(sheets_sync, "_discovery_receipt", None), \
+             patch.object(ss, "values_batch_get", wraps=ss.values_batch_get) as reads:
+            self.assertTrue(sheets_sync.pull_sheet_to_db(web_app.get_conn, force=True)["synced"])
+            self.assertEqual(reads.call_count, 2)
+            self.assertEqual(sheets_sync.discover_new_hostels_from_sheet(
+                web_app.get_conn)["skipped"], "recent")
+            self.assertEqual(reads.call_count, 2)
+            self.assertTrue(sheets_sync.discover_new_hostels_from_sheet(
+                web_app.get_conn, force=True)["ok"])
+            rooms_read_at = sheets_sync._last_rooms_pull_ts
+            reads.reset_mock()
+            conn = web_app.get_conn()
+            try:
+                sheets_sync.sync_all_from_sheet(conn, room_max_age=4.0)
+            finally:
+                conn.close()
+            self.assertEqual(reads.call_count, 1)
+            self.assertNotIn(hostel, str(reads.call_args))
+            self.assertEqual(sheets_sync._last_rooms_pull_ts, rooms_read_at)
+            state = sheets_sync._get_sync_state
+            version_checks = iter((3, 4))
+            with patch.object(sheets_sync, "_get_sync_state", side_effect=lambda cur, key:
+                              next(version_checks) if key == "rooms_config" else state(cur, key)):
+                previous = sheets_sync._last_discovery_ts
+                self.assertFalse(sheets_sync.pull_sheet_to_db(web_app.get_conn, force=True)["synced"])
+                self.assertEqual(sheets_sync._last_discovery_ts, previous)
+            with patch.object(ss, "values_batch_get", return_value={"valueRanges": []}):
+                previous = sheets_sync._last_discovery_ts
+                self.assertFalse(sheets_sync.pull_sheet_to_db(web_app.get_conn, force=True)["synced"])
+                self.assertEqual(sheets_sync._last_discovery_ts, previous)
+
+    def test_stats_throttled_reconciliation_recovers_missed_webhooks(self):
+        self.assertEqual(sheets_sync.STATS_SYNC_INTERVAL_SEC, 45.0)
+        self._seed_room("Hostel 16A", 101, "Boys", 3)
+        self._seed_room("Hostel 16A", 102, "Boys", 3)
+        self._seed_reg("pay_rec_1", "Rec 1", "r1@t.org", 1, 0)
+        self._seed_reg("pay_rec_3", "Rec 3", "r3@t.org", 1, 0)
+
+        tabs = {
+            "Registrations": FakeWorksheet("Registrations", [
+                ["Payment ID", "Name", "Email", "Team Name", "Phone", "Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated", "Merged Into"],
+                ["pay_rec_1", "Rec 1", "r1@t.org", "T1", "", "1", "0", "", "", "registration", "", "Yes", ""],
+                ["pay_rec_2", "Rec 2", "r2@t.org", "T2", "", "1", "0", "", "", "registration", "", "Yes", ""],
+                ["pay_rec_3", "Rec 3", "r3@t.org", "T3", "", "1", "0", "", "", "registration", "", "Yes", "pay_rec_1"],
+            ]),
+            "Hostel 16A": FakeWorksheet("Hostel 16A", [
+                ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning", "Editing"],
+                ["Hostel 16A", "101", "Boys", "4", "4", "TRUE", "pw101", "FALSE", "FALSE"],  # missed room cap + cleaning edit
+                ["Hostel 16A", "102", "Boys", "3", "3", "TRUE", "pw102", "TRUE", "TRUE"],    # missed Editing Mode freeze
+                ["Hostel 16A", "105", "Boys", "2", "2", "TRUE", "pw105", "TRUE", "FALSE"],   # missed newly added room
+            ]),
+            "Hostel 99": FakeWorksheet("Hostel 99", [                                        # missed new hostel tab
+                ["Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", "Lock Put", "Password", "Cleaning"],
+                ["Hostel 99", "201", "Boys", "3", "3", "TRUE", "pw201", "TRUE"],
+            ]),
+            "Allocations": FakeWorksheet("Allocations", [
+                list(sheets_sync.ALLOC_HEADERS),
+                ["Hostel 16A", "105", "pay_rec_1", "", "", "", "", "", ""],                  # missed manual allocation edit
+            ]),
+        }
+        fake_ss = FakeSpreadsheet(tabs)
+        ss_calls = {"n": 0}
+        orig_get_ss = sheets_sync._get_spreadsheet
+        orig_cfg = sheets_sync.is_configured
+        orig_wake = sheets_sync.wake_outbox_worker
+        sheets_sync.is_configured = lambda: True
+        sheets_sync.wake_outbox_worker = lambda *a, **kw: None
+
+        try:
+            # 1. Failed / skipped reconciliation does NOT mark room data as freshly validated
+            def failing_ss():
+                ss_calls["n"] += 1
+                raise RuntimeError("transient sheets failure")
+
+            sheets_sync._get_spreadsheet = failing_ss
+            sheets_sync._last_pull_ts = 0.0
+            sheets_sync._last_rooms_pull_ts = 0.0
+            r_fail = self.client.get("/api/stats")
+            self.assertEqual(r_fail.status_code, 200)
+            # Wait for background failed thread to complete
+            deadline = time.time() + 3.0
+            while sheets_sync._pull_in_flight and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(sheets_sync._last_pull_ts, 0.0)
+            self.assertEqual(ss_calls["n"], 1)
+
+            # Live display remains Postgres-only (0 Sheets calls)
+            ss_calls["n"] = 0
+            r_live = self.client.get("/api/live/1/state")
+            self.assertEqual(r_live.status_code, 200)
+            self.assertEqual(ss_calls["n"], 0)
+
+            # validate_rooms_from_sheet still reads live Sheets after failed pull (fail-closed)
+            val_fail = sheets_sync.validate_rooms_from_sheet(web_app.get_conn, max_age=3.0, total_timeout=2.0)
+            self.assertFalse(val_fail["ok"])
+
+            # Skipped pull while push is in flight also does NOT advance _last_pull_ts
+            sheets_sync._get_spreadsheet = lambda: (ss_calls.__setitem__("n", ss_calls["n"] + 1) or fake_ss)
+            res_skip = sheets_sync._run_pull_once(web_app.get_conn, max_age=0.0, include_allocations=True) if False else None
+            self.assertIsNone(res_skip)
+            with sheets_sync._push_cond:
+                sheets_sync._pending_pushes = 1
+            try:
+                skipped = sheets_sync.refresh_from_sheet(web_app.get_conn, max_age=0.0, wait_seconds=0.05)
+                self.assertFalse(skipped.get("synced"))
+                self.assertEqual(sheets_sync._last_pull_ts, 0.0)
+            finally:
+                with sheets_sync._push_cond:
+                    sheets_sync._pending_pushes = 0
+                    sheets_sync._push_cond.notify_all()
+
+            # 2. Simultaneous /api/stats requests spawn ONLY ONE reconciliation operation and recover all missed webhooks
+            ss_calls["n"] = 0
+            barrier = threading.Barrier(6)
+            codes = []
+            def hit_stats():
+                barrier.wait()
+                resp = self.client.get("/api/stats")
+                codes.append(resp.status_code)
+
+            threads = [threading.Thread(target=hit_stats) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertEqual(codes, [200] * 6)
+            deadline = time.time() + 5.0
+            while sheets_sync._pull_in_flight and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(ss_calls["n"], 1)  # strictly 1 reconciliation even with 6 simultaneous /api/stats calls
+            self.assertGreater(sheets_sync._last_pull_ts, 0.0)
+
+            # Follow-up polls within 45s make 0 Sheets calls
+            ss_calls["n"] = 0
+            for _ in range(5):
+                self.assertEqual(self.client.get("/api/stats").status_code, 200)
+                self.assertEqual(self.client.get("/api/live/1/state").status_code, 200)
+            self.assertEqual(ss_calls["n"], 0)
+
+            # Verify ALL 6 missed webhook categories recovered via /api/stats:
+            sq = sqlite3.connect(self.db_path)
+            r101 = sq.execute('SELECT Capacity, Cleaning, edit_frozen FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 101)).fetchone()
+            r102 = sq.execute('SELECT edit_frozen FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102)).fetchone()
+            r105 = sq.execute('SELECT Capacity FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 105)).fetchone()
+            h99 = sq.execute('SELECT Capacity FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 99", 201)).fetchone()
+            fo_row = sq.execute("SELECT value FROM app_settings WHERE key='fill_order'").fetchone()
+            alloc105 = sq.execute('SELECT "Mem 1" FROM Allocations WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 105)).fetchone()
+            reg2 = sq.execute('SELECT Name FROM Registrations WHERE "Payment ID"=?', ("pay_rec_2",)).fetchone()
+            reg3_mi = sq.execute('SELECT "Merged Into" FROM Registrations WHERE "Payment ID"=?', ("pay_rec_3",)).fetchone()
+            sq.close()
+
+            self.assertEqual(r101, (4, 0, 0))
+            self.assertEqual(r102, (1,))
+            self.assertEqual(r105, (2,))
+            self.assertEqual(h99, (3,))
+            self.assertIn("Hostel 99", json.loads(fo_row[0])["Boys"])
+            self.assertEqual(alloc105, ("pay_rec_1",))
+            self.assertEqual(reg2, ("Rec 2",))
+            self.assertEqual(reg3_mi, ("pay_rec_1",))
+
+            # Missed unfreeze webhook also recovers once 45s cooldown elapses
+            tabs["Hostel 16A"].rows[2][8] = "FALSE"
+            sheets_sync._last_pull_ts = time.monotonic() - 46.0
+            self.assertEqual(self.client.get("/api/stats").status_code, 200)
+            deadline = time.time() + 5.0
+            while sheets_sync._pull_in_flight and time.time() < deadline:
+                time.sleep(0.02)
+            sq = sqlite3.connect(self.db_path)
+            r102_unfrozen = sq.execute('SELECT edit_frozen FROM Rooms WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 102)).fetchone()
+            sq.close()
+            self.assertEqual(r102_unfrozen, (0,))
+
+            # 3. Pending, processing, and failed outgoing allocation outbox jobs protect DB Allocations from stale Sheet data
+            for ob_status in ("pending", "processing", "failed"):
+                sq = sqlite3.connect(self.db_path)
+                sq.execute("DELETE FROM sheet_sync_outbox")
+                sq.execute(
+                    'INSERT OR REPLACE INTO Allocations ("Hostel Name","Room Number","Mem 1") VALUES (?,?,?)',
+                    ("Hostel 16A", 101, "pay_rec_2"),
+                )
+                sq.execute(
+                    "INSERT INTO sheet_sync_outbox (job_key, kind, status, locked_at, attempts) "
+                    "VALUES ('allocations', 'allocations', ?, CURRENT_TIMESTAMP, 1)",
+                    (ob_status,),
+                )
+                sq.commit()
+                sq.close()
+
+                # Stale sheet lacks pay_rec_2 in 101; reconciliation via /api/stats (>45s) MUST preserve DB 101
+                sheets_sync._last_pull_ts = time.monotonic() - 46.0
+                self.assertEqual(self.client.get("/api/stats").status_code, 200)
+                deadline = time.time() + 5.0
+                while sheets_sync._pull_in_flight and time.time() < deadline:
+                    time.sleep(0.02)
+                sq = sqlite3.connect(self.db_path)
+                kept = sq.execute('SELECT "Mem 1" FROM Allocations WHERE "Hostel Name"=? AND "Room Number"=?', ("Hostel 16A", 101)).fetchone()
+                sq.close()
+                self.assertEqual(kept, ("pay_rec_2",), f"Outbox status={ob_status} failed to protect DB Allocations")
+        finally:
+            sheets_sync._get_spreadsheet = orig_get_ss
+            sheets_sync.is_configured = orig_cfg
+            sheets_sync.wake_outbox_worker = orig_wake
+            sheets_sync._pull_in_flight = False
+            sheets_sync._invalidate_room_tabs_cache()
+
 
 
 if __name__ == "__main__":

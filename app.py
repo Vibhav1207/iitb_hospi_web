@@ -711,13 +711,12 @@ def load_rooms(cur, gender):
         'r."Cleaning", r."Lock Put", r."Bed" '
         'FROM Rooms r LEFT JOIN Allocations a '
         'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
-        'WHERE r."Hostel Type" = %s'
+        'WHERE r."Hostel Type" = %s AND COALESCE(r."edit_frozen", FALSE) = FALSE'
     )
     if only_ready:
         sql += (
             ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
-            'AND COALESCE(r."Bed", r."Capacity") > 0 '
-            'AND COALESCE(r."edit_frozen", FALSE) = FALSE'
+            'AND COALESCE(r."Bed", r."Capacity") > 0'
         )
     cur.execute(sql, (gender,))
     rooms = []
@@ -1127,8 +1126,7 @@ def scan():
 
 @app.get("/api/stats")
 def stats():
-    sheets_sync.pull_sheet_to_db(get_conn)
-    sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
+    sheets_sync.pull_sheet_to_db(get_conn, force=False, min_interval=sheets_sync.STATS_SYNC_INTERVAL_SEC)
     sheets_sync.load_persisted_retries(get_conn)
     if sheets_sync.is_configured():
         sheets_sync.wake_outbox_worker(get_conn)
@@ -1144,8 +1142,7 @@ def stats():
             pass
         where_ready = (
             ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
-            'AND COALESCE(r."Bed", r."Capacity") > 0 '
-            'AND COALESCE(r."edit_frozen", FALSE) = FALSE'
+            'AND COALESCE(r."Bed", r."Capacity") > 0'
             if only_ready else ""
         )
         cap_expr = (
@@ -1172,7 +1169,8 @@ def stats():
             f'FROM (SELECT r."Hostel Type" AS htype, ({cap_expr}) AS eff_cap, ({used_expr}) AS used_cnt, ({prio_expr}) AS prio '
             f'FROM Rooms r LEFT JOIN Allocations a '
             f'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
-            f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\'){where_ready}) sub '
+            f'WHERE r."Hostel Type" IN (\'Boys\', \'Girls\') '
+            f'AND COALESCE(r."edit_frozen", FALSE) = FALSE{where_ready}) sub '
             f'GROUP BY htype'
         )
         out = {
@@ -1290,7 +1288,7 @@ def app_login():
     conn = None
     try:
         sheets_sync.pull_sheet_to_db(get_conn)
-        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
+        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False)
         conn = get_conn()
         cur = conn.cursor()
         booking = find_booking_by_email(cur, email)
@@ -1329,7 +1327,7 @@ def app_status(raw_pid):
     conn = None
     try:
         sheets_sync.pull_sheet_to_db(get_conn)
-        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
+        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False)
         conn = get_conn()
         cur = conn.cursor()
         booking = find_booking(cur, pid)
@@ -1949,7 +1947,7 @@ def list_allotments():
 def hostels_summary():
     """Return per-hostel room and bed availability grouped by Boys and Girls in fill order."""
     sheets_sync.load_persisted_retries(get_conn)
-    sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
+    sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False)
     conn = None
     try:
         conn = get_conn()
@@ -2048,7 +2046,7 @@ def list_available_rooms():
     conn = None
     try:
         sheets_sync.pull_sheet_to_db(get_conn)
-        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
+        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False)
         conn = get_conn()
         cur = conn.cursor()
         with_occupants = str(request.args.get("with_occupants", "1")).strip() != "0"
@@ -2253,7 +2251,7 @@ def get_fill_order_api():
     conn = None
     try:
         sheets_sync.pull_sheet_to_db(get_conn)
-        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0)
+        sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False)
         conn = get_conn()
         cur = conn.cursor()
         settings = get_app_settings(cur)
