@@ -548,7 +548,7 @@ th {
 td {
   padding: 12px;
   border-bottom: 1px solid var(--border-subtle);
-  vertical-align: middle;
+  vertical-align: top;
   color: var(--text-primary);
 }
 

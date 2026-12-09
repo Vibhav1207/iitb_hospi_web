@@ -1,15 +1,19 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Techfest IIT Bombay · Hospitality Portal</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Rajdhani:wght@600;700&display=swap" rel="stylesheet" />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Rajdhani:wght@600;700&display=swap"
+    rel="stylesheet" />
   <link rel="stylesheet" href="/static/techfest.css" />
   <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 </head>
+
 <body>
   <!-- Decorative futuristic architectural background -->
   <div class="tf-bg-art" aria-hidden="true">
@@ -22,11 +26,13 @@
     <svg class="tf-bg-left" viewBox="0 0 320 420" fill="none">
       <path d="M20 420V210L65 180V115L95 75L125 115V180L165 205V420" stroke="#719BFF" stroke-width="1.3" />
       <path d="M165 420V260L245 235V420" stroke="#9B5DE5" stroke-width="1.2" />
-      <path d="M95 75V30M82 95H108M50 230H145M50 265H145M50 300H145M185 280H225M185 315H225" stroke="#719BFF" stroke-width="1" opacity="0.7" />
+      <path d="M95 75V30M82 95H108M50 230H145M50 265H145M50 300H145M185 280H225M185 315H225" stroke="#719BFF"
+        stroke-width="1" opacity="0.7" />
     </svg>
     <svg class="tf-bg-right" viewBox="0 0 340 420" fill="none">
       <path d="M60 420V235L210 190L320 225V420" stroke="#719BFF" stroke-width="1.3" />
-      <path d="M105 265H185M105 295H185M105 325H185M220 250H295M220 280H295M220 310H295" stroke="#9B5DE5" stroke-width="1" opacity="0.75" />
+      <path d="M105 265H185M105 295H185M105 325H185M220 250H295M220 280H295M220 310H295" stroke="#9B5DE5"
+        stroke-width="1" opacity="0.75" />
       <path d="M20 420V310L60 295" stroke="#9B5DE5" stroke-width="1.2" />
     </svg>
   </div>
@@ -44,14 +50,19 @@
         <div class="tf-header-right">
           <span class="tf-btn secondary sm" id="counterIdentityPill">
             {% if session.get('counter_id') in (1, 2, 3) %}
-              Counter {{ "%02d"|format(session.get('counter_id')) }}
+            Counter {{ "%02d"|format(session.get('counter_id')) }}
             {% else %}
-              Admin
+            Admin
             {% endif %}
           </span>
           <div id="stats" class="tf-bed-stats">Loading beds…</div>
           <a href="/desk/logout" class="tf-btn secondary sm">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
             <span>Logout</span>
           </a>
         </div>
@@ -64,12 +75,18 @@
 
     <nav class="tf-nav-wrap" aria-label="Hospitality Desk Sections">
       <div class="tf-nav" role="tablist">
-        <button class="tf-tab active" id="tabLogsBtn" role="tab" aria-selected="true" onclick="switchTab('logs')">Allotted Rooms / Logs</button>
-        <button class="tf-tab" id="tabRegistrationsBtn" role="tab" aria-selected="false" onclick="switchTab('registrations')">Registrations</button>
-        <button class="tf-tab" id="tabHostelsBtn" role="tab" aria-selected="false" onclick="switchTab('hostels')">Hostel Rooms Left</button>
-        <button class="tf-tab" id="tabSheetBtn" role="tab" aria-selected="false" onclick="switchTab('sheet')">Live Google Sheet</button>
-        <button class="tf-tab" id="tabScanBtn" role="tab" aria-selected="false" onclick="switchTab('scan')">Desk Scanner</button>
-        <button class="tf-tab" id="tabSettingsBtn" role="tab" aria-selected="false" onclick="switchTab('settings')">Fill Order &amp; Rooms</button>
+        <button class="tf-tab active" id="tabLogsBtn" role="tab" aria-selected="true"
+          onclick="switchTab('logs')">Allotted Rooms / Logs</button>
+        <button class="tf-tab" id="tabRegistrationsBtn" role="tab" aria-selected="false"
+          onclick="switchTab('registrations')">Registrations</button>
+        <button class="tf-tab" id="tabHostelsBtn" role="tab" aria-selected="false" onclick="switchTab('hostels')">Hostel
+          Rooms Left</button>
+        <button class="tf-tab" id="tabSheetBtn" role="tab" aria-selected="false" onclick="switchTab('sheet')">Live
+          Google Sheet</button>
+        <button class="tf-tab" id="tabScanBtn" role="tab" aria-selected="false" onclick="switchTab('scan')">Desk
+          Scanner</button>
+        <button class="tf-tab" id="tabSettingsBtn" role="tab" aria-selected="false" onclick="switchTab('settings')">Fill
+          Order &amp; Rooms</button>
       </div>
     </nav>
 
@@ -85,11 +102,20 @@
           <div id="logsView">
             <div class="row search-row" style="margin-bottom:14px">
               <div class="search-box">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                <input id="logSearch" aria-label="Search allotted groups" placeholder="Search by group name, leader, email, Payment ID, or room..." oninput="renderLogs()" />
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                  aria-hidden="true">
+                  <circle cx="11" cy="11" r="8" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>
+                <input id="logSearch" aria-label="Search allotted groups"
+                  placeholder="Search by group name, leader, email, Payment ID, or room..." oninput="renderLogs()" />
               </div>
               <button class="secondary" type="button" onclick="loadAllotments()">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                  aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+                  <path d="M21 3v5h-5" />
+                </svg>
                 <span>Refresh</span>
               </button>
             </div>
@@ -105,7 +131,8 @@
               </div>
               <div style="display:flex;gap:8px;align-items:center">
                 {% if is_admin %}
-                <button id="fixManualBtn" class="secondary sm" type="button" onclick="runFixManual()" title="Sync allotment highlights and prepare sorted Manual emergency sheet">Fix</button>
+                <button id="fixManualBtn" class="secondary sm" type="button" onclick="runFixManual()"
+                  title="Sync allotment highlights and prepare sorted Manual emergency sheet">Fix</button>
                 {% endif %}
                 <button class="secondary sm" type="button" onclick="loadRegistrations()">Refresh</button>
               </div>
@@ -113,26 +140,37 @@
             {% if is_admin %}
             <div class="tf-subpanel">
               <h3 class="tf-subhead" style="margin-top:0">Upload registrations CSV</h3>
-              <p class="muted" style="margin-top:0">Adds or updates bookings by Payment ID. Bookings absent from the file stay in the database. QR and merge state are kept.</p>
-              <form id="registrationsUploadForm" class="row" enctype="multipart/form-data" style="flex-wrap:wrap" onsubmit="uploadRegistrations(event)">
-                <input id="registrationsCsvFile" type="file" name="file" accept=".csv,text/csv" required aria-label="Registrations CSV file" />
+              <p class="muted" style="margin-top:0">Adds or updates bookings by Payment ID. Bookings absent from the
+                file stay in the database. QR and merge state are kept.</p>
+              <form id="registrationsUploadForm" class="row" enctype="multipart/form-data" style="flex-wrap:wrap"
+                onsubmit="uploadRegistrations(event)">
+                <input id="registrationsCsvFile" type="file" name="file" accept=".csv,text/csv" required
+                  aria-label="Registrations CSV file" />
                 <button id="registrationsUploadBtn" type="submit">Upload CSV</button>
                 <a class="tf-btn secondary sm" href="/api/registrations/template.csv">Download CSV template</a>
               </form>
-              <div id="registrationsUploadMsg" role="status" aria-live="polite" style="display:none;margin-top:10px"></div>
+              <div id="registrationsUploadMsg" role="status" aria-live="polite" style="display:none;margin-top:10px">
+              </div>
             </div>
             {% endif %}
             <div id="registrationsSummary" class="muted" style="margin:14px 0">Loading registrations…</div>
             <div id="registrationsEmailNotice" class="banner warn" style="display:none;margin-bottom:12px"></div>
             <div class="search-box" style="margin-bottom:12px">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-              <input id="registrationsSearch" aria-label="Search registrations" placeholder="Search Payment ID, name, email, or team..." oninput="searchRegistrations()" />
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <input id="registrationsSearch" aria-label="Search registrations"
+                placeholder="Search Payment ID, name, email, or team..." oninput="searchRegistrations()" />
             </div>
             <div id="registrationsBody" class="muted">Loading registrations…</div>
             <div class="row" style="justify-content:space-between;margin-top:12px">
-              <button class="secondary sm" id="registrationsPrev" type="button" onclick="changeRegistrationsPage(-1)">Previous</button>
+              <button class="secondary sm" id="registrationsPrev" type="button"
+                onclick="changeRegistrationsPage(-1)">Previous</button>
               <span id="registrationsPageInfo" class="muted"></span>
-              <button class="secondary sm" id="registrationsNext" type="button" onclick="changeRegistrationsPage(1)">Next</button>
+              <button class="secondary sm" id="registrationsNext" type="button"
+                onclick="changeRegistrationsPage(1)">Next</button>
             </div>
           </div>
 
@@ -159,7 +197,8 @@
                 <button class="secondary sm" type="button" onclick="syncSheet('pull')">Pull Sheet → DB</button>
                 <button class="secondary sm" type="button" onclick="syncSheet('push')">Push DB → Sheet</button>
                 <button class="danger sm" type="button" onclick="resetAllotments()">Reset All (0)</button>
-                <a id="openSheetLink" href="#" target="_blank" rel="noopener" class="tf-btn sm" style="display:none">Open in Google Sheets ↗</a>
+                <a id="openSheetLink" href="#" target="_blank" rel="noopener" class="tf-btn sm"
+                  style="display:none">Open in Google Sheets ↗</a>
               </div>
             </div>
             <div id="sheetSyncMsg" class="muted" style="margin-bottom:10px"></div>
@@ -182,7 +221,8 @@
                 <span class="scanner-corner br" aria-hidden="true"></span>
                 <div id="reader"></div>
               </div>
-              <p class="muted" style="text-align:center;margin-bottom:10px">Point camera at QR, or type / USB-scan Payment ID:</p>
+              <p class="muted" style="text-align:center;margin-bottom:10px">Point camera at QR, or type / USB-scan
+                Payment ID:</p>
               <div class="row" style="max-width:520px;margin:0 auto">
                 <input id="pid" placeholder="pay_live_0001" autocomplete="off" />
                 <button type="button" onclick="submitId(document.getElementById('pid').value)">Allot</button>
@@ -190,7 +230,8 @@
             </div>
             <div class="tf-subpanel" id="resultCard" style="display:none">
               <div id="result"></div>
-              <button type="button" style="margin-top:14px;width:100%;font-size:15px;padding:12px" onclick="next()">Next Allotment</button>
+              <button type="button" style="margin-top:14px;width:100%;font-size:15px;padding:12px" onclick="next()">Next
+                Allotment</button>
             </div>
           </div>
 
@@ -200,7 +241,8 @@
               <div class="tf-section-head">
                 <div>
                   <h2 class="tf-heading">Hostel Fill Order</h2>
-                  <div class="muted">Cleaned rooms (<code>Cleaning = Yes</code>) are filled first within each hostel.</div>
+                  <div class="muted">Cleaned rooms (<code>Cleaning = Yes</code>) are filled first within each hostel.
+                  </div>
                 </div>
                 <button type="button" onclick="saveFillOrder()">Save Fill Order</button>
               </div>
@@ -214,7 +256,8 @@
                   <h3 class="tf-subhead" style="margin-top:0">Boys Fill Order</h3>
                   <div id="boysOrderList"></div>
                   <div class="row" style="margin-top:8px;flex-wrap:wrap">
-                    <select id="boysHostelSelect" onchange="if(this.value){document.getElementById('boysAddInput').value=this.value;}">
+                    <select id="boysHostelSelect"
+                      onchange="if(this.value){document.getElementById('boysAddInput').value=this.value;}">
                       <option value="">-- Select Boys Hostel --</option>
                     </select>
                     <input id="boysAddInput" placeholder="Or type hostel name" />
@@ -225,7 +268,8 @@
                   <h3 class="tf-subhead" style="margin-top:0">Girls Fill Order</h3>
                   <div id="girlsOrderList"></div>
                   <div class="row" style="margin-top:8px;flex-wrap:wrap">
-                    <select id="girlsHostelSelect" onchange="if(this.value){document.getElementById('girlsAddInput').value=this.value;}">
+                    <select id="girlsHostelSelect"
+                      onchange="if(this.value){document.getElementById('girlsAddInput').value=this.value;}">
                       <option value="">-- Select Girls Hostel --</option>
                     </select>
                     <input id="girlsAddInput" placeholder="Or type hostel name" />
@@ -244,8 +288,13 @@
                 <button class="secondary sm" type="button" onclick="loadRoomsDirectory()">Refresh Rooms</button>
               </div>
               <div class="search-box" style="margin-bottom:12px">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                <input id="roomDirSearch" placeholder="Filter by hostel, room number, Boys/Girls, or password..." oninput="renderRoomsDirectory()" />
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                  aria-hidden="true">
+                  <circle cx="11" cy="11" r="8" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>
+                <input id="roomDirSearch" placeholder="Filter by hostel, room number, Boys/Girls, or password..."
+                  oninput="renderRoomsDirectory()" />
               </div>
               <div id="roomsDirBody" class="muted">Loading rooms…</div>
             </div>
@@ -280,7 +329,8 @@
           <select id="editRoomSelect" aria-label="Select Room" onchange="syncEditDefaultBeds()"></select>
         </div>
         <div class="row" style="flex-wrap:wrap">
-          <input id="editRoomBeds" type="number" min="1" max="5" value="1" aria-label="Beds count" style="max-width:85px" />
+          <input id="editRoomBeds" type="number" min="1" max="5" value="1" aria-label="Beds count"
+            style="max-width:85px" />
           <button class="secondary sm" type="button" onclick="addRoomAssignment()">+ Add Room</button>
           <button class="secondary sm" type="button" onclick="replaceWithSelectedRoom()">Move Here (Replace)</button>
         </div>
@@ -317,7 +367,7 @@
     function startScanner() {
       scanner = new Html5Qrcode("reader");
       scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: 240 },
-        text => submitId(text), () => {}
+        text => submitId(text), () => { }
       ).catch(() => {
         document.getElementById("reader").innerHTML =
           '<p class="muted" style="text-align:center;padding:18px">Camera not available here – use the Payment ID box below.</p>';
@@ -328,7 +378,7 @@
       id = (id || "").trim();
       if (!id || busy) return;
       busy = true;
-      try { if (scanner && scanner.isScanning) await scanner.pause(true); } catch (e) {}
+      try { if (scanner && scanner.isScanning) await scanner.pause(true); } catch (e) { }
       let data;
       try {
         data = await fetchJson("/api/scan", {
@@ -427,7 +477,7 @@
       document.getElementById("resultCard").style.display = "none";
       document.getElementById("pid").value = "";
       busy = false;
-      try { if (scanner) scanner.resume(); } catch (e) {}
+      try { if (scanner) scanner.resume(); } catch (e) { }
       document.getElementById("pid").focus();
     }
 
@@ -442,7 +492,7 @@
         document.getElementById("stats").innerHTML =
           `<div>Free beds – <span class="boys-val">Boys: ${s.Boys.free_beds}/${s.Boys.total_beds}</span>${bFallback}</div>` +
           `<div><span class="girls-val">Girls: ${s.Girls.free_beds}/${s.Girls.total_beds}</span>${gFallback}</div>`;
-      } catch (e) {}
+      } catch (e) { }
     }
 
     let allotmentsEtag = "";
@@ -477,7 +527,7 @@
               renderLogs();
             }
           })
-          .catch(() => {});
+          .catch(() => { });
       }
       if (document.getElementById("hostelsView").style.display !== "none") {
         loadHostelsSummary(true);
@@ -597,15 +647,15 @@
             : (r.allotted ? "Allotted" : "Waiting");
           const formatNotice = (val, configured, emptyLabel) => !r.allotted ? "—" : !configured ? "Not configured"
             : val === "sent" ? "Sent"
-            : val === "sending" ? "Sending"
-            : val === "pending" ? "Queued"
-            : val === "recovery" ? "Enqueue recovery pending"
-            : val === "superseded" ? "Superseded"
-            : val === "failed" ? "Failed"
-            : emptyLabel;
+              : val === "sending" ? "Sending"
+                : val === "pending" ? "Queued"
+                  : val === "recovery" ? "Enqueue recovery pending"
+                    : val === "superseded" ? "Superseded"
+                      : val === "failed" ? "Failed"
+                        : emptyLabel;
           const emailStatus = !r.allotted ? "—" : !d.email_configured ? "Not configured"
             : r.email_notice === "sent" ? "Accepted by SMTP server"
-            : formatNotice(r.email_notice, d.email_configured, !r.email ? "No lead email" : "Not queued");
+              : formatNotice(r.email_notice, d.email_configured, !r.email ? "No lead email" : "Not queued");
           const waStatus = formatNotice(r.whatsapp_notice, d.whatsapp_configured, !r.phone ? "No lead phone" : "Not queued");
           html += `<tr>
             <td class="mono">${esc(r.payment_id)}</td>
@@ -669,9 +719,9 @@
       }
       if (tab === "scan") {
         if (!scanner) startScanner();
-        else { try { scanner.resume(); } catch (e) {} }
+        else { try { scanner.resume(); } catch (e) { } }
       } else {
-        try { if (scanner && scanner.isScanning) scanner.pause(true); } catch (e) {}
+        try { if (scanner && scanner.isScanning) scanner.pause(true); } catch (e) { }
         if (tab === "logs") loadAllotments();
         if (tab === "registrations") loadRegistrations();
         if (tab === "hostels") loadHostelsSummary();
@@ -807,8 +857,8 @@
         const mergedList = a.merged_members || [];
         const mergedText = mergedList.length
           ? (mergedList.length > 4
-              ? `<details class="muted" style="margin-top:2px"><summary style="cursor:pointer">+ ${mergedList.length} merged members</summary><div style="margin-top:4px">${mergedList.map(m => esc(m.name)).join(", ")}</div></details>`
-              : `<div class="muted">+ ${mergedList.length} merged: ${mergedList.map(m => esc(m.name)).join(", ")}</div>`)
+            ? `<details class="muted" style="margin-top:2px"><summary style="cursor:pointer">+ ${mergedList.length} merged members</summary><div style="margin-top:4px">${mergedList.map(m => esc(m.name)).join(", ")}</div></details>`
+            : `<div class="muted">+ ${mergedList.length} merged: ${mergedList.map(m => esc(m.name)).join(", ")}</div>`)
           : "";
         const tp = formatTimeParts(a.updated_at || a.allotted_at);
 
@@ -1071,7 +1121,7 @@
         document.getElementById("onlyReadyChk").checked = !!d.only_ready_rooms;
         knownHostelsState = d.known_hostels || { Boys: [], Girls: [] };
         renderFillOrder();
-      } catch (e) {}
+      } catch (e) { }
     }
 
     function renderFillOrder() {
@@ -1253,4 +1303,5 @@
     loadStats();
   </script>
 </body>
+
 </html>
