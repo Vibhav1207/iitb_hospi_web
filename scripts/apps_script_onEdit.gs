@@ -15,6 +15,7 @@
 
 function onSheetEdit(e) {
   if (!e || !e.range) return;
+  if (typeof drRecordEdit === "function" && drRecordEdit(e)) return;
 
   var tStart = Date.now();
   var sheet = e.range.getSheet();

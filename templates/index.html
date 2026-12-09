@@ -15,6 +15,22 @@
 </head>
 
 <body>
+  {% if dr_enabled %}
+  <aside id="drWarning" role="status" hidden></aside>
+  {% if is_admin %}
+  <details class="tf-subpanel" id="drPanel">
+    <summary>Disaster Recovery</summary>
+    <pre id="drStatus" aria-live="polite"></pre>
+    <button type="button" data-dr="database_only">Use verified database inventory</button>
+    <button type="button" data-dr="manual">Prepare manual Sheets handoff</button>
+    <button type="button" data-dr="pause">Pause allotments</button>
+    <button type="button" data-dr="retry">Retry verification</button>
+    <div id="drConflicts"></div>
+  </details>
+  {% endif %}
+  <script defer src="{{ url_for('static', filename='disaster_recovery.js') }}"></script>
+  {% endif %}
+
   <!-- Decorative futuristic architectural background -->
   <div class="tf-bg-art" aria-hidden="true">
     <svg class="tf-bg-lines" viewBox="0 0 1440 900" preserveAspectRatio="none">
@@ -496,6 +512,12 @@
         const res = await fetch("/api/stats");
         if (!res.ok) return;
         const s = await res.json();
+        if (s.recovery) {
+          const banner = document.getElementById("drWarning");
+          banner.hidden = s.recovery.mode === "NORMAL";
+          banner.textContent = s.recovery.mode + " · " + s.recovery.reason +
+            ". Keep room configurations unchanged until synchronization resumes.";
+        }
         if (!s.Boys || !s.Girls) return;
         const bFallback = s.Boys.priority_2_free_beds ? ` <span class="muted">(N:${s.Boys.priority_1_free_beds} F:${s.Boys.priority_2_free_beds})</span>` : "";
         const gFallback = s.Girls.priority_2_free_beds ? ` <span class="muted">(N:${s.Girls.priority_1_free_beds} F:${s.Girls.priority_2_free_beds})</span>` : "";

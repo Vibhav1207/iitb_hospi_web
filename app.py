@@ -34,6 +34,8 @@ import allocation_emails
 import allocation_whatsapp
 from registrations_csv import CsvImportError, HEADERS as REG_CSV_HEADERS, MAX_CSV_BYTES, parse_registration_csv, upsert_registrations
 import sheets_sync
+import disaster_recovery as dr
+import recovery_worker
 
 # ------------------------------------------------------------------ CONFIG
 # PostgreSQL connection string (set automatically by Render via DATABASE_URL).
@@ -377,7 +379,11 @@ def run_endpoint_tx(fn, log_label, max_attempts=3):
     """Execute transactional endpoint with bounded deadlock retry and retryable HTTP 503 on exhaustion."""
     try:
         return run_with_deadlock_retry(fn, max_attempts=max_attempts)
+    except dr.Paused as exc:
+        return jsonify(ok=False, retryable=True, error=str(exc)), 503
     except Exception as exc:
+        if getattr(exc, "sqlstate", None) == "55000" or isinstance(exc, getattr(psycopg, "OperationalError", ConnectionError)):
+            return jsonify(ok=False, retryable=True, error="Outcome unconfirmed. Look up the leader before retrying."), 503
         if _is_deadlock_error(exc):
             app.logger.error("%s exhausted deadlock retries: %s", log_label, exc)
             return jsonify(
@@ -393,7 +399,8 @@ class _RequestTimer:
     """Lightweight stage timer attached to Flask `g` for structured latency logs."""
     def __init__(self, route):
         self.route = route
-        self.req_id = (request.headers.get("X-Request-ID") or "").strip() or secrets.token_hex(4)
+        self.req_id = (request.headers.get("X-Request-ID") or "").strip() or secrets.token_hex(16)
+        g.dr_request_id = self.req_id
         self.t0 = time.perf_counter()
         self.last = self.t0
         self.stages = {}
@@ -447,6 +454,8 @@ def lock_for_allotment(cur):
     """Only one desk/request can allot or merge at a time, so two desks never
     get the same bed. The advisory lock is released automatically on commit/rollback."""
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+    if dr.enabled():
+        dr.authorize(cur, getattr(g, "dr_generation", None), inbound=request.endpoint == "webhook_sheets_edit")
 
 
 _logs_table_ensured = False
@@ -800,7 +809,7 @@ def public_home():
 
 @app.route("/desk")
 def index():
-    return render_template("index.html", is_admin=get_auth_identity()["role"] == "admin")
+    return render_template("index.html", is_admin=get_auth_identity()["role"] == "admin", dr_enabled=dr.enabled())
 
 
 def _build_live_display_payload(booking, given):
@@ -885,9 +894,38 @@ def _apply_allocation_transfer_tx(cur, snapshot, edited_at_ms, timer=None):
     the Google Sheets request). Every occupancy, log, history and display update
     below commits atomically with the allocation rows.
     """
+    original = snapshot.get("records") or []
+    if dr.enabled() and dr.state(cur)["mode"] == "NORMAL":
+        current = _dr_db_image(cur)
+        base = dr.baseline(cur,"allocations")
+        observed_map = sheets_sync._normalized_allocation_map(original)
+        observed = dr.allocation_image(observed_map)
+        if base is None or len(original) != len(observed_map):
+            return {"ok":False,"error":"Missing allocation baseline or ambiguous room identifiers."}
+        confirmed = {(r["Hostel Name"],int(r["Room Number"])) for r in original
+                     if str(r.get("Confirm Delete") or "").strip().upper()=="DELETE"}
+        try:
+            merged = dr.merge_allocations(base,current,observed,confirmed)
+        except ValueError as exc:
+            return {"ok":False,"error":str(exc)}
+        snapshot = {"records":[dict(zip(sheets_sync.ALLOC_HEADERS,row)) for row in merged]}
+        occupied = {(r[0],r[1]) for r in merged}
+        snapshot["records"].extend({"Hostel Name":h,"Room Number":n,"Confirm Delete":"DELETE"}
+                                   for h,n in confirmed-occupied)
+    else:
+        observed = None
+    if dr.enabled():
+        cur.execute("SAVEPOINT validate_transfer")
     res = sheets_sync.apply_allocation_sheet_snapshot(
         cur, snapshot.get("records") or [], edited_at_ms=edited_at_ms
     )
+    if dr.enabled() and res.get("ok") and not res.get("skipped_older"):
+        bad = dr.group_errors(cur)
+        if bad:
+            cur.execute("ROLLBACK TO SAVEPOINT validate_transfer")
+            return {"ok":False,"errors":[{"error":"Incomplete or duplicate group beds","leaders":bad}]}
+        if observed is not None:
+            dr.save(cur,"allocations",observed)
     if timer is not None:
         timer.mark("apply_alloc_snapshot")
     if res.get("skipped_older") or not res.get("changed"):
@@ -1035,9 +1073,14 @@ def scan():
             conn = get_conn()
             cur = conn.cursor()
             timer.mark("db_conn")
+            g.dr_generation = val_res.get("generation")
             lock_for_allotment(cur)
             timer.mark("lock_wait")
 
+            receipt = _request_receipt(cur, pid)
+            if receipt is not None:
+                conn.rollback()
+                return receipt
             booking = find_booking(cur, pid)
             timer.mark("lookup")
             if not booking:
@@ -1184,6 +1227,8 @@ def stats():
                 "priority_1_free_beds": int(p1_free or 0),
                 "priority_2_free_beds": int(p2_free or 0),
             }
+        if dr.enabled():
+            out["recovery"] = dr.state(cur)
         return jsonify(out)
     except Exception as e:
         app.logger.exception("stats failed")
@@ -1204,6 +1249,8 @@ def handle_api_preflight():
 
 @app.after_request
 def add_app_cors(resp):
+    if dr.enabled() and getattr(g, "dr_request_id", None):
+        resp.headers["X-Request-ID"] = g.dr_request_id
     """Allow mobile app / WebView builds to call /api/* endpoints and attach timing headers."""
     if request.path.startswith("/api/"):
         resp.headers["Access-Control-Allow-Origin"] = "*"
@@ -1512,6 +1559,7 @@ def app_allot():
             conn = get_conn()
             cur = conn.cursor()
             timer.mark("db_conn")
+            g.dr_generation = val_res.get("generation")
             lock_for_allotment(cur)
             timer.mark("lock_wait")
 
@@ -1534,6 +1582,10 @@ def app_allot():
                 return jsonify(ok=False, locked=True, booking=leader, rooms=l_rooms, error=msg), 400
 
             leader_pid = leader["payment_id"]
+            receipt = _request_receipt(cur, leader_pid)
+            if receipt is not None:
+                conn.rollback()
+                return receipt
             existing = rooms_of(cur, leader_pid)
             if existing:
                 occupant_details(cur, existing)
@@ -1660,6 +1712,27 @@ def app_allot():
                     pass
 
     return run_endpoint_tx(_tx, "app_allot")
+
+
+def _request_receipt(cur, payment_id):
+    key = request.headers.get("X-Request-ID") or getattr(g, "dr_request_id", None)
+    if not dr.enabled() or not key:
+        return None
+    if len(key) > 200:
+        return jsonify(ok=False,error="Request ID too long."),400
+    fingerprint = hashlib.sha256(json.dumps(request.get_json(),sort_keys=True).encode()).hexdigest()
+    cur.execute("INSERT INTO public.dr_requests(endpoint,request_id,fingerprint,payment_id) "
+                "VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING payment_id",
+                (request.endpoint,key,fingerprint,payment_id))
+    if cur.fetchone():
+        return None
+    cur.execute("SELECT payment_id,fingerprint FROM public.dr_requests WHERE endpoint=%s AND request_id=%s",
+                (request.endpoint,key))
+    pid, previous = cur.fetchone()
+    if fingerprint != previous:
+        return jsonify(ok=False,error="Request ID was used for another allotment."),409
+    return jsonify(ok=False,already=True,committed=True,payment_id=pid,rooms=rooms_of(cur,pid),
+                   request_id=key,error="This request previously committed. Showing current rooms."),409
 
 
 def _iso_utc(val):
@@ -2108,6 +2181,7 @@ def update_allotment_rooms(raw_pid):
         try:
             conn = get_conn()
             cur = conn.cursor()
+            g.dr_generation = val_res.get("generation")
             lock_for_allotment(cur)
 
             booking = find_booking(cur, pid)
@@ -2396,6 +2470,8 @@ def manual_push():
     conn = None
     try:
         conn = get_conn()
+        if dr.enabled():
+            return jsonify(ok=False, error="Use the checked synchronization outbox while disaster recovery is enabled."), 409
         counts = sheets_sync.sync_all_to_sheet(conn)
         return jsonify(ok=True, **counts)
     except Exception as e:
@@ -2439,6 +2515,12 @@ def webhook_sheets_edit():
         return jsonify(ok=False, error="Invalid webhook signature."), 401
 
     body = request.get_json(silent=True) or {}
+    webhook_generation = None
+    if dr.enabled():
+        control = dr.status(get_conn)
+        if control["mode"] != "NORMAL" or ts_val <= control["changed_at"].timestamp():
+            return jsonify(ok=False, error="Webhook belongs to a suspended authority generation."), 409
+        webhook_generation = control["generation"]
     timer.mark("auth_parse")
 
     is_discover = str(body.get("action") or "").strip().lower() == "discover_tabs"
@@ -2473,6 +2555,7 @@ def webhook_sheets_edit():
             conn = get_conn()
             cur = conn.cursor()
             timer.mark("db_conn")
+            g.dr_generation = webhook_generation
             lock_for_allotment(cur)
             timer.mark("lock_wait")
             ensure_phase3_schema(cur)
@@ -2773,7 +2856,138 @@ def live_display_clear_api(counter_id=None):
     return _clear_counter_display_tx(target_cid, expected_version=exp_ver)
 
 
+def _dr_db_image(cur):
+    cur.execute('SELECT "Hostel Name","Room Number","Mem 1","Mem 2","Mem 3","Mem 4","Mem 5" FROM Allocations')
+    return dr.allocation_image(sheets_sync._normalized_allocation_map(cur.fetchall()))
+
+
+@app.route("/api/disaster-recovery", methods=["GET","POST"])
+def disaster_recovery_admin():
+    if not dr.enabled():
+        return jsonify(enabled=False), 404
+    if get_auth_identity()["role"] != "admin":
+        return jsonify(error="Administrator access required."), 403
+    body = request.get_json(silent=True) or {}
+    with dr.transaction(get_conn) as cur:
+        if request.method == "POST":
+            if not request.is_json or body.get("confirm") is not True:
+                return jsonify(error="Explicit confirmation required."), 400
+            dr.fence_writers(cur)
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+            s = dr.state(cur,"FOR UPDATE")
+            if body.get("generation") != s["generation"]:
+                return jsonify(error="Authority changed. Refresh and review."), 409
+            action = body.get("action")
+            if action == "database_only" and s["mode"] == "NORMAL" and s["fresh"] and not s["blocked"]:
+                dr.transition(cur,"DATABASE_ONLY","Administrator requested database-only operation")
+            elif action == "manual" and s["mode"] in ("NORMAL","DATABASE_ONLY") and s["fresh"]:
+                generation = dr.transition(cur,"MANUAL_SHEETS","Database fenced. Verify rooms before manual use.","manual")
+                cur.execute("INSERT INTO public.dr_manual_sessions(generation,base,census) VALUES (%s,%s::jsonb,public.dr_census())",
+                            (generation,json.dumps(_dr_db_image(cur))))
+            elif action == "pause" and s["mode"] != "MANUAL_SHEETS":
+                dr.transition(cur,"RECOVERING","Administrator paused allotments","paused")
+            elif action == "retry" and s["mode"] == "RECOVERING":
+                dr.transition(cur,"RECOVERING","Administrator requested verification")
+                cur.execute("UPDATE public.dr_control SET blocked=false,next_probe=NULL WHERE singleton")
+            else:
+                return jsonify(error="Transition requires current authority and verified inventory."), 409
+        control = dr.state(cur)
+        cur.execute("SELECT status,count(*) FROM public.sheet_sync_outbox GROUP BY status")
+        counts = dict(cur.fetchall())
+        cur.execute("SELECT generation,mode,reason,changed_at FROM public.dr_history ORDER BY generation DESC LIMIT 15")
+        history = cur.fetchall()
+        cur.execute("SELECT generation,kind,recorded_at FROM public.dr_conflicts ORDER BY recorded_at DESC LIMIT 30")
+        conflicts = cur.fetchall()
+        if request.args.get("conflict") and request.args.get("generation",type=int):
+            cur.execute("SELECT baseline,observed,desired FROM public.dr_conflicts WHERE generation=%s AND kind=%s",
+                        (request.args.get("generation",type=int), request.args["conflict"]))
+            return jsonify(conflict=cur.fetchone())
+        return jsonify(enabled=True,control=control,outbox=counts,history=history,conflicts=conflicts,
+                       render="reachable",supabase="reachable",automatic=control["mode"]=="NORMAL" or
+                       (control["mode"]=="DATABASE_ONLY" and control["fresh"]),outgoing=control["mode"]=="NORMAL",
+                       manual=control["mode"]=="MANUAL_SHEETS")
+
+
+@app.post("/api/disaster-recovery/resolve")
+def resolve_recovery_conflict():
+    if not dr.enabled() or get_auth_identity()["role"] != "admin":
+        return jsonify(error="Administrator required."),403
+    body = request.get_json(silent=True) or {}
+    prefer = body.get("prefer")
+    if body.get("confirm") is not True or prefer not in ("database","worksheet"):
+        return jsonify(error="Select and confirm a resolution."),400
+    # Fetch all external state before taking the allocation lock.
+    ss = sheets_sync._get_spreadsheet()
+    rooms, observed = recovery_worker._snapshot(ss)
+    with dr.transaction(get_conn) as cur:
+        dr.fence_writers(cur)
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+        s = dr.state(cur,"FOR UPDATE")
+        if s["mode"] != "RECOVERING" or s["checkpoint"] != "conflict" or s["generation"] != body.get("generation"):
+            return jsonify(error="Conflict generation changed."),409
+        cur.execute("SELECT baseline,observed,desired FROM dr_conflicts WHERE generation=%s AND kind='allocations'",
+                    (s["generation"],))
+        versions = cur.fetchone()
+        current = _dr_db_image(cur)
+        if not versions or versions[1:] != (observed,current) or dr.rooms_digest(rooms) != dr.baseline(cur,"rooms"):
+            return jsonify(error="Room inventory or an allocation version changed. Retry verification."),409
+        if versions[0] is None:
+            return jsonify(error="Missing common allocation baseline."),409
+        try:
+            merged = dr.merge_allocations(versions[0],current,observed,set(),prefer=prefer)
+        except ValueError as exc:
+            return jsonify(error=str(exc)),409
+        cur.execute("SELECT set_config('hospi.dr_import',%s,true)",(str(s["generation"]),))
+        result = _apply_allocation_transfer_tx(cur,{"records":[dict(zip(sheets_sync.ALLOC_HEADERS,r)) for r in merged]},None)
+        if not result["ok"]:
+            return jsonify(error="Merged result fails eligibility checks.",details=result),409
+        dr.save(cur,"allocations",observed)
+        sheets_sync.enqueue_outbox_batch(cur,[("allocations",None),("allotted_rooms",None)])
+        dr.transition(cur,"RECOVERING","Administrator reconciled conflicting participants using "+prefer,"probe")
+        return jsonify(ok=True)
+
+
+@app.post("/api/webhooks/recovery-monitor")
+def recovery_monitor():
+    secret = os.getenv("SHEETS_WEBHOOK_SECRET","")
+    if not dr.enabled() or not secret or not hmac.compare_digest(
+        request.headers.get("Authorization",""), "Bearer " + secret
+    ):
+        return jsonify(ok=False), 403
+    body = request.get_json(silent=True) or {}
+    with dr.transaction(get_conn) as cur:
+        s = dr.state(cur)
+        if s["mode"] != "MANUAL_SHEETS":
+            return jsonify(ok=True,mode=s["mode"],generation=s["generation"])
+        generation = s["generation"]
+        cur.execute("SELECT base,census FROM public.dr_manual_sessions WHERE generation=%s",(generation,))
+        base, census = cur.fetchone()
+        if body.get("action") != "sealed":
+            return jsonify(ok=True,mode=s["mode"],generation=generation,base=base,census=census)
+        if body.get("generation") != generation or not isinstance(body.get("rows"),list):
+            return jsonify(error="Stale or incomplete manual checkpoint."), 409
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+        s = dr.state(cur,"FOR UPDATE")
+        if s["generation"] != generation or _dr_db_image(cur) != sorted(base):
+            return jsonify(error="Manual authority no longer matches database."), 409
+        # Keep the sealed input even if validation rejects it.
+        rows = body["rows"]
+        cur.execute("UPDATE public.dr_manual_sessions SET sealed=%s::jsonb,journal=%s::jsonb WHERE generation=%s",
+                    (json.dumps(rows),json.dumps(body.get("journal")),generation))
+        cur.execute("SAVEPOINT manual_import")
+        cur.execute("SELECT set_config('hospi.dr_import',%s,true)",(str(generation),))
+        result = _apply_allocation_transfer_tx(cur,{"records":rows},None)
+        if not result["ok"]:
+            cur.execute("ROLLBACK TO SAVEPOINT manual_import")
+            dr.conflict(cur,generation,"manual",base,rows,result["errors"])
+            return jsonify(error="Manual edits require review.",errors=result["errors"]),409
+        dr.transition(cur,"RECOVERING","Manual journal imported","probe")
+        cur.execute("UPDATE public.dr_control SET blocked=false,next_probe=NULL WHERE singleton")
+        return jsonify(ok=True,mode="RECOVERING",generation=generation+1)
+
+
 # Outside request handling. Dedicated deployments disable the embedded poller.
+recovery_worker.start(get_conn)
 allocation_emails.start_embedded_worker()
 allocation_whatsapp.start_embedded_worker()
 

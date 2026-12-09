@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import secrets
+import random
+import disaster_recovery as dr
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -168,7 +170,7 @@ def enqueue_outbox_batch(cur, jobs):
     cur.execute(
         f"SELECT id, job_key, status, payload FROM public.sheet_sync_outbox "
         f"WHERE job_key IN ({ph}) AND status IN ('pending', 'failed') "
-        f"ORDER BY id DESC",
+        "ORDER BY id DESC" + (" FOR UPDATE" if dr.enabled() else ""),
         tuple(job_keys),
     )
     existing_by_key = {}
@@ -265,6 +267,7 @@ def _claim_next_outbox_job(get_conn, ignore_backoff=False):
                 conn.commit()
                 return None
             job_id, kind, raw_payload, attempts = row
+            generation = dr.state(cur)["generation"] if dr.enabled() else None
             claim_token = secrets.token_hex(8)
             cur.execute(
                 "UPDATE public.sheet_sync_outbox "
@@ -274,7 +277,7 @@ def _claim_next_outbox_job(get_conn, ignore_backoff=False):
             )
             conn.commit()
             return {
-                "id": job_id,
+                "id": job_id, "generation": generation,
                 "kind": kind,
                 "payload": json.loads(raw_payload) if raw_payload else None,
                 "attempts": int(attempts or 0),
@@ -335,6 +338,8 @@ def _fail_outbox_job(get_conn, job_id, claim_token, attempts, err_msg):
         cur = conn.cursor()
         next_attempts = int(attempts or 0) + 1
         delay = min(30, 2 ** min(next_attempts, 5))
+        if dr.enabled():
+            delay *= random.uniform(.8,1.2)
         next_run = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=delay)).strftime("%Y-%m-%d %H:%M:%S")
         cur.execute(
             "UPDATE public.sheet_sync_outbox "
@@ -397,6 +402,8 @@ def _run_outbox_job(get_conn, job):
         _push_allotted_sync(get_conn, claim_ctx=claim_ctx)
     elif kind == "registrations":
         _push_registrations_sync(get_conn, job.get("payload") or [], claim_ctx=claim_ctx)
+    else:
+        raise ValueError("Unknown Sheets outbox operation: " + kind)
 
 
 def wake_outbox_worker(get_conn):
@@ -416,6 +423,8 @@ def wake_outbox_worker(get_conn):
             while True:
                 _outbox_wakeup.clear()
                 if not is_configured():
+                    return
+                if dr.enabled() and dr.status(get_conn)["mode"] != "NORMAL":
                     return
                 processed_any = False
                 while True:
@@ -439,6 +448,8 @@ def wake_outbox_worker(get_conn):
                         break
                     except Exception as exc:
                         log.exception("Outbox job %s (%s) failed; scheduling retry", job["id"], job["kind"])
+                        if dr.enabled():
+                            dr.failed(get_conn, exc, job["generation"])
                         _fail_outbox_job(get_conn, job["id"], job["claim_token"], job["attempts"], exc)
                         break
                 if not processed_any:
@@ -810,6 +821,8 @@ def _get_spreadsheet():
     else:
         creds = Credentials.from_service_account_file(json_file, scopes=SCOPES)
     client = gspread.authorize(creds)
+    if dr.enabled():
+        client.set_timeout((2, 5))
     ss = client.open_by_key(sheet_id)
     with _ss_cache_lock:
         _cached_ss = ss
@@ -1040,6 +1053,8 @@ def read_room_records(ss, use_cache=False):
             if not hostel or room_no < 0:
                 continue
             row["Hostel Name"] = hostel
+            if dr.enabled() and (hostel, room_no) in by_key:
+                raise ValueError("Duplicate room in inventory snapshot")
             by_key[(hostel, room_no)] = row
     return list(by_key.values())
 
@@ -1587,6 +1602,8 @@ def _sync_registrations_green_colors(ss, allotted_pids, force=False):
             try:
                 ws = ss.worksheet("Registrations")
             except Exception:
+                if dr.enabled():
+                    raise
                 return
             _set_cached_ws(ss, "Registrations", ws)
         vals = ws.get_all_values()
@@ -1607,6 +1624,8 @@ def _sync_registrations_green_colors(ss, allotted_pids, force=False):
         _last_reg_color_sig = sig
     except Exception:
         _invalidate_ws_cache(ss, "Registrations")
+        if dr.enabled():
+            raise
         log.debug("Failed to update Registrations green highlighting", exc_info=True)
 
 
@@ -1616,7 +1635,7 @@ def _sync_room_full_colors(ss, full_rooms):
     if not hasattr(ss, "batch_update") or not callable(ss.batch_update):
         return
     sig = (getattr(ss, "id", id(ss)), frozenset(full_rooms))
-    if _last_full_color_sig == sig:
+    if _last_full_color_sig == sig and dr.replaying.get() is None:
         return
     try:
         room_ws = _rooms_worksheets(ss, use_cache=True)
@@ -1625,6 +1644,8 @@ def _sync_room_full_colors(ss, full_rooms):
         ranges = [f"'{ws.title}'!A:Z" for ws in room_ws]
         res = ss.values_batch_get(ranges)
         value_ranges = res.get("valueRanges", [])
+        if dr.enabled() and len(value_ranges) != len(room_ws):
+            raise ValueError("Incomplete room color snapshot")
 
         green_bg = {"red": 0.7176, "green": 0.8824, "blue": 0.8039}
         requests = []
@@ -1685,6 +1706,8 @@ def _sync_room_full_colors(ss, full_rooms):
         _last_full_color_sig = sig
     except Exception:
         _invalidate_room_tabs_cache()
+        if dr.enabled():
+            raise
         log.debug("Failed to update hostel tab full-room colors", exc_info=True)
 
 
@@ -1751,6 +1774,22 @@ def _normalized_allocation_map(rows):
     return out
 
 
+def summary_image(rows):
+    width = len(ALLOTTED_HEADERS)
+    return sorted([str(v) if v is not None else "" for v in (list(row) + [""] * width)[:width]]
+                  for row in rows if any(row[:width]))
+
+
+def registration_input_digest(records):
+    return dr.digest(sorted([str(r.get(k) or "").strip() for k in REG_HEADERS
+                             if k not in ("QR Generated","Merged Into")] for r in records))
+
+
+def registration_image(records):
+    return {str(r["Payment ID"]).strip(): [str(r.get(k) or "").strip() for k in ("QR Generated","Merged Into")]
+            for r in records if r.get("Payment ID")}
+
+
 def _read_allotments_version(get_conn):
     conn = None
     try:
@@ -1793,6 +1832,7 @@ def _enqueue_corrective_allocation_push(get_conn):
                 pass
 
 
+@dr.sheet_writer
 def _push_allocations_sync(get_conn, claim_ctx=None):
     alloc_rows, ver_before = _read_allocation_state(get_conn)
     full_rooms = set()
@@ -1834,6 +1874,10 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
             try:
                 conn_v = get_conn()
                 cur_v = conn_v.cursor()
+                if dr.enabled():
+                    current = dr.allocation_image(sheet_map)
+                    if current != dr.allocation_image(db_map) and current != dr.baseline(cur_v, "allocations"):
+                        raise IncomingAllocationEditPending("Unreconciled spreadsheet allocation edit")
                 last_pushed = _pushed_allocation_version_get(cur_v)
                 allotted_pids = _get_allotted_payment_ids(cur_v)
                 conn_v.rollback()
@@ -1846,27 +1890,20 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
             # If the DB has not changed since our last successful push, any
             # difference in the worksheet is an unprocessed organizer edit.
             # Never clear it; let the webhook apply it first and then push back.
-            if sheet_map != db_map and int(last_pushed or 0) == int(ver_before):
+            if not dr.enabled() and sheet_map != db_map and int(last_pushed or 0) == int(ver_before):
                 raise IncomingAllocationEditPending(
                     "Allocations worksheet has an unprocessed manual edit; push deferred"
                 )
             padded = [list(r) + [""] * max(0, len(ALLOC_HEADERS) - len(r)) for r in alloc_rows]
-            has_extra_cols = bool(
-                existing_vals and any(len(r) > len(ALLOC_HEADERS) for r in existing_vals)
-            )
             try:
-                if not has_extra_cols:
-                    while len(padded) < max(0, len(existing_vals) - 1):
-                        padded.append([""] * len(ALLOC_HEADERS))
-                    ws.update("A1", [ALLOC_HEADERS] + padded, value_input_option="USER_ENTERED")
-                else:
-                    ws.clear()
-                    ws.update("A1", [ALLOC_HEADERS] + padded, value_input_option="USER_ENTERED")
+                while len(padded) < max(0, len(existing_vals) - 1):
+                    padded.append([""] * len(ALLOC_HEADERS))
+                ws.update("A1", [ALLOC_HEADERS] + padded, value_input_option="USER_ENTERED")
             except Exception:
                 _invalidate_ws_cache(ss, title)
                 raise
             _sync_room_full_colors(ss, full_rooms)
-            _sync_registrations_green_colors(ss, allotted_pids)
+            _sync_registrations_green_colors(ss, allotted_pids, force=dr.replaying.get() is not None)
     finally:
         _release_dist_sheet_lock(lock_conn)
     after_ver = _read_allotments_version(get_conn)
@@ -1876,6 +1913,8 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
     try:
         conn_mark = get_conn()
         cur_mark = conn_mark.cursor()
+        if dr.enabled():
+            dr.save(cur_mark, "allocations", dr.allocation_image(db_map))
         _pushed_allocation_version_set(cur_mark, ver_written)
         conn_mark.commit()
     except Exception:
@@ -1884,6 +1923,8 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
                 conn_mark.rollback()
             except Exception:
                 pass
+        if dr.enabled():
+            raise
     finally:
         if conn_mark is not None:
             try:
@@ -2038,6 +2079,21 @@ _allotted_running = False
 _allotted_dirty = False
 
 
+def replace_owned_columns(ss, ws, rows):
+    # updateCells clears only userEnteredValue inside the supplied grid range,
+    # including obsolete trailing rows. Formatting and other columns survive.
+    requests = []
+    if len(rows) > ws.row_count:
+        requests.append({"appendDimension":{"sheetId":ws.id,"dimension":"ROWS",
+                                             "length":len(rows)-ws.row_count}})
+    grid = {"sheetId":ws.id,"startRowIndex":0,"startColumnIndex":0,"endColumnIndex":len(rows[0])}
+    cells = [{"values":[{"userEnteredValue": {"numberValue":v} if isinstance(v,(int,float))
+                        else {"stringValue":str(v or "")}} for v in row]} for row in rows]
+    requests.append({"updateCells":{"range":grid,"rows":cells,"fields":"userEnteredValue"}})
+    ss.batch_update({"requests":requests})
+
+
+@dr.sheet_writer
 def _push_allotted_sync(get_conn, claim_ctx=None):
     conn = None
     try:
@@ -2058,7 +2114,19 @@ def _push_allotted_sync(get_conn, claim_ctx=None):
             ss = _get_spreadsheet()
             ws = _get_or_create_tab(ss, ALLOTTED_TAB, ALLOTTED_HEADERS)
             try:
-                ws.clear()
+                if dr.enabled():
+                    old = summary_image(ws.get_all_values()[1:])
+                    desired = summary_image(rows)
+                    with dr.transaction(get_conn) as cur:
+                        base = dr.baseline(cur,"summary")
+                    if old != desired and old != base and (base is not None or old):
+                        raise ValueError("Allotted Rooms differs from last confirmed output")
+                    replace_owned_columns(ss, ws, [ALLOTTED_HEADERS] + rows)
+                    with dr.transaction(get_conn) as cur:
+                        dr.save(cur,"summary",desired)
+                    return
+                else:
+                    ws.clear()
                 ws.update("A1", [ALLOTTED_HEADERS] + rows, value_input_option="USER_ENTERED")
             except Exception:
                 _invalidate_ws_cache(ss, ALLOTTED_TAB)
@@ -2118,6 +2186,7 @@ def push_allotted_rooms(get_conn):
     _run_push(_run)
 
 
+@dr.sheet_writer
 def _push_registrations_sync(get_conn, targets, claim_ctx=None):
     conn = None
     try:
@@ -2155,7 +2224,17 @@ def _push_registrations_sync(get_conn, targets, claim_ctx=None):
         try:
             all_vals = ws.get_all_values()
             if not all_vals:
+                if dr.enabled():
+                    raise ValueError("Registration output is missing")
                 return
+            if dr.enabled():
+                actual = registration_image(_rows_to_records(all_vals))
+                with dr.transaction(get_conn) as cur:
+                    base = dr.baseline(cur,"registrations") or {}
+                for pid, fields in db_map.items():
+                    target = [fields["QR Generated"], fields["Merged Into"]]
+                    if pid not in actual or actual[pid] not in (base.get(pid),target):
+                        raise ValueError("Conflicting spreadsheet registration " + pid)
             headers = all_vals[0]
             for col_name in ("QR Generated", "Merged Into"):
                 if col_name not in headers:
@@ -2181,6 +2260,11 @@ def _push_registrations_sync(get_conn, targets, claim_ctx=None):
                         })
             if updates:
                 ws.batch_update(updates)
+                if dr.enabled():
+                    with dr.transaction(get_conn) as cur:
+                        previous = dr.baseline(cur,"registrations") or {}
+                        previous.update({pid:[v["QR Generated"],v["Merged Into"]] for pid,v in db_map.items()})
+                        dr.save(cur,"registrations",previous)
         except Exception:
             _invalidate_ws_cache(ss, "Registrations")
             raise
@@ -2258,6 +2342,8 @@ def pull_sheet_to_db(get_conn, force=False, min_interval=None):
     if not is_configured():
         return {"synced": False, "reason": "Google Sheets not configured."}
 
+    if dr.enabled() and dr.status(get_conn)["mode"] != "NORMAL":
+        return {"synced": False, "reason": "Inbound Sheets updates suspended."}
     interval = PULL_INTERVAL_SEC if min_interval is None else float(min_interval)
     if not force:
         with _pull_spawn_lock:
@@ -2582,11 +2668,20 @@ _rooms_val_last_result = None
 def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
     """Fail-closed pre-allotment room validation with single-flight coalescing and bounded wait."""
     global _last_rooms_pull_ts, _rooms_val_in_flight, _rooms_val_last_result
+    generation = None
+    if dr.enabled():
+        s = dr.status(get_conn)
+        generation = s["generation"]
+        if s["mode"] != "NORMAL":
+            return {"ok": s["mode"] == "DATABASE_ONLY" and s["fresh"], "generation": generation,
+                    "error": "Live room validation paused. " + s["reason"]}
+        if not is_configured():
+            return {"ok": False, "error": "Missing Sheets configuration."}
     if not is_configured():
-        return {"ok": True, "synced": False, "reason": "Google Sheets not configured."}
+        return {"ok": True, "generation": generation, "synced": False, "reason": "Google Sheets not configured."}
     now = time.monotonic()
     if max_age > 0 and (now - _last_rooms_pull_ts) < max_age:
-        return {"ok": True, "synced": False, "reason": "Rooms data is already fresh."}
+        return {"ok": True, "generation": generation, "synced": False, "reason": "Rooms data is already fresh."}
 
     deadline = time.monotonic() + total_timeout
 
@@ -2608,7 +2703,7 @@ def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
         with _rooms_pull_lock:
             now = time.monotonic()
             if max_age > 0 and (now - _last_rooms_pull_ts) < max_age:
-                result = {"ok": True, "synced": False, "reason": "Rooms data is already fresh."}
+                result = {"ok": True, "generation": generation, "synced": False, "reason": "Rooms data is already fresh."}
                 return result
 
             last_err = None
@@ -2640,7 +2735,12 @@ def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
                         last_err = "Concurrent room configuration update detected."
                         continue
 
-                    changed, _ = _upsert_room_records_diff(cur, room_records)
+                    if dr.enabled():
+                        dr.authorize(cur, generation, inbound=True)
+                        changed, _, _, errors = _upsert_room_records_diff(cur, room_records, return_details=True)
+                        dr.verify_rooms(cur, room_records, errors)
+                    else:
+                        changed, _ = _upsert_room_records_diff(cur, room_records)
                     if changed > 0:
                         _bump_sync_states(cur, "rooms_config", "allotments")
                     conn.commit()
@@ -2652,10 +2752,15 @@ def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
                         (t_lock - t_sheets) * 1000, (t_commit - t_lock) * 1000, (t_commit - t_v0) * 1000,
                     )
                     _last_rooms_pull_ts = time.monotonic()
-                    result = {"ok": True, "synced": True, "changed": changed}
+                    result = {"ok": True, "generation": generation, "synced": True, "changed": changed}
                     return result
                 except Exception as e:
                     last_err = str(e)
+                    if dr.enabled() and dr.classification(e):
+                        if conn:
+                            conn.rollback()
+                        dr.failed(get_conn, e, generation)
+                        break
                     _invalidate_room_tabs_cache()
                     if conn is not None:
                         try:
@@ -2704,6 +2809,8 @@ def _valid_hostel_pairs(room_records):
 def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=None):
     """Discover newly added/populated hostel tabs without blocking callers unless force=True."""
     global _last_discovery_ts
+    if dr.enabled() and dr.status(get_conn)["mode"] != "NORMAL":
+        return {"synced": False, "reason": "Inbound Sheets updates suspended."}
     if min_interval is None:
         min_interval = PULL_INTERVAL_SEC
     if not is_configured():
@@ -2725,6 +2832,7 @@ def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=None):
                 _discovery_receipt = None
                 pre_conn = get_conn()
                 try:
+                    generation = dr.state(pre_conn.cursor())["generation"] if dr.enabled() else None
                     pre_rooms_version = _get_sync_state(pre_conn.cursor(), "rooms_config")
                 finally:
                     pre_conn.close()
@@ -2733,6 +2841,8 @@ def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=None):
                 conn = get_conn()
                 cur = conn.cursor()
                 cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+                if dr.enabled():
+                    dr.authorize(cur, generation, inbound=True)
                 if _get_sync_state(cur, "rooms_config") != pre_rooms_version:
                     conn.rollback()
                     return {"ok": False, "error": "Rooms changed during Sheet discovery. Retry discovery."}
@@ -2741,7 +2851,10 @@ def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=None):
                     return {"ok": True, "discovered": []}
                 cur.execute('SELECT DISTINCT "Hostel Name" FROM Rooms')
                 before_hostels = {str(r[0]).strip() for r in cur.fetchall() if r[0]}
-                changed, _ = _upsert_room_records_diff(cur, room_records)
+                if dr.enabled():
+                    changed, _, _, errors = _upsert_room_records_diff(cur, room_records, return_details=True)
+                else:
+                    changed, _ = _upsert_room_records_diff(cur, room_records)
                 sheet_room_keys = {
                     (str(rm.get("Hostel Name", "")).strip(), _to_int(rm.get("Room Number"), default=-1))
                     for rm in room_records
@@ -2765,6 +2878,8 @@ def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=None):
                 added_order = append_new_hostels_to_fill_order(cur, valid_pairs)
                 if changed > 0 or added_order:
                     _bump_sync_states(cur, "rooms_config", "allotments")
+                if dr.enabled():
+                    dr.verify_rooms(cur,room_records,errors)
                 committed_version = _get_sync_state(cur, "rooms_config")
                 conn.commit()
                 _last_discovery_ts = time.monotonic()
@@ -2872,6 +2987,7 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
     return {"kind": "ignored", "changed": 0}
 
 
+@dr.sheet_writer
 def fix_manual_registrations_sheet(get_conn, check_only=False):
     """Copy Registrations into existing Manual sheet with committed allotted rows on top and pending below."""
     if not is_configured():
@@ -3050,6 +3166,7 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
         raise RuntimeError("Google Sheets env vars (GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_JSON) are not set.")
 
     cur_pre = conn.cursor()
+    generation = dr.state(cur_pre)["generation"] if dr.enabled() else None
     pre_outbox_seq = _get_sync_state(cur_pre, "outbox_seq")
     pre_rooms_version = _get_sync_state(cur_pre, "rooms_config")
     sheet_registrations = not registrations_from_csv(cur_pre)
@@ -3090,6 +3207,9 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
                 room_ws = [_get_or_create_tab(ss, "Rooms", ROOM_HEADERS)]
 
         batch_tabs = (["Registrations"] if sheet_registrations else []) + [alloc_title] + [str(ws.title).strip() for ws in room_ws]
+        include_summary = dr.enabled() and _get_cached_ws(ss,ALLOTTED_TAB) is not None
+        if include_summary:
+            batch_tabs.append(ALLOTTED_TAB)
         batch_res = ss.values_batch_get([f"'{t}'!A:Z" for t in batch_tabs])
         vrs = batch_res.get("valueRanges", [])
         if len(vrs) != len(batch_tabs):
@@ -3109,6 +3229,8 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
                 if not hostel or room_no < 0:
                     continue
                 row["Hostel Name"] = hostel
+                if dr.enabled() and (hostel,room_no) in by_key:
+                    raise ValueError("Duplicate room in Sheet snapshot")
                 by_key[(hostel, room_no)] = row
         room_records = list(by_key.values())
 
@@ -3117,6 +3239,8 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
     if _get_sync_state(cur, "rooms_config") != pre_rooms_version:
         conn.rollback()
         raise RuntimeError("Rooms changed during Sheet download. Retry reconciliation.")
+    if dr.enabled():
+        dr.authorize(cur, generation, inbound=True)
     sheet_registrations = sheet_registrations and not registrations_from_csv(cur)
     if not sheet_registrations:
         reg_records = []
@@ -3223,7 +3347,10 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
         room_count = len(sheet_room_keys)
         stale_rooms = []
         if room_records:
-            rooms_changed, _ = _upsert_room_records_diff(cur, room_records)
+            if dr.enabled():
+                rooms_changed, _, _, room_errors = _upsert_room_records_diff(cur, room_records, return_details=True)
+            else:
+                rooms_changed, _ = _upsert_room_records_diff(cur, room_records)
             cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
             stale_rooms = [
                 (h, r) for h, r in cur.fetchall()
@@ -3243,7 +3370,7 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
         # 3. Upsert Allocations (skip if outbox has pending DB -> Sheet updates or changed mid-pull)
         alloc_count = 0
         stale_allocs = []
-        if include_allocations and not pending_alloc_outbox and not outbox_changed_mid_pull:
+        if include_allocations and not dr.enabled() and not pending_alloc_outbox and not outbox_changed_mid_pull:
             cur.execute('SELECT "Payment ID" FROM Registrations')
             valid_pids = {r[0] for r in cur.fetchall()}
             cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
@@ -3331,6 +3458,22 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
     # Only bump allotments ETag when actual allocations/merges/stale changes occurred
     if alloc_count > 0 or stale_allocs or (not outbox_changed_mid_pull and merges):
         _bump_sync_state(cur, "allotments")
+    if dr.enabled() and not rooms_applied:
+        dr.verify_rooms(cur,room_records,room_errors if room_records else [])
+    if dr.enabled() and not pending_alloc_outbox and not outbox_changed_mid_pull:
+        cur.execute('SELECT "Hostel Name","Room Number","Mem 1","Mem 2","Mem 3","Mem 4","Mem 5" FROM Allocations')
+        db_image = dr.allocation_image(_normalized_allocation_map(cur.fetchall()))
+        sheet_image = dr.allocation_image(_normalized_allocation_map(alloc_records))
+        if db_image == sheet_image:
+            dr.save(cur, "allocations", db_image)
+            if include_summary:
+                observed = summary_image(vrs[-1].get("values",[])[1:])
+                if observed == summary_image(_build_allotted_rows(cur)):
+                    dr.save(cur,"summary",observed)
+                    cur.execute("UPDATE dr_control SET last_sync=clock_timestamp() WHERE singleton")
+        if sheet_registrations and not protected_reg_pids:
+            dr.save(cur, "registrations", registration_image(reg_records))
+            dr.save(cur, "registration_inputs", registration_input_digest(reg_records))
     conn.commit()
     if not rooms_applied:
         _last_discovery_ts = time.monotonic()
