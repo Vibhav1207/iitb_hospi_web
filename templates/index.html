@@ -318,23 +318,33 @@
       </div>
       <div id="editSummary" class="muted" style="margin-bottom:10px"></div>
       <div id="editNeedBanner" class="banner warn"></div>
-      <div class="row" style="justify-content:space-between;margin-bottom:6px">
-        <b style="font-size:13px;text-transform:uppercase;color:var(--text-secondary)">Selected Rooms</b>
-        <button class="secondary sm" type="button" onclick="clearAllAssignments()">Clear All</button>
-      </div>
-      <div id="editAssignments" style="margin-bottom:12px"></div>
-      <div class="stack" style="gap:8px;margin-bottom:12px">
-        <div class="row" style="flex-wrap:wrap">
-          <select id="editHostelSelect" aria-label="Select Hostel" onchange="renderEditRoomOptions()"></select>
-          <select id="editRoomSelect" aria-label="Select Room" onchange="syncEditDefaultBeds()"></select>
+
+      <div style="border:1px solid var(--border-subtle);border-radius:8px;padding:12px;margin-bottom:12px;background:rgba(17,13,41,0.55)">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <b style="font-size:13px;text-transform:uppercase;color:var(--text-secondary)">1. Current Rooms</b>
+          <button class="secondary sm" type="button" onclick="clearAllAssignments()">Clear All</button>
         </div>
-        <div class="row" style="flex-wrap:wrap">
-          <input id="editRoomBeds" type="number" min="1" max="5" value="1" aria-label="Beds count"
-            style="max-width:85px" />
-          <button class="secondary sm" type="button" onclick="addRoomAssignment()">+ Add Room</button>
-          <button class="secondary sm" type="button" onclick="replaceWithSelectedRoom()">Move Here (Replace)</button>
+        <div id="editAssignments"></div>
+      </div>
+
+      <div style="border:1px solid var(--border-subtle);border-radius:8px;padding:12px;margin-bottom:12px;background:rgba(17,13,41,0.55)">
+        <b style="display:block;font-size:13px;text-transform:uppercase;color:var(--text-secondary);margin-bottom:4px">2. Add or Shift to Another Room</b>
+        <p class="muted" style="margin:0 0 10px;font-size:12px">To shift someone: reduce (−) or remove their old room above, then pick the new room below and click <b>+ Add to List</b>.</p>
+        <div class="stack" style="gap:8px">
+          <div class="row" style="flex-wrap:wrap">
+            <select id="editHostelSelect" aria-label="Select Hostel" onchange="renderEditRoomOptions()"></select>
+            <select id="editRoomSelect" aria-label="Select Room" onchange="syncEditDefaultBeds()"></select>
+          </div>
+          <div class="row" style="flex-wrap:wrap;align-items:center">
+            <label for="editRoomBeds" class="muted" style="font-size:12px;white-space:nowrap">Beds:</label>
+            <input id="editRoomBeds" type="number" min="1" max="5" value="1" aria-label="Beds count"
+              style="max-width:76px" />
+            <button class="secondary sm" type="button" onclick="addRoomAssignment()">+ Add to List</button>
+            <button id="replaceRoomBtn" class="secondary sm" type="button" onclick="replaceWithSelectedRoom()">Replace All Rooms</button>
+          </div>
         </div>
       </div>
+
       <div style="margin-bottom:12px">
         <input id="editNote" placeholder="Optional note (e.g. shifted on request)" />
       </div>
@@ -948,18 +958,34 @@
       editingAssignments.forEach((a, idx) => {
         if (a.type === "Boys") boys += a.beds;
         else girls += a.beds;
-        listHtml += `<div class="fill-item">
+        listHtml += `<div class="fill-item" style="gap:8px">
           <div style="flex:1"><b>${esc(a.hostel)} – Room ${esc(a.room)}</b> <span class="muted">(${esc(a.type)})</span></div>
-          <input type="number" min="1" max="5" value="${a.beds}" style="max-width:72px" onchange="updateAssignmentBeds(${idx}, this.value)" />
+          <div class="row" style="gap:4px;align-items:center">
+            <button class="secondary sm" type="button" title="Remove 1 bed" onclick="stepAssignmentBeds(${idx}, -1)" style="padding:4px 10px">−</button>
+            <span style="min-width:56px;text-align:center;font-weight:700">${a.beds} ${a.beds === 1 ? "bed" : "beds"}</span>
+            <button class="secondary sm" type="button" title="Add 1 bed" onclick="stepAssignmentBeds(${idx}, 1)" style="padding:4px 10px">+</button>
+          </div>
           <button class="danger sm" type="button" onclick="removeRoomAssignment(${idx})">Remove</button>
         </div>`;
       });
-      document.getElementById("editAssignments").innerHTML = listHtml || '<p class="muted">No rooms selected yet. Add rooms below.</p>';
+      document.getElementById("editAssignments").innerHTML = listHtml || '<p class="muted" style="margin:0">No rooms selected yet. Add a room below.</p>';
 
-      const match = (boys === editingAllotment.males && girls === editingAllotment.females);
+      const needB = editingAllotment.males;
+      const needG = editingAllotment.females;
+      const match = (boys === needB && girls === needG);
       const banner = document.getElementById("editNeedBanner");
-      banner.className = `banner ${match ? "ok" : "warn"}`;
-      banner.textContent = `Assigned: ${boys}/${editingAllotment.males} Boys · ${girls}/${editingAllotment.females} Girls`;
+      if (match) {
+        banner.className = "banner ok";
+        banner.textContent = `✓ Ready to save (${boys}/${needB} Boys · ${girls}/${needG} Girls)`;
+      } else {
+        const parts = [];
+        if (boys < needB) parts.push(`Need ${needB - boys} more Boy ${needB - boys === 1 ? "bed" : "beds"}`);
+        else if (boys > needB) parts.push(`${boys - needB} extra Boy ${boys - needB === 1 ? "bed" : "beds"}`);
+        if (girls < needG) parts.push(`Need ${needG - girls} more Girl ${needG - girls === 1 ? "bed" : "beds"}`);
+        else if (girls > needG) parts.push(`${girls - needG} extra Girl ${girls - needG === 1 ? "bed" : "beds"}`);
+        banner.className = (boys > needB || girls > needG) ? "banner err" : "banner warn";
+        banner.textContent = `${parts.join(" · ")} (${boys}/${needB} Boys · ${girls}/${needG} Girls)`;
+      }
       document.getElementById("saveRoomsBtn").disabled = !match;
 
       const hostels = [];
@@ -1024,6 +1050,8 @@
       const rtype = opt.getAttribute("data-type") || "Boys";
       const rem = rtype === "Boys" ? Math.max(1, editingAllotment.males - curBoys) : Math.max(1, editingAllotment.females - curGirls);
       document.getElementById("editRoomBeds").value = Math.min(effFree, rem);
+      const repBtn = document.getElementById("replaceRoomBtn");
+      if (repBtn) repBtn.textContent = `Replace All ${rtype} Rooms`;
     }
 
     function clearAllAssignments() { editingAssignments = []; renderEditState(); }
@@ -1043,6 +1071,12 @@
       renderEditState();
     }
 
+    function stepAssignmentBeds(idx, delta) {
+      const next = (editingAssignments[idx]?.beds || 1) + delta;
+      if (next <= 0) editingAssignments.splice(idx, 1);
+      else editingAssignments[idx].beds = Math.min(5, next);
+      renderEditState();
+    }
     function updateAssignmentBeds(idx, val) { editingAssignments[idx].beds = Math.max(1, parseInt(val, 10) || 1); renderEditState(); }
     function removeRoomAssignment(idx) { editingAssignments.splice(idx, 1); renderEditState(); }
 
@@ -1074,7 +1108,7 @@
       const currNote = document.getElementById("editNote").value.trim();
       const selKey = document.getElementById("editRoomSelect").value;
       if (origSig === currSig && origNote === currNote && selKey && !editingAssignments.some(a => `${a.hostel}::${a.room}` === selKey)) {
-        errEl.textContent = "Click 'Move Here (Replace)' (or 'Remove' + '+ Add Room') to apply the selected room before clicking Save Changes.";
+        errEl.textContent = "Click '+ Add to List' or 'Replace All Rooms' to apply the selected room before clicking Save Changes.";
         errEl.style.display = "block";
         return;
       }
