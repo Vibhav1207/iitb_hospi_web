@@ -149,6 +149,11 @@
                 {% if is_admin %}
                 <button id="fixManualBtn" class="secondary sm" type="button" onclick="runFixManual()"
                   title="Sync allotment highlights and prepare sorted Manual emergency sheet">Fix</button>
+                <button id="allotAllBtn" class="secondary sm" type="button" onclick="runAllotAll()">Allot All</button>
+                <span id="allotAllStatus" class="muted" aria-live="polite"></span>
+                <button class="secondary sm" type="button" onclick="controlAllotAll('pause')">Pause</button>
+                <button class="secondary sm" type="button" onclick="controlAllotAll('resume')">Resume</button>
+                <button class="secondary sm" type="button" onclick="controlAllotAll('cancel')">Cancel</button>
                 {% endif %}
                 <button class="secondary sm" type="button" onclick="loadRegistrations()">Refresh</button>
               </div>
@@ -1297,6 +1302,46 @@
       }
       html += `</tbody></table></div>`;
       box.innerHTML = html;
+    }
+
+    async function runAllotAll() {
+      const mode = window.prompt("Enter allocation mode: standard or simple", "standard");
+      if (!mode || !["standard", "simple"].includes(mode.toLowerCase())) return;
+      const password = window.prompt("Enter administrator password to confirm Allot All:");
+      if (!password) return;
+      if (!window.confirm("Start Allot All? Existing allocations will be preserved.")) return;
+      const btn = document.getElementById("allotAllBtn");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch("/api/admin/bulk-allot", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode:mode.toLowerCase(), notifications:"deferred", password})});
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || "Allot All failed");
+        alert("Allot All started. Job groups: " + data.total_groups);
+        pollAllotAllStatus();
+      } catch (e) { alert(e.message || "Allot All failed"); }
+      finally { if (btn) btn.disabled = false; }
+    }
+
+    async function pollAllotAllStatus() {
+      const label = document.getElementById("allotAllStatus");
+      if (!label) return;
+      try {
+        const res = await fetch("/api/admin/bulk-allot/status");
+        const data = await res.json();
+        const j = data.job;
+        if (!j) return;
+        label.textContent = `Allot All: ${j.status} ${j.processed_groups}/${j.total_groups} · allocated ${j.allocated_groups}`;
+        if (["queued", "running", "paused"].includes(j.status)) setTimeout(pollAllotAllStatus, 2000);
+      } catch (e) { label.textContent = "Allot All status unavailable"; }
+    }
+
+    async function controlAllotAll(action) {
+      const password = window.prompt("Enter administrator password:");
+      if (!password) return;
+      const res = await fetch("/api/admin/bulk-allot/control", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({action, password})});
+      const data = await res.json();
+      if (!res.ok || !data.ok) alert(data.error || "Allot All control failed");
+      else pollAllotAllStatus();
     }
 
     async function runFixManual() {

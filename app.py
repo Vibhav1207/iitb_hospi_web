@@ -32,6 +32,7 @@ from werkzeug.security import check_password_hash
 from allocator import plan_gender
 import allocation_emails
 import allocation_whatsapp
+import bulk_allot
 from registrations_csv import CsvImportError, HEADERS as REG_CSV_HEADERS, MAX_CSV_BYTES, parse_registration_csv, upsert_registrations
 import sheets_sync
 import disaster_recovery as dr
@@ -454,6 +455,11 @@ def lock_for_allotment(cur):
     """Only one desk/request can allot or merge at a time, so two desks never
     get the same bed. The advisory lock is released automatically on commit/rollback."""
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+    if (not bulk_allot.in_item_context() and
+            os.environ.get("BULK_ALLOT_ENABLED", "false").strip().lower() in ("1", "true", "yes")):
+        cur.execute("SELECT 1 FROM public.bulk_allot_jobs WHERE status IN ('queued','running','paused') LIMIT 1")
+        if cur.fetchone():
+            raise dr.Paused("Bulk allocation is active; individual allocation is temporarily paused.")
     if dr.enabled():
         dr.authorize(cur, getattr(g, "dr_generation", None), inbound=request.endpoint == "webhook_sheets_edit")
 
@@ -1893,6 +1899,177 @@ def fix_manual_registrations_api():
         return jsonify(ok=False, error=str(e)), 500
 
 
+def _simple_bulk_plan(rooms, count):
+    """Deterministic emergency plan: priority, fill order, room number; no optimization."""
+    plan = []
+    remaining = count
+    for room in sorted(rooms, key=lambda r: (r["priority"], r["horder"], r["room"])):
+        if room["free"] <= 0:
+            continue
+        take = min(remaining, room["free"])
+        plan.append((room, take))
+        remaining -= take
+        if remaining == 0:
+            break
+    return plan if remaining == 0 else None
+
+
+def _bulk_allocate_one(get_conn, payment_id, mode, notifications="deferred"):
+    """Allocate one still-pending leader using the canonical transactional writer."""
+    conn = None
+    token = bulk_allot.item_context()
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        lock_for_allotment(cur)
+        booking = find_booking(cur, payment_id)
+        if not booking:
+            conn.rollback()
+            return {"status": "invalid", "error": "registration_missing"}
+        if rooms_of(cur, payment_id):
+            conn.rollback()
+            return {"status": "existing", "participants": booking["males"] + booking["females"]}
+        plans = []
+        for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
+            if n:
+                rooms = load_rooms(cur, gender)
+                if mode == "simple":
+                    plan = _simple_bulk_plan(rooms, n)
+                else:
+                    plan = plan_gender(rooms, n)
+                if plan is None:
+                    conn.rollback()
+                    return {"status": "capacity", "error": f"insufficient_{gender.lower()}_capacity"}
+                plans.append((gender, plan))
+        for gender, plan in plans:
+            write_group_plan(cur, plan, booking, gender)
+        rooms = rooms_of(cur, payment_id)
+        history_id = upsert_allotment_log(cur, booking, rooms)
+        # Notification enqueue is independent and remains non-blocking.
+        if notifications == "immediate":
+            allocation_whatsapp.enqueue_safely(cur, booking, rooms, history_id)
+        bump_allotments_version(cur)
+        if sheets_sync.is_configured():
+            sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
+        conn.commit()
+        return {"status": "allocated", "participants": booking["males"] + booking["females"], "history_id": history_id}
+    except Exception:
+        if conn is not None:
+            try: conn.rollback()
+            except Exception: pass
+        raise
+    finally:
+        bulk_allot.reset_item_context(token)
+        if conn is not None:
+            conn.close()
+
+
+@app.post("/api/admin/bulk-allot")
+def start_bulk_allot():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if not ident or ident.get("role") != "admin":
+        return jsonify(ok=False, error="Only administrators can run Allot All."), 403
+    body = request.get_json(silent=True) or {}
+    if not body.get("password") or not hmac.compare_digest(str(body.get("password")), DESK_PASSWORD):
+        return jsonify(ok=False, error="Administrator password required."), 403
+    mode = body.get("mode", "standard")
+    notifications = body.get("notifications", "deferred")
+    if mode not in ("standard", "simple") or notifications not in ("immediate", "deferred"):
+        return jsonify(ok=False, error="Invalid bulk allocation options."), 400
+    conn = None
+    try:
+        # Refresh verified inventory before creating the durable job. The sync
+        # helper owns its short-lived connection and existing safety rules.
+        if sheets_sync.is_configured():
+            sync_result = sheets_sync.pull_sheet_to_db(get_conn, force=True)
+            if isinstance(sync_result, dict) and sync_result.get("synced") is False:
+                return jsonify(ok=False, error=sync_result.get("reason") or "Verified inventory unavailable."), 503
+        conn = get_conn(); cur = conn.cursor(); lock_for_allotment(cur)
+        cur.execute('SELECT "Payment ID" FROM Registrations WHERE "Merged Into" IS NULL ORDER BY "Registered At", "Payment ID"')
+        payment_ids = [r[0] for r in cur.fetchall()]
+        job = bulk_allot.create_job(cur, mode, notifications, ident.get("username", "admin"), payment_ids)
+        conn.commit()
+        bulk_allot.start(get_conn, _bulk_allocate_one)
+        return jsonify(ok=True, job_id=str(job[0]), request_id=job[1], total_groups=len(payment_ids))
+    except Exception as exc:
+        if conn is not None:
+            try: conn.rollback()
+            except Exception: pass
+        return jsonify(ok=False, error="Bulk allocation is unavailable until its additive migration is applied.", detail=type(exc).__name__), 503
+    finally:
+        if conn is not None: conn.close()
+
+
+@app.get("/api/admin/bulk-allot/status")
+def bulk_allot_status():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if not ident or ident.get("role") != "admin":
+        return jsonify(ok=False, error="Administrator access required."), 403
+    conn = None
+    try:
+        conn = get_conn(); cur = conn.cursor()
+        cur.execute("SELECT id,status,mode,notifications,total_groups,processed_groups,allocated_groups,allocated_participants,capacity_groups,invalid_groups,last_error FROM public.bulk_allot_jobs ORDER BY created_at DESC LIMIT 1")
+        row = cur.fetchone()
+        if not row: return jsonify(ok=True, job=None)
+        keys = ("id","status","mode","notifications","total_groups","processed_groups","allocated_groups","allocated_participants","capacity_groups","invalid_groups","last_error")
+        return jsonify(ok=True, job=dict(zip(keys, [str(row[0]) if i == 0 else v for i,v in enumerate(row)])))
+    except Exception as exc:
+        return jsonify(ok=False, error=type(exc).__name__), 503
+    finally:
+        if conn is not None: conn.close()
+
+
+@app.post("/api/admin/bulk-allot/control")
+def bulk_allot_control():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if not ident or ident.get("role") != "admin":
+        return jsonify(ok=False, error="Administrator access required."), 403
+    body = request.get_json(silent=True) or {}
+    if not body.get("password") or not hmac.compare_digest(str(body.get("password")), DESK_PASSWORD):
+        return jsonify(ok=False, error="Administrator password required."), 403
+    action = body.get("action")
+    if action == "release_notifications":
+        conn = None
+        try:
+            conn = get_conn(); cur = conn.cursor()
+            cur.execute("SELECT id FROM public.bulk_allot_jobs WHERE status='completed' AND notifications='deferred' ORDER BY created_at DESC LIMIT 1 FOR UPDATE")
+            row = cur.fetchone()
+            if not row:
+                return jsonify(ok=False, error="No completed deferred job."), 404
+            cur.execute("SELECT i.payment_id,i.history_id FROM public.bulk_allot_items i WHERE i.job_id=%s AND i.status='allocated'", (row[0],))
+            for pid, history_id in cur.fetchall():
+                booking = find_booking(cur, pid)
+                rooms = rooms_of(cur, pid)
+                if booking and rooms and history_id:
+                    allocation_whatsapp.enqueue_safely(cur, booking, rooms, history_id)
+            cur.execute("UPDATE public.bulk_allot_jobs SET notifications='immediate', updated_at=NOW() WHERE id=%s", (row[0],))
+            conn.commit()
+            return jsonify(ok=True, released=True)
+        except Exception as exc:
+            if conn is not None:
+                try: conn.rollback()
+                except Exception: pass
+            return jsonify(ok=False, error=type(exc).__name__), 503
+        finally:
+            if conn is not None: conn.close()
+    target = {"pause": "paused", "resume": "running", "cancel": "cancelled"}.get(action)
+    if not target:
+        return jsonify(ok=False, error="Invalid action."), 400
+    conn = None
+    try:
+        conn = get_conn(); cur = conn.cursor()
+        cur.execute("UPDATE public.bulk_allot_jobs SET status=%s, updated_at=NOW(), finished_at=CASE WHEN %s='cancelled' THEN NOW() ELSE finished_at END WHERE status IN ('queued','running','paused') RETURNING id", (target, target))
+        row = cur.fetchone(); conn.commit()
+        return jsonify(ok=True, changed=bool(row), status=target)
+    except Exception as exc:
+        if conn is not None:
+            try: conn.rollback()
+            except Exception: pass
+        return jsonify(ok=False, error=type(exc).__name__), 503
+    finally:
+        if conn is not None: conn.close()
+
+
 @app.get("/api/allotments")
 def list_allotments():
     """Return all currently allotted groups with group name, email, rooms, and timestamps."""
@@ -2990,6 +3167,11 @@ def recovery_monitor():
 recovery_worker.start(get_conn)
 allocation_emails.start_embedded_worker()
 allocation_whatsapp.start_embedded_worker()
+if os.environ.get("BULK_ALLOT_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
+    try:
+        bulk_allot.start(get_conn, _bulk_allocate_one)
+    except Exception:
+        app.logger.exception("Bulk allot worker startup failed")
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
