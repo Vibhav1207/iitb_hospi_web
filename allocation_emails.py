@@ -27,6 +27,17 @@ def _one_line(value):
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
+def _db_error_details(exc):
+    """Return safe database diagnostics without logging SQL or row data."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    diag = getattr(exc, "diag", None)
+    column = getattr(diag, "column_name", None) if diag else None
+    if not column:
+        match = re.search(r"\bcolumn\s+[\\\"']?([A-Za-z_][A-Za-z0-9_]*)", str(exc), re.I)
+        column = match.group(1) if match else None
+    return type(exc).__name__, str(sqlstate or "unknown"), str(column or "unknown")
+
+
 def _message(booking, rooms):
     leader = _one_line(booking.get("name")) or "Team lead"
     group = _one_line(booking.get("team")) or leader
@@ -351,7 +362,9 @@ def run_forever(get_conn=_connect):
                 _deliver(get_conn, job)
                 continue
         except Exception as exc:
-            log.error("Allocation email worker poll failed error=%s", type(exc).__name__)
+            error, sqlstate, column = _db_error_details(exc)
+            log.error("Allocation email worker poll failed error=%s sqlstate=%s column=%s",
+                      error, sqlstate, column)
             wait = 5
         time.sleep(wait)
 
