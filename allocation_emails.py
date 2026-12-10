@@ -1,4 +1,4 @@
-"""Durable, asynchronous SMTP notices for newly allotted bookings."""
+"""Durable, asynchronous email notices for newly allotted bookings."""
 
 import logging
 import math
@@ -11,6 +11,7 @@ import time
 from contextlib import contextmanager
 from email.message import EmailMessage
 from email.utils import formataddr
+from functools import lru_cache
 
 
 log = logging.getLogger(__name__)
@@ -19,8 +20,14 @@ _worker_running = False
 MAX_ATTEMPTS = 8
 
 
+def _provider():
+    return os.getenv("ALLOCATION_EMAIL_PROVIDER", "smtp").strip().lower()
+
+
 def configured():
-    return bool(os.environ.get("SMTP_HOST") and os.environ.get("ALLOCATION_EMAIL_FROM"))
+    if _provider() == "ses":
+        return bool(os.getenv("AWS_REGION", "").strip() and os.getenv("SENDER_EMAIL", "").strip())
+    return _provider() == "smtp" and bool(os.getenv("SMTP_HOST") and os.getenv("ALLOCATION_EMAIL_FROM"))
 
 
 def _one_line(value):
@@ -196,8 +203,8 @@ def recover(get_conn, after_id=0):
                         if booking and rooms:
                             if not enqueue(cur, booking, rooms, i):
                                 log.warning("Allocation email recovery invalid recipient event=%s", i)
-                                continue
-                            recovered.append(i)
+                            else:
+                                recovered.append(i)
                     cur.execute("DELETE FROM public.app_settings WHERE key=%s", (key,))
             except Exception as exc:
                 log.error("Allocation email recovery failed event=%s error=%s", i, type(exc).__name__)
@@ -210,7 +217,79 @@ class Superseded(Exception):
     pass
 
 
+class SESFailure(Exception):
+    def __init__(self, reason, *, permanent=False, cooldown=0):
+        super().__init__(reason)
+        self.permanent = permanent
+        self.cooldown = cooldown
+
+
+@lru_cache(maxsize=1)
+def _ses_client(region):
+    import boto3
+    from botocore.config import Config
+    return boto3.client("sesv2", region_name=region, config=Config(
+        connect_timeout=3, read_timeout=8, max_pool_connections=4,
+        retries={"total_max_attempts": 1},
+    ))
+
+
+def _send_ses(recipient, subject, body, check_current):
+    from botocore.exceptions import (
+        ClientError, CredentialRetrievalError, NoCredentialsError, PartialCredentialsError,
+    )
+
+    sender = os.environ["SENDER_EMAIL"].strip()
+    if not re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+", sender):
+        raise SESFailure("ses_sender_configuration", cooldown=300)
+    display = _one_line(os.getenv("SENDER_DISPLAY_NAME", "Techfest Hospitality"))
+    try:
+        client = _ses_client(os.environ["AWS_REGION"].strip())
+        if check_current:
+            check_current()
+        result = client.send_email(
+            FromEmailAddress=formataddr((display, sender)),
+            Destination={"ToAddresses": [recipient]},
+            Content={"Simple": {
+                "Subject": {"Data": subject, "Charset": "UTF-8"},
+                "Body": {"Text": {"Data": body, "Charset": "UTF-8"}},
+            }},
+        )
+    except (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError):
+        raise SESFailure("ses_credentials", cooldown=300) from None
+    except ClientError as exc:
+        failure = exc.response.get("Error", {})
+        code = failure.get("Code")
+        detail = failure.get("Message", "").lower()
+        if ("daily" in detail and ("quota" in detail or "sending" in detail)) or code in (
+            "LimitExceededException", "DailyMessageQuotaExceeded"
+        ):
+            raise SESFailure("ses_quota", cooldown=3600) from None
+        if code in ("TooManyRequestsException", "Throttling", "ThrottlingException"):
+            raise SESFailure("ses_throttled", cooldown=15) from None
+        if code in ("AccessDenied", "AccessDeniedException", "InvalidClientTokenId", "InvalidAccessKeyId",
+                    "UnrecognizedClientException", "ExpiredToken", "ExpiredTokenException",
+                    "SignatureDoesNotMatch", "InvalidSignatureException", "AccountSuspendedException",
+                    "SendingPausedException", "MailFromDomainNotVerifiedException") or any(
+                        term in detail for term in ("not verified", "sandbox")
+                    ):
+            raise SESFailure("ses_configuration_or_authorization", cooldown=300) from None
+        if code in ("MessageRejected", "BadRequestException") and any(
+            term in detail for term in ("invalid recipient", "invalid email address", "invalid address",
+                                         "missing final '@domain'", "local address contains")
+        ):
+            raise SESFailure("ses_invalid_recipient", permanent=True) from None
+        if code in ("MessageRejected", "BadRequestException", "NotFoundException"):
+            raise SESFailure("ses_rejected_review_required", cooldown=300) from None
+        raise SESFailure("ses_service_failure") from None
+    if not result.get("MessageId"):
+        raise SESFailure("ses_missing_acceptance_id")
+    return result["MessageId"]
+
+
 def _send(recipient, subject, body, event_key, check_current=None):
+    if _provider() == "ses":
+        return _send_ses(recipient, subject, body, check_current)
     sender = os.environ["ALLOCATION_EMAIL_FROM"].strip()
     host = os.environ["SMTP_HOST"]
     msg = EmailMessage()
@@ -241,9 +320,10 @@ def _send(recipient, subject, body, event_key, check_current=None):
 
 
 def _rate():
-    rate = float(os.environ.get("SMTP_MAX_PER_SECOND", "1"))
+    setting = "SES_MAX_PER_SECOND" if _provider() == "ses" else "SMTP_MAX_PER_SECOND"
+    rate = float(os.getenv(setting, "1"))
     if not math.isfinite(rate) or rate <= 0:
-        raise ValueError("Invalid SMTP_MAX_PER_SECOND")
+        raise ValueError(f"Invalid {setting}")
     return rate
 
 
@@ -251,12 +331,15 @@ def _claim(get_conn):
     # The shared gate uses the existing settings table, independent of web
     # connections. Reserve only when a job is due. Never sleep under a lock.
     interval = 1 / _rate()
+    # Fail before calling SES if its acceptance metadata migration is missing.
+    unsent = "AND provider_message_id IS NULL" if _provider() == "ses" else ""
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(f"""
             SELECT id, event_key, recipient, subject, body, attempts, payment_id
             FROM public.allocation_email_outbox
-            WHERE (status='pending' AND next_attempt_at <= NOW())
-               OR (status='sending' AND locked_at < NOW() - INTERVAL '2 minutes')
+            WHERE ((status='pending' AND next_attempt_at <= NOW())
+               OR (status='sending' AND locked_at < NOW() - INTERVAL '2 minutes'))
+               {unsent}
             ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
         """)
         job = cur.fetchone()
@@ -302,13 +385,22 @@ def _deliver(get_conn, job):
         with get_conn() as conn, conn.cursor() as cur:
             _current(cur, key, pid, attempt)
 
-    delay = 0
+    delay = cooldown = 0
+    message_id = None
     try:
         check_current()
-        _send(recipient, subject, body, key, check_current)
+        message_id = _send(recipient, subject, body, key, check_current)
     except Superseded:
         status, error = "failed", "superseded"
         log.info("Allocation email superseded event=%s", key)
+    except SESFailure as exc:
+        error = str(exc)
+        cooldown = exc.cooldown
+        retry = not exc.permanent and (cooldown >= 300 or attempt < MAX_ATTEMPTS)
+        status = "pending" if retry else "failed"
+        delay = max(cooldown, min(15 * 2 ** min(previous, 7), 1800)) if retry else 0
+        log.warning("Allocation email event=%s attempt=%d status=%s retry_seconds=%d error=%s",
+                    key, attempt, status, delay, error)
     except Exception as exc:
         # SMTP exceptions can contain recipient addresses and provider text.
         code = getattr(exc, "smtp_code", None)
@@ -319,15 +411,26 @@ def _deliver(get_conn, job):
                     key, attempt, status, delay, error)
     else:
         status, error = "sent", None
-        log.info("Allocation email accepted by SMTP server event=%s attempt=%d", key, attempt)
+        log.info("Allocation email accepted provider=%s event=%s attempt=%d", _provider(), key, attempt)
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("""
+        acceptance = ", provider_message_id=%s" if _provider() == "ses" and status == "sent" else ""
+        params = (status, error, status == "sent", delay, job_id, attempt)
+        if acceptance:
+            params = params[:4] + (message_id,) + params[4:]
+        cur.execute(f"""
             UPDATE public.allocation_email_outbox
             SET status=%s, locked_at=NULL, updated_at=NOW(), last_error=%s,
                 sent_at=CASE WHEN %s THEN NOW() ELSE NULL END,
-                next_attempt_at=NOW() + %s * INTERVAL '1 second'
+                next_attempt_at=NOW() + %s * INTERVAL '1 second'{acceptance}
             WHERE id=%s AND status='sending' AND attempts=%s
-        """, (status, error, status == "sent", delay, job_id, attempt))
+        """, params)
+        if cooldown and cur.rowcount:
+            cur.execute("""
+                INSERT INTO public.app_settings AS gate (key, value)
+                VALUES ('allocation_email_next_send',(extract(epoch FROM clock_timestamp()) + %s)::text)
+                ON CONFLICT (key) DO UPDATE SET value=greatest(
+                    gate.value::double precision, EXCLUDED.value::double precision)::text
+            """, (cooldown,))
 
 
 def send_pending_once(get_conn):
@@ -346,7 +449,7 @@ def _connect():
 
 def run_forever(get_conn=_connect):
     if not configured() or (get_conn is _connect and not os.environ.get("DATABASE_URL")):
-        raise RuntimeError("Configure SMTP_HOST, ALLOCATION_EMAIL_FROM and DATABASE_URL")
+        raise RuntimeError("Configure the selected allocation email provider and DATABASE_URL")
     next_recovery = 0
     after_id = 0
     while True:

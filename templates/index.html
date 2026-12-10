@@ -22,7 +22,6 @@
     <summary>Disaster Recovery</summary>
     <pre id="drStatus" aria-live="polite"></pre>
     <button type="button" data-dr="database_only">Use verified database inventory</button>
-    <button type="button" data-dr="manual">Prepare manual Sheets handoff</button>
     <button type="button" data-dr="pause">Pause allotments</button>
     <button type="button" data-dr="retry">Retry verification</button>
     <div id="drConflicts"></div>
@@ -148,7 +147,7 @@
               <div style="display:flex;gap:8px;align-items:center">
                 {% if is_admin %}
                 <button id="fixManualBtn" class="secondary sm" type="button" onclick="runFixManual()"
-                  title="Sync allotment highlights and prepare sorted Manual emergency sheet">Fix</button>
+                  title="Sync allotment highlights and prepare the sorted registration roster">Fix</button>
                 {% endif %}
                 <button class="secondary sm" type="button" onclick="loadRegistrations()">Refresh</button>
               </div>
@@ -510,7 +509,14 @@
     async function loadStats() {
       try {
         const res = await fetch("/api/stats");
-        if (!res.ok) return;
+        if (!res.ok) {
+          const banner = document.getElementById("drWarning");
+          if (banner) {
+            banner.hidden = false;
+            banner.textContent = "Status unavailable. Verify allocation authority before issuing rooms.";
+          }
+          return;
+        }
         const s = await res.json();
         if (s.recovery) {
           const banner = document.getElementById("drWarning");
@@ -1321,7 +1327,6 @@
           `This will:\n` +
           `1. Sync light-green highlighting on "Registrations" for all ${preData.allotted_count} committed allotted Payment IDs (without reordering "Registrations").\n` +
           `2. Copy "Registrations" into "Manual" with allotted green rows at the top and pending non-green rows at the bottom.\n\n` +
-          `IMPORTANT: Before starting emergency manual allotments, operators MUST stop automated allotments to prevent double-booking.\n\n` +
           `Proceed?`;
         if (!confirm(msg)) return;
 
@@ -1336,11 +1341,10 @@
           return;
         }
         alert(
-          `Manual emergency list prepared.\n` +
+          `Registration roster prepared.\n` +
           `Total rows: ${data.total_rows}\n` +
           `Allotted (top, green): ${data.allotted_rows}\n` +
-          `Pending (bottom): ${data.pending_rows}\n\n` +
-          `Reminder: Stop automated allotments before beginning emergency manual allotments.`
+          `Pending (bottom): ${data.pending_rows}\n`
         );
       } catch (e) {
         alert("Network error while preparing Manual sheet.");

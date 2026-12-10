@@ -44,7 +44,7 @@ class RecoveryIntegration(unittest.TestCase):
             for migration in ("allotment_history","runtime_tables","outbox_and_sync_state",
                               "phase3_consistency","allocation_transfer","counter_displays",
                               "allocation_emails","allocation_whatsapp","disaster_recovery",
-                              "disaster_recovery_completion"):
+                              "disaster_recovery_completion","backup_recovery","backup_phase2"):
                 conn.execute((root/("migrate_"+migration+".sql")).read_text(encoding="utf8"))
 
     @classmethod
@@ -159,9 +159,9 @@ class RecoveryIntegration(unittest.TestCase):
             c.rollback()
             cur = c.cursor()
             dr.authorize(cur)
-            # B2: the commit-time expiry test covers the short TTL window only.
-            cur.execute("UPDATE dr_control SET valid_until=clock_timestamp()+interval '200 milliseconds', "
-                        "extended_until=NULL")
+            # Keep the short TTL fresh while the extended window expires.
+            cur.execute("UPDATE dr_control SET valid_until=clock_timestamp()+interval '1 minute', "
+                        "extended_until=clock_timestamp()+interval '200 milliseconds'")
             cur.execute("""INSERT INTO allocations("Hostel Name","Room Number","Mem 1") VALUES ('H',1,'pay_dr_1')""")
             time.sleep(.25)
             with self.assertRaises(psycopg.errors.ObjectNotInPrerequisiteState):
@@ -183,6 +183,12 @@ class RecoveryIntegration(unittest.TestCase):
         with self.assertRaises(dr.Paused):
             sheets._push_allocations_sync(app.get_conn)
         headers = {"Authorization":"Bearer test-only"}
+        monitor = "/api/webhooks/recovery-monitor"
+        full = c.post(monitor,json={},headers=headers).json
+        self.assertEqual(full["generation"],generation)
+        self.assertEqual(len(full["census"]["groups"]),7000)
+        known = c.post(monitor,json={"known_generation":generation},headers=headers).json
+        self.assertEqual(known,{"ok":True,"mode":"MANUAL_SHEETS","generation":generation})
         body = {"action":"sealed","generation":generation,"rows":[{"Hostel Name":"H","Room Number":1,"Mem 1":"pay_dr_7"}],
                 "journal":[["op-1"]]}
         for _ in range(2):
@@ -194,3 +200,47 @@ class RecoveryIntegration(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM dr_manual_sessions").fetchone()[0],1)
             self.assertEqual(conn.execute("SELECT count(*) FROM allocation_email_outbox").fetchone()[0],0)
 
+
+    def test_phase2_census_schema_and_atomic_merge_import(self):
+        with psycopg.connect(self.url) as conn:
+            conn.execute('UPDATE registrations SET "Merged Into"=%s WHERE "Payment ID"=%s',('pay_dr_2','pay_dr_3'))
+        c=app.app.test_client()
+        response=c.post("/api/disaster-recovery",headers=self.admin,json={"action":"manual","generation":1,"confirm":True})
+        generation=response.json["control"]["generation"]
+        headers={"Authorization":"Bearer test-only"}
+        grant=c.post("/api/webhooks/recovery-monitor",headers=headers,json={}).json
+        census=grant["census"]
+        self.assertEqual(census["schema_version"],2)
+        self.assertEqual(census["generation"],generation)
+        self.assertIn("fill_order",census)
+        self.assertNotIn("Email",census["registrations"][0])
+        self.assertEqual(census["room_details"][0]["capacity"],5)
+        merge={"operation_id":"merge-1","leader_payment_id":"pay_dr_1","member_payment_ids":["pay_dr_2","pay_dr_3"],"previous_merged_into":{"pay_dr_2":None,"pay_dr_3":"pay_dr_2"}}
+        body={"action":"sealed","generation":generation,"rows":[{"Hostel Name":"H","Room Number":1,"Mem 1":"pay_dr_1","Mem 2":"pay_dr_1","Mem 3":"pay_dr_1"}],"journal":[["merge-1"]],"merges":[merge]}
+        r=c.post("/api/webhooks/recovery-monitor",headers=headers,json=body)
+        self.assertEqual(r.status_code,200,r.json)
+        self.assertTrue(c.post("/api/webhooks/recovery-monitor",headers=headers,json=body).json["duplicate"])
+        with psycopg.connect(self.url) as conn:
+            self.assertEqual(conn.execute('SELECT "Merged Into" FROM registrations WHERE "Payment ID"=%s',('pay_dr_2',)).fetchone()[0],"pay_dr_1")
+        body["merges"]=[]
+        self.assertEqual(c.post("/api/webhooks/recovery-monitor",headers=headers,json=body).status_code,409)
+
+    def test_phase2_incompatible_rpc_does_not_fence(self):
+        with psycopg.connect(self.url) as conn:
+            r=conn.execute("SELECT dr_prepare_manual('invalid',99)").fetchone()[0]
+            self.assertFalse(r["ok"])
+            self.assertEqual(conn.execute("SELECT mode FROM dr_control").fetchone()[0],"NORMAL")
+
+    def test_phase2_invalid_merge_rolls_back_and_fence_stays_closed(self):
+        c=app.app.test_client()
+        r=c.post("/api/disaster-recovery",headers=self.admin,json={"action":"manual","generation":1,"confirm":True})
+        generation=r.json["control"]["generation"]
+        merge={"operation_id":"bad-merge","leader_payment_id":"pay_dr_1","member_payment_ids":["pay_dr_2","pay_dr_2"],"previous_merged_into":{"pay_dr_2":None}}
+        body={"action":"sealed","generation":generation,"rows":[{"Hostel Name":"H","Room Number":1,"Mem 1":"pay_dr_1"}],"journal":[],"merges":[merge]}
+        self.assertEqual(c.post("/api/webhooks/recovery-monitor",headers={"Authorization":"Bearer test-only"},json=body).status_code,409)
+        with psycopg.connect(self.url) as conn:
+            self.assertFalse(conn.execute('SELECT "Merged Into" FROM registrations WHERE "Payment ID"=%s',('pay_dr_2',)).fetchone()[0])
+            self.assertEqual(conn.execute('SELECT mode FROM dr_control').fetchone()[0],"MANUAL_SHEETS")
+            with self.assertRaises(psycopg.Error):
+                conn.execute("SELECT set_config('hospi.dr_merge_import',%s,true)",(str(generation),))
+                conn.execute('UPDATE registrations SET "Name"=%s WHERE "Payment ID"=%s',('invalid','pay_dr_2'))

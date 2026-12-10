@@ -2723,7 +2723,7 @@ def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
         if s["mode"] != "NORMAL":
             # B2: a verified, administrator- or worker-extended database window
             # keeps the database inventory authoritative without Sheets access.
-            return {"ok": s["mode"] == "DATABASE_ONLY" and (s["fresh"] or s["extended"]),
+            return {"ok": s["mode"] == "DATABASE_ONLY" and dr.database_allowed(s),
                     "generation": generation, "error": "Live room validation paused. " + s["reason"]}
         if not is_configured():
             return {"ok": False, "error": "Missing Sheets configuration."}

@@ -57,13 +57,17 @@ def status(get_conn):
         return state(cur)
 
 
+def database_allowed(s):
+    return not s["blocked"] and (s["extended"] if s["inventory_source"] == "database" else s["fresh"])
+
+
 def authorize(cur, expected=None, inbound=False):
     s = state(cur, "FOR SHARE")
     if expected is not None and expected != s["generation"]:
         raise Paused("Authority changed during validation. Retry the request.")
     if s["mode"] == "NORMAL":
         return
-    if not inbound and s["mode"] == "DATABASE_ONLY" and (s["fresh"] or s["extended"]):
+    if not inbound and s["mode"] == "DATABASE_ONLY" and database_allowed(s):
         cur.execute("SELECT set_config('hospi.dr_generation',%s,true)", (str(s["generation"]),))
         return
     raise Paused("Allotment paused. " + s["reason"])
@@ -183,16 +187,9 @@ def verify_database_inventory(cur):
     ''')
     if int(cur.fetchone()[0] or 0):
         errors.append("Room is over capacity")
-    cur.execute('''
-        SELECT count(*) FROM (
-          SELECT pid FROM public.allocations
-          CROSS JOIN LATERAL unnest(ARRAY["Mem 1","Mem 2","Mem 3","Mem 4","Mem 5"]) AS m(pid)
-          WHERE pid IS NOT NULL AND pid <> ''
-          GROUP BY pid HAVING count(DISTINCT ("Hostel Name","Room Number")) > 1
-        ) x
-    ''')
-    if int(cur.fetchone()[0] or 0):
-        errors.append("Participant is allotted to more than one room")
+    invalid = group_errors(cur)
+    if invalid:
+        errors.append("Incorrect registered bed totals for " + ", ".join(invalid[:5]))
     return (not errors), errors
 
 
@@ -317,3 +314,34 @@ def group_errors(cur):
         WHERE (b.boys,b.girls) IS DISTINCT FROM (g.boys,g.girls) ORDER BY b.leader
     """)
     return [r[0] for r in cur.fetchall()]
+
+
+def import_emergency_merges(cur, generation, merges):
+    """Only merge metadata, in the sealed allocation import transaction."""
+    if not isinstance(merges,list):
+        raise ValueError("merges must be a list")
+    cur.execute('SELECT "Payment ID","Merged Into" FROM registrations ORDER BY "Payment ID" FOR UPDATE')
+    current = dict(cur.fetchall())
+    cur.execute("SELECT census FROM dr_manual_sessions WHERE generation=%s",(generation,))
+    grant = cur.fetchone()[0]
+    allowed = {g[0] for g in grant["groups"]}
+    seen, operations = set(), set()
+    updates = []
+    for merge in merges:
+        if not isinstance(merge,dict): raise ValueError("Invalid merge")
+        leader, members, op = merge.get("leader_payment_id"),merge.get("member_payment_ids"),merge.get("operation_id")
+        if not isinstance(op,str) or not op or op in operations or leader not in allowed or current.get(leader):
+            raise ValueError("Invalid merge leader or operation")
+        operations.add(op)
+        previous = merge.get("previous_merged_into")
+        if not isinstance(members,list) or not members or not all(isinstance(m,str) for m in members) or not isinstance(previous,dict) or set(previous)!=set(members): raise ValueError("Invalid merge members")
+        for member in members:
+            if member == leader or member not in allowed or member in seen or (current.get(member) or None) != (previous.get(member) or None) or (previous.get(member) and previous[member] not in members):
+                raise ValueError("Conflicting merge ownership")
+            if member in [x[1] for x in updates] or any(parent==member and child not in members for child,parent in current.items()):
+                raise ValueError("Cannot merge a leader with existing children")
+            seen.add(member);current[member]=leader;updates.append((leader,member))
+    cur.execute("SELECT set_config('hospi.dr_merge_import',%s,true)",(str(generation),))
+    for leader,member in updates:
+        cur.execute('UPDATE registrations SET "Merged Into"=%s WHERE "Payment ID"=%s',(leader,member))
+    cur.execute("SELECT set_config('hospi.dr_merge_import','',true)")
