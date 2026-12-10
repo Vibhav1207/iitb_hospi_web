@@ -507,6 +507,8 @@
     }
 
     async function loadStats() {
+      if (loadStats.inFlight) return;
+      loadStats.inFlight = true;
       try {
         const res = await fetch("/api/stats");
         if (!res.ok) {
@@ -531,24 +533,31 @@
           `<div>Free beds – <span class="boys-val">Boys: ${s.Boys.free_beds}/${s.Boys.total_beds}</span>${bFallback}</div>` +
           `<div><span class="girls-val">Girls: ${s.Girls.free_beds}/${s.Girls.total_beds}</span>${gFallback}</div>`;
       } catch (e) { }
+      finally { loadStats.inFlight = false; }
     }
 
     let allotmentsEtag = "";
     let lastLogsRenderKey = "";
 
     async function fetchAllotmentsConditional() {
+      if (fetchAllotmentsConditional.inFlight) return { notModified: true };
+      fetchAllotmentsConditional.inFlight = true;
       const headers = {};
-      if (allotmentsEtag) headers["If-None-Match"] = allotmentsEtag;
-      const res = await fetch("/api/allotments", { headers });
-      if (res.status === 401) { window.location.href = "/desk/login"; throw new Error("Unauthorized"); }
-      if (res.status === 304) return { notModified: true };
-      const etag = res.headers.get("ETag");
-      if (etag) allotmentsEtag = etag;
-      const text = await res.text();
       try {
-        return JSON.parse(text);
-      } catch (e) {
-        return { ok: false, error: `Server answered HTTP ${res.status} with non-JSON reply.` };
+        if (allotmentsEtag) headers["If-None-Match"] = allotmentsEtag;
+        const res = await fetch("/api/allotments", { headers });
+        if (res.status === 401) { window.location.href = "/desk/login"; throw new Error("Unauthorized"); }
+        if (res.status === 304) return { notModified: true };
+        const etag = res.headers.get("ETag");
+        if (etag) allotmentsEtag = etag;
+        const text = await res.text();
+        try {
+          return JSON.parse(text);
+        } catch (e) {
+          return { ok: false, error: `Server answered HTTP ${res.status} with non-JSON reply.` };
+        }
+      } finally {
+        fetchAllotmentsConditional.inFlight = false;
       }
     }
 
