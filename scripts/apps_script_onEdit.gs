@@ -136,7 +136,7 @@ function onSheetEdit(e) {
   // committed state while the full worksheet was being read. Retry the same
   // signed request briefly; the nonce is not consumed for a deferred attempt.
   for (var attempt = 0; attempt < 3; attempt++) {
-    response = UrlFetchApp.fetch(url, {
+    try { response = UrlFetchApp.fetch(url, {
       method: "post",
       contentType: "application/json",
       payload: rawBody,
@@ -149,6 +149,7 @@ function onSheetEdit(e) {
       muteHttpExceptions: true
     });
     status = response.getResponseCode();
+    } catch (err) { status = 0; }
     if (isAllocTab && (status === 409 || status === 503) && attempt < 2) {
       Utilities.sleep(350 + attempt * 300);
       continue;
@@ -159,7 +160,7 @@ function onSheetEdit(e) {
 
   // Detect failed webhook requests. B4: keep the event durably so drFlushWebhooks
   // can replay it with a fresh timestamp and nonce and the same operation id.
-  if (status < 200 || status >= 300) {
+  if (!drWebhookAccepted(response)) {
     if (typeof drQueueWebhook === "function") {
       drQueueWebhook(payloadObj, "HTTP " + status);
       console.warn("Webhook queued for replay: HTTP " + status + " | Tab: " + tabName);
@@ -211,7 +212,8 @@ function onSheetChange(e) {
     return v.length === 1 ? "0" + v : v;
   }).join("");
 
-  var res = UrlFetchApp.fetch(url, {
+  var res;
+  try { res = UrlFetchApp.fetch(url, {
     method: "post",
     contentType: "application/json",
     payload: rawBody,
@@ -222,5 +224,14 @@ function onSheetChange(e) {
     },
     muteHttpExceptions: true
   });
-  console.log("onSheetChange(" + ct + ") -> HTTP " + res.getResponseCode());
+  } catch (err) {}
+  if (!drWebhookAccepted(res)) {
+    if (typeof drQueueWebhook !== "function") throw Error("Discovery webhook failed");
+    drQueueWebhook(JSON.parse(rawBody), "Discovery webhook failed");
+  }
+}
+function drWebhookAccepted(response) {
+  if (!response || response.getResponseCode() < 200 || response.getResponseCode() >= 300) return false;
+  try { return JSON.parse(response.getContentText()).ok === true; }
+  catch (err) { return false; }
 }

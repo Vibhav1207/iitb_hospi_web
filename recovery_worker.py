@@ -72,6 +72,8 @@ def tick(get_conn):
                          "AND checkpoint IN ('probe','replay') AND (next_probe IS NULL OR next_probe<=now())")
         row = election.fetchone()
         if not row:
+            if dr.state(election)["mode"] == "NORMAL" and sheets._claim_check_pending(get_conn):
+                sheets.wake_outbox_worker(get_conn)
             return
         generation = row[0]
         token = dr.replaying.set(generation)

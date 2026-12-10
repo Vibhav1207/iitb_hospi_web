@@ -1,5 +1,7 @@
 # Disaster Recovery Audit — iitb_hospi_web
 
+> Historical document. For current deployment and event-day instructions see [Backup recovery implementation](BACKUP_RECOVERY_IMPLEMENTATION.md).
+
 Audit date: 2026-12-09
 Audited source: GitHub `Vibhav1207/iitb_hospi_web`, branch `main` at `b4c4d88`
 Auditor environment: isolated Linux VM, PostgreSQL 16.2 (temporary cluster), mocked Google Sheets
