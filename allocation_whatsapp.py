@@ -62,6 +62,8 @@ TEMPORARY_ERROR_CODES = frozenset({
 
 
 def configured():
+    if os.environ.get("WHATSAPP_ENABLED", "false").strip().lower() not in ("1", "true", "yes"):
+        return False
     provider = os.environ.get("WHATSAPP_PROVIDER", "meta").strip().lower()
     if provider == "meta":
         return bool(
@@ -628,7 +630,7 @@ def run_forever(get_conn=_connect):
 def start_embedded_worker():
     """Start once at web process initialization. Requests never start or wake it."""
     global _worker_running
-    worker_mode = os.environ.get("WHATSAPP_WORKER", os.environ.get("ALLOCATION_EMAIL_WORKER", "embedded"))
+    worker_mode = os.environ.get("WHATSAPP_WORKER", "disabled").strip().lower()
     if not configured() or worker_mode != "embedded":
         return
     with _worker_lock:

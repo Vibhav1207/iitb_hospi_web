@@ -29,6 +29,7 @@ ROOMS = [
 
 def _wa_env(**extra):
     env = {
+        "WHATSAPP_ENABLED": "true",
         "WHATSAPP_PROVIDER": "meta",
         "WHATSAPP_ACCESS_TOKEN": "test_wa_token",
         "WHATSAPP_PHONE_NUMBER_ID": "1234567890",
