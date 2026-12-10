@@ -32,7 +32,35 @@ def _check(cur, generation, kind, observed, desired):
     return False
 
 
+def maintain_database_authority(get_conn):
+    """B2: re-validate the database inventory and refresh the short TTL.
+
+    Runs in its own short transaction that commits before any Sheets call, so
+    the recovery transaction never holds a dr_control row lock over network I/O.
+    """
+    with dr.transaction(get_conn) as cur:
+        cur.execute("SELECT mode, coalesce(extended_until > clock_timestamp(),false), blocked "
+                    "FROM public.dr_control WHERE singleton")
+        current = cur.fetchone()
+        if not current or current[0] != "DATABASE_ONLY" or current[2]:
+            return
+        ok, errors = dr.verify_database_inventory(cur)
+        if ok and current[1]:
+            cur.execute("UPDATE public.dr_control SET valid_until=clock_timestamp()+%s * interval '1 second' "
+                        "WHERE singleton AND mode='DATABASE_ONLY' AND inventory_source='database' "
+                        "AND NOT blocked AND extended_until > clock_timestamp()",
+                        (max(1,min(3600,int(os.getenv("DR_INVENTORY_TTL_SECONDS","300")))),))
+        elif not ok:
+            cur.execute("UPDATE public.dr_control SET blocked=true, reason=%s WHERE singleton",
+                        ("Database inventory failed validation: " + "; ".join(errors[:3]),))
+            dr.transition(cur,"RECOVERING","Database inventory failed validation","probe")
+        else:
+            cur.execute("UPDATE public.dr_control SET reason=%s WHERE singleton AND mode='DATABASE_ONLY'",
+                        ("Extended database authority expired. An administrator must verify the room inventory.",))
+
+
 def tick(get_conn):
+    maintain_database_authority(get_conn)
     with dr.transaction(get_conn) as election:
         election.execute("SELECT pg_try_advisory_xact_lock(hashtext('hospi_dr_recovery'))")
         if not election.fetchone()[0]:

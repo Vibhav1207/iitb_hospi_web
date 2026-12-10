@@ -1,4 +1,24 @@
 (() => {
+  // Staff banner: works without the admin panel and without authentication.
+  const warning = document.getElementById("drWarning");
+  async function banner() {
+    if (!warning) return;
+    try {
+      const response = await fetch("/api/recovery-status", {cache:"no-store"});
+      const data = await response.json();
+      if (!data.enabled || data.mode === "NORMAL") { warning.hidden = true; return; }
+      const age = data.inventory_age_seconds == null ? "unknown" : Math.round(data.inventory_age_seconds) + " s";
+      warning.textContent = data.mode + ": " + data.reason +
+        " Inventory source: " + data.inventory_source + " (age " + age + "). " +
+        (data.automatic ? "Automatic allotments continue." : "Automatic allotments are paused.");
+      warning.hidden = false;
+    } catch (error) {
+      warning.hidden = true;
+    }
+  }
+  banner();
+  setInterval(banner, 60000);
+
   const panel = document.getElementById("drPanel");
   if (!panel) return;
   const url = "/api/disaster-recovery";

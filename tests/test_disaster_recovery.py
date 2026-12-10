@@ -43,7 +43,8 @@ class RecoveryIntegration(unittest.TestCase):
             conn.execute((root/"schema_postgres.sql").read_text().split("/* ---------- 2.")[0])
             for migration in ("allotment_history","runtime_tables","outbox_and_sync_state",
                               "phase3_consistency","allocation_transfer","counter_displays",
-                              "allocation_emails","allocation_whatsapp","disaster_recovery"):
+                              "allocation_emails","allocation_whatsapp","disaster_recovery",
+                              "disaster_recovery_completion"):
                 conn.execute((root/("migrate_"+migration+".sql")).read_text(encoding="utf8"))
 
     @classmethod
@@ -158,7 +159,9 @@ class RecoveryIntegration(unittest.TestCase):
             c.rollback()
             cur = c.cursor()
             dr.authorize(cur)
-            cur.execute("UPDATE dr_control SET valid_until=clock_timestamp()+interval '200 milliseconds'")
+            # B2: the commit-time expiry test covers the short TTL window only.
+            cur.execute("UPDATE dr_control SET valid_until=clock_timestamp()+interval '200 milliseconds', "
+                        "extended_until=NULL")
             cur.execute("""INSERT INTO allocations("Hostel Name","Room Number","Mem 1") VALUES ('H',1,'pay_dr_1')""")
             time.sleep(.25)
             with self.assertRaises(psycopg.errors.ObjectNotInPrerequisiteState):
