@@ -1964,6 +1964,41 @@ def _bulk_allocate_one(get_conn, payment_id, mode, notifications="deferred"):
             conn.close()
 
 
+@app.post("/api/admin/email/test")
+def admin_test_email():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if not ident or ident.get("role") != "admin":
+        return jsonify(ok=False, error="Administrator access required."), 403
+    if not allocation_emails.configured():
+        return jsonify(ok=False, error="SMTP delivery is disabled or incomplete."), 409
+    body = request.get_json(silent=True) or {}
+    recipient = str(body.get("recipient") or "").strip()
+    key = str(body.get("idempotency_key") or "").strip()
+    if not allocation_emails.valid_recipient(recipient) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", key):
+        return jsonify(ok=False, error="Provide recipient and an 8-64 character idempotency_key."), 400
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            subject, text = allocation_emails._message(
+                dict(name="Test Participant", team="SMTP configuration test", payment_id="TEST-ONLY"),
+                [dict(hostel="Sample Hostel", room=101, mine=1)])
+            cur.execute("INSERT INTO public.allocation_email_outbox "
+                        "(event_key,payment_id,recipient,subject,body) VALUES (%s,%s,%s,%s,%s) "
+                        "ON CONFLICT (event_key) DO NOTHING",
+                        ("test:" + key, "TEST-ONLY", recipient, "[ADMIN TEST] " + subject, text))
+        conn.commit()
+        return jsonify(ok=True, event_key="test:" + key, status="queued"), 202
+    except Exception:
+        if conn is not None:
+            conn.rollback()
+        app.logger.error("Could not queue SMTP test email")
+        return jsonify(ok=False, error="Could not queue test email."), 503
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 @app.post("/api/admin/bulk-allot")
 def start_bulk_allot():
     ident = getattr(g, "auth_identity", None) or get_auth_identity()

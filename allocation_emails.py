@@ -1,5 +1,6 @@
 """Durable, asynchronous SMTP notices for newly allotted bookings."""
 
+import html
 import logging
 import math
 import os
@@ -19,8 +20,34 @@ _worker_running = False
 MAX_ATTEMPTS = 8
 
 
+def _flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _sender():
+    return os.environ.get("SMTP_FROM_EMAIL", os.environ.get("ALLOCATION_EMAIL_FROM", "")).strip()
+
+
 def configured():
-    return bool(os.environ.get("SMTP_HOST") and os.environ.get("ALLOCATION_EMAIL_FROM"))
+    return _flag("SMTP_ENABLED") and not _flag("LOAD_TEST_MODE") and bool(
+        os.environ.get("SMTP_HOST") and _sender())
+
+
+def valid_recipient(value):
+    return bool(re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+", str(value or "")))
+
+
+def _html(body):
+    # Escape every participant-controlled value; no remote assets or tracking.
+    paragraphs = "".join("<p style='margin:0 0 16px;white-space:pre-wrap'>" +
+                         html.escape(part) + "</p>" for part in body.split("\n\n"))
+    return ("<!doctype html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'>"
+            "</head><body style='margin:0;background:#edf2f7;font-family:Arial,sans-serif;color:#17243b'>"
+            "<main style='max-width:600px;margin:24px auto;background:white;border-radius:12px;overflow:hidden'>"
+            "<header style='background:#102b55;color:white;padding:24px'><strong style='font-size:26px'>"
+            "TECHFEST</strong><br>IIT Bombay | Hospitality</header>"
+            "<section style='padding:24px;line-height:1.6;overflow-wrap:anywhere'>" + paragraphs +
+            "</section></main></body></html>")
 
 
 def _one_line(value):
@@ -39,13 +66,18 @@ def _message(booking, rooms):
     for room in rooms:
         beds = int(room.get("mine") or 0)
         lines.append(f"- {_one_line(room['hostel'])}, room {room['room']} ({beds} {'bed' if beds == 1 else 'beds'})")
-    lines += ["", "Please keep this email or your Payment ID for check-in.", "", "Techfest Hospitality"]
+    lines += ["", "Room access: present your Payment ID and photo ID at the hospitality desk. "
+              "Collect room access instructions from the desk before proceeding to your hostel.",
+              "Please keep this email for check-in. Do not share room access credentials.", "",
+              "Hospitality contact: " + _one_line(os.environ.get(
+                  "HOSPITALITY_CONTACT", "Techfest Hospitality desk, IIT Bombay")),
+              "", "Techfest Hospitality | IIT Bombay"]
     return f"Techfest hospitality room allotment — {group}", "\n".join(lines) + "\n"
 
 
 def eligible(booking):
     recipient = str(booking.get("email") or "").strip()
-    return configured() and bool(re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+", recipient))
+    return configured() and valid_recipient(recipient)
 
 
 @contextmanager
@@ -200,21 +232,33 @@ class Superseded(Exception):
 
 
 def _send(recipient, subject, body, event_key, check_current=None):
-    sender = os.environ["ALLOCATION_EMAIL_FROM"].strip()
+    if not configured():
+        raise RuntimeError("SMTP delivery disabled")
+    if _flag("SMTP_TEST_MODE"):
+        recipient = os.environ.get("SMTP_TEST_INBOX", "").strip()
+        if not valid_recipient(recipient):
+            raise ValueError("SMTP_TEST_INBOX must be a single valid address")
+        subject = "[TEST] " + subject
+    sender = _sender()
     host = os.environ["SMTP_HOST"]
     msg = EmailMessage()
-    msg["From"] = formataddr((os.environ.get("ALLOCATION_EMAIL_FROM_NAME", "Techfest Hospitality"), sender))
+    msg["From"] = formataddr((os.environ.get("SMTP_FROM_NAME", os.environ.get("ALLOCATION_EMAIL_FROM_NAME", "Techfest Hospitality")), sender))
     msg["To"] = recipient
     msg["Subject"] = subject
     msg["Message-ID"] = f"<hospi-{event_key.replace(':', '-')}@{sender.split('@')[-1]}>"
     if host.lower() == "smtp.resend.com":
         msg["Resend-Idempotency-Key"] = event_key
     msg.set_content(body)
+    msg.add_alternative(_html(body), subtype="html")
 
     security = os.environ.get("SMTP_SECURITY", "starttls").lower()
     if security not in ("starttls", "ssl"):
         raise ValueError("SMTP_SECURITY must be 'starttls' or 'ssl'.")
-    port = int(os.environ.get("SMTP_PORT", "465" if security == "ssl" else "587"))
+    if host.lower() == "smtp.gmail.com":
+        security = "starttls"
+        if not os.environ.get("SMTP_USERNAME") or not os.environ.get("SMTP_PASSWORD"):
+            raise ValueError("Gmail SMTP requires username and App Password")
+    port = 587 if host.lower() == "smtp.gmail.com" else int(os.environ.get("SMTP_PORT", "465" if security == "ssl" else "587"))
     client_class = smtplib.SMTP_SSL if security == "ssl" else smtplib.SMTP
     context = ssl.create_default_context()
     options = {"context": context} if security == "ssl" else {}
@@ -241,6 +285,10 @@ def _claim(get_conn):
     # connections. Reserve only when a job is due. Never sleep under a lock.
     interval = 1 / _rate()
     with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE public.allocation_email_outbox SET status='failed', "
+                    "last_error='retry_exhausted', locked_at=NULL, updated_at=NOW() "
+                    "WHERE attempts >= %s AND (status='pending' OR "
+                    "(status='sending' AND locked_at < NOW() - INTERVAL '2 minutes'))", (MAX_ATTEMPTS,))
         cur.execute("""
             SELECT id, event_key, recipient, subject, body, attempts, payment_id
             FROM public.allocation_email_outbox
@@ -263,12 +311,30 @@ def _claim(get_conn):
             cur.execute("SELECT value::double precision - extract(epoch FROM clock_timestamp()) "
                         "FROM public.app_settings WHERE key='allocation_email_next_send'")
             return None, max(0.01, min(1, cur.fetchone()[0]))
+        cur.execute("SELECT 1 FROM public.allocation_email_outbox WHERE status='sending' "
+                    "AND locked_at >= NOW() - INTERVAL '2 minutes' LIMIT 1")
+        if cur.fetchone():
+            return None, 1
+        daily_limit = int(os.environ.get("SMTP_MAX_PER_DAY", "400"))
+        if daily_limit <= 0:
+            raise ValueError("SMTP_MAX_PER_DAY must be positive")
+        cur.execute("SELECT COALESCE(sum(attempts),0) FROM public.allocation_email_outbox "
+                    "WHERE sent_at > NOW() - INTERVAL '24 hours' "
+                    "OR (attempts > 0 AND updated_at > NOW() - INTERVAL '24 hours')")
+        if cur.fetchone()[0] >= daily_limit:
+            return None, 60
         cur.execute("UPDATE public.allocation_email_outbox SET status='sending', "
                     "locked_at=NOW(), attempts=attempts+1, updated_at=NOW() WHERE id=%s", (job[0],))
         return job, 0
 
 
 def _current(cur, event_key, pid, attempt):
+    if event_key.startswith("test:"):
+        cur.execute("SELECT 1 FROM public.allocation_email_outbox WHERE event_key=%s "
+                    "AND status='sending' AND attempts=%s", (event_key, attempt))
+        if not cur.fetchone():
+            raise Superseded()
+        return
     # Reset removes the live log. Both transfer paths write newer history.
     # Match the claim generation too, so a reclaimed worker cannot finish it.
     cur.execute("""
@@ -335,7 +401,7 @@ def _connect():
 
 def run_forever(get_conn=_connect):
     if not configured() or (get_conn is _connect and not os.environ.get("DATABASE_URL")):
-        raise RuntimeError("Configure SMTP_HOST, ALLOCATION_EMAIL_FROM and DATABASE_URL")
+        raise RuntimeError("Configure SMTP_ENABLED, SMTP_HOST, SMTP_FROM_EMAIL and DATABASE_URL")
     next_recovery = 0
     after_id = 0
     while True:

@@ -34,31 +34,38 @@ After the first successful upload, PostgreSQL becomes the registration source. S
 
 ## Allocation emails on Render
 
-### Activation
+### Gmail configuration
 
-1. Check that `public.allotment_history`, `public.allotment_logs`, `public.app_settings` and `public.allocation_email_outbox` exist. The existing migrations are `migrate_allotment_history.sql`, `migrate_runtime_tables.sql` and `migrate_allocation_emails.sql`. Apply missing prerequisites before activation. This change needs no additional schema migration. Check for old pending or sending rows before starting a worker.
-2. In the chosen [SES region](https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html), verify the sender identity, obtain production access for arbitrary recipients, and create regional SMTP credentials. Check both the rolling 24-hour quota and the per-second rate. Allow headroom for other senders, retries and the expected 7,000 recipients. Never store credentials in the repository.
-3. Test with a separate database, workbook and a controlled inbox. Configure the **web service** in Render → Environment with the existing `DATABASE_URL`, `SMTP_HOST`, `ALLOCATION_EMAIL_FROM` and `ALLOCATION_EMAIL_WORKER=standalone`. In this mode the web service needs no SMTP password. Save and deploy the updated web service before allowing real scans. Stop older senders before switching versions.
-4. Create one always-on Render Background Worker on the same revision. Use the existing requirements and start command `python -m allocation_emails`. Set the same database URL and sender/host on the worker, plus the following worker settings. Replace every placeholder. Use the exact endpoint listed for your region.
+Reuse the existing outbox; no new schema migration is required. Before activation check/apply missing prerequisites: `migrate_allotment_history.sql`, `migrate_runtime_tables.sql`, and `migrate_allocation_emails.sql`. Review old pending/sending rows before starting delivery. Do not run migrations on production without approval.
+
+In Render Environment, set these on the web service and worker:
 
 ```dotenv
-DATABASE_URL=<existing PostgreSQL URL>
+SMTP_ENABLED=true
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_FROM_EMAIL=<Gmail sender address>
+SMTP_FROM_NAME=Techfest Hospitality
 ALLOCATION_EMAIL_WORKER=standalone
-SMTP_HOST=email-smtp.<region>.amazonaws.com
-SMTP_PORT=2587
-SMTP_SECURITY=starttls
-SMTP_USERNAME=<regional SES SMTP username>
-SMTP_PASSWORD=<regional SES SMTP password>
-ALLOCATION_EMAIL_FROM=<verified sender address>
-ALLOCATION_EMAIL_FROM_NAME=Techfest Hospitality
+SMTP_TEST_MODE=true
+SMTP_TEST_INBOX=<controlled staging inbox>
+LOAD_TEST_MODE=false
 SMTP_MAX_PER_SECOND=1
+SMTP_MAX_PER_DAY=400
+HOSPITALITY_CONTACT=<approved hospitality phone and/or email>
 ```
 
-5. Save and deploy. Scan one synthetic leader in staging and check Registrations, worker logs, SES delivery events and the inbox. Rescan and verify only one event. Repeat from Android with another test booking. Monitor the queue before increasing traffic.
+Set `DATABASE_URL` to the existing backend database on both services. On the worker only, set `SMTP_USERNAME` to the Gmail address and `SMTP_PASSWORD` to a Google App Password (not the account password). Create an always-on Render Background Worker using `pip install -r requirements.txt` and start command `python -m allocation_emails`. Use one worker. Keep secrets out of frontend settings, source control and logs. Google requires [2-Step Verification for App Passwords](https://support.google.com/accounts/answer/185833); some managed accounts disallow them. Use the authenticated Gmail address or an authorized sending alias for the From address. Gmail always uses verified STARTTLS on port 587 in this implementation.
 
-Generic SMTP is supported. STARTTLS defaults to port 587. For implicit TLS use `SMTP_SECURITY=ssl` and port 465 or SES port 2465. Both modes verify hostnames and certificates. Authentication runs when a username is set. For Resend use `smtp.resend.com`, username `resend`, a sending key and SSL on 2465. Render Free web services block ports 25, 465 and 587.
+Render [blocks SMTP port 587 on Free web services](https://render.com/articles/can-i-send-email-over-smtp-from-render). Use a paid worker/service with outbound SMTP support. The web service queues only and needs no SMTP password with `standalone`. Embedded mode is available for local use by setting `ALLOCATION_EMAIL_WORKER=embedded` and configuring credentials on that process.
 
-The default `embedded` mode starts one poller at web process initialization when the host and sender are set. Configure all worker settings on the web service in that mode. Avoid Gunicorn preload and sleeping instances for embedded delivery. Use `standalone` on every web instance for predictable connection budgeting. Each worker uses at most one separate short-lived PostgreSQL connection at a time. Reserve database capacity for all web pools and Sheets jobs before scaling.
+First test against an isolated staging database and controlled inbox. With an authenticated administrator session, POST `/api/admin/email/test` with JSON `{"recipient":"you@example.com","idempotency_key":"smtp-test-001"}`. It queues a synthetic sample and returns HTTP 202; retry the same key to avoid duplicate jobs. Operators and public callers are denied. Inspect outbox status and both HTML and plain-text versions in the inbox. The endpoint never calls SMTP. Use a new key for each intentional test.
+
+`SMTP_TEST_MODE=true` redirects every delivery, including old queued jobs and admin tests, to `SMTP_TEST_INBOX`; a missing/invalid inbox fails closed. No original recipient is added to headers. This mode still sends actual mail to the test inbox and includes allocation data: use synthetic staging data. After approval, turn test mode off on the worker for participant delivery. `SMTP_ENABLED` defaults false. Legacy sender variables `ALLOCATION_EMAIL_FROM` and `ALLOCATION_EMAIL_FROM_NAME` are fallback aliases; explicit enablement is now mandatory.
+
+For load tests set **both** `LOAD_TEST_MODE=true` and `SMTP_ENABLED=false` on every web process and worker before starting the test. Both enqueue and transport enforce the load-test guard; queued jobs remain for later review. No automatic detection of an external load generator is possible. Never point a load test at production.
+
+Gmail is unsuitable for sending 7,000 confirmations in one day from one account. Personal Gmail has [daily sending limits](https://support.google.com/mail/answer/22839); [Workspace limits](https://support.google.com/a/answer/166852) differ and can change. This worker defaults to a conservative 400-attempt budget per rolling 24 hours, counting retries and admin tests. It sums lifetime attempts for recently updated jobs, so retries can conservatively defer delivery longer than 24 hours. Keep outbox rows for at least 24 hours, use a dedicated account, and reserve headroom for other senders. Pending jobs wait when the budget is exhausted. Set the same limits on all instances; only raise the budget after verifying the account's quota. Gmail throttling still uses bounded retries and can exhaust them during prolonged restrictions.
 
 ### Delivery and monitoring
 
@@ -66,9 +73,9 @@ Only new successful desk or Android allotments with a valid lead address create 
 
 The worker claims committed rows with `SKIP LOCKED`, releases the transaction and checks the current assignment before connecting and again before submission. Resets remove the live log. Transfers create newer history. Superseded jobs are retired with `last_error='superseded'`. Transfers do not send replacement emails. SMTP cannot recall an in-flight submission. A crash after acceptance but before recording success can still produce a duplicate on generic SMTP.
 
-`SMTP_MAX_PER_SECOND` is a positive number, default 1. All workers sharing this database coordinate attempt starts through the `allocation_email_next_send` row in `app_settings`. This is a ceiling on starts, not guaranteed throughput. Keep the same value on all workers. Monitor the [regional daily quota](https://docs.aws.amazon.com/ses/latest/dg/manage-sending-quotas.html) separately. Abandoned claims become eligible after two minutes. Eight failed attempts exhaust retries with delays of 15, 30, 60, 120, 240, 480 and 960 seconds.
+`SMTP_MAX_PER_SECOND` is a positive number, default 1. All workers sharing this database coordinate attempt starts through the `allocation_email_next_send` row in `app_settings`. This is a ceiling on starts, not guaranteed throughput. Keep the same value on all workers. A shared sending lease permits one active SMTP job across processes; expired leases recover after two minutes. Monitor the Gmail account quota separately. Abandoned claims become eligible after two minutes. Eight failed attempts exhaust retries with delays of 15, 30, 60, 120, 240, 480 and 960 seconds.
 
-Registrations distinguishes configuration, recovery, queue, sending, acceptance and failure. Search worker logs for `accepted by SMTP server`, `retry_seconds`, `recovery pending`, `recovered` and `superseded`. Acceptance does not establish inbox delivery. Monitor SES bounces and delivery events separately.
+Registrations distinguishes configuration, recovery, queue, sending, acceptance and failure. Search worker logs for `accepted by SMTP server`, `retry_seconds`, `recovery pending`, `recovered` and `superseded`. Acceptance does not establish inbox delivery. Monitor the sender inbox for bounces separately.
 
 ```sql
 SELECT status, count(*), min(created_at) AS oldest
@@ -78,4 +85,16 @@ SELECT count(*) AS recovery_pending FROM public.app_settings WHERE starts_with(k
 
 ### Pause and rollback
 
-Suspend the standalone worker to pause delivery while continuing to queue. To stop new email intents, remove `SMTP_HOST` on all web instances and deploy. Disable any embedded senders too. If immediate containment is required, deactivate the dedicated SMTP credentials. Preserve the outbox, history and rate row. Review pending, abandoned and failed events before resuming. Keep SMTP disabled if reverting to an earlier application revision because older workers do not check stale assignments or recover missed intents. Resume with the hardened worker after verification.
+Suspend the standalone worker to pause delivery while continuing to queue. To stop new email intents, set `SMTP_ENABLED=false` on all web instances and workers and deploy. Disable any embedded senders too. If immediate containment is required, deactivate the dedicated SMTP credentials. Preserve the outbox, history and rate row. Review pending, abandoned and failed events before resuming. Keep SMTP disabled if reverting to an earlier application revision because older workers do not check stale assignments or recover missed intents. Resume with the hardened worker after verification.
+
+### Local SMTP regression checks
+
+Run `python -m unittest discover -s tests -p test_allocation_emails.py -v` for MIME, Gmail TLS/authentication, test-inbox redirection, load-test guards, admin authorization/idempotent enqueue and queue budget/lease checks. SMTP is mocked. Database cases require the existing isolated `HOSPI_TEST_DATABASE_URL` ending in `dbname=hospi_pr_test`; they truncate test tables. Never use production credentials. No database cases were run for this change because that isolated database was unavailable.
+
+Validation on 2026-12-11: 65 tests passed, 31 skipped across the email, hospitality, WhatsApp, bulk-allot, bulk-planning, registration CSV, disaster recovery and real integration modules. Compile checks and `git diff --check` passed. Modules were run separately: combined discovery loads incompatible real-driver and SQLite shims. For the hospitality suite, disable the installed real connection pool in the test interpreter so its existing SQLite shim is used:
+
+```powershell
+python -c "import sys,unittest; sys.modules['psycopg_pool']=None; result=unittest.TextTestRunner().run(unittest.defaultTestLoader.discover('tests',pattern='test_hospitality_suite.py')); sys.exit(not result.wasSuccessful())"
+```
+
+Real Gmail acceptance, inbox rendering on devices, and PostgreSQL concurrency/restart behavior still require an isolated staging run. SMTP has no exactly-once guarantee: stable Message-ID and unique outbox keys reduce duplicates, but acceptance followed by a crash before recording `sent` can resend. A process stalled beyond the two-minute sending lease can overlap a reclaimed worker; use one worker and investigate stalled jobs before restarting. No production changes, push, or deployment were performed.

@@ -14,3 +14,7 @@ __pycache__/
 .env.*
 *service*account*.json
 credentials*.json
+
+!.env.example
+regression-results.txt
+hospitality-results.txt

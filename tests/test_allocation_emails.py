@@ -28,7 +28,7 @@ class MessageTests(unittest.TestCase):
 
     def test_implicit_tls_and_last_moment_guard(self):
         with patch.dict(os.environ, {
-            "SMTP_HOST": "email-smtp.example.test", "SMTP_PORT": "2465",
+            "SMTP_ENABLED": "true", "SMTP_HOST": "email-smtp.example.test", "SMTP_PORT": "2465",
             "SMTP_SECURITY": "ssl", "SMTP_USERNAME": "test", "SMTP_PASSWORD": "test",
             "ALLOCATION_EMAIL_FROM": "sender@example.test",
         }), patch.object(allocation_emails.smtplib, "SMTP_SSL") as smtp:
@@ -68,7 +68,7 @@ class MessageTests(unittest.TestCase):
                 calls.append(("send", message["To"], message["Subject"]))
 
         with patch.dict(os.environ, {
-            "SMTP_HOST": "smtp.example.test", "SMTP_PORT": "587", "SMTP_SECURITY": "starttls",
+            "SMTP_ENABLED": "true", "SMTP_HOST": "smtp.example.test", "SMTP_PORT": "587", "SMTP_SECURITY": "starttls",
             "SMTP_USERNAME": "mailer", "SMTP_PASSWORD": "test-key",
             "ALLOCATION_EMAIL_FROM": "hospi@example.test",
         }), patch.object(allocation_emails.smtplib, "SMTP", FakeSMTP):
@@ -77,6 +77,120 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(calls[1], ("starttls",))
         self.assertEqual(calls[2], ("login", "mailer", "test-key"))
         self.assertEqual(calls[3], ("send", "aanya@example.com", "Room assigned"))
+
+
+class GmailSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {
+            "SMTP_ENABLED": "true", "SMTP_HOST": "smtp.gmail.com", "SMTP_PORT": "587",
+            "SMTP_USERNAME": "sender@gmail.com", "SMTP_PASSWORD": "fake-app-password",
+            "SMTP_FROM_EMAIL": "sender@gmail.com", "SMTP_FROM_NAME": "Techfest Hospitality",
+            "LOAD_TEST_MODE": "false", "SMTP_TEST_MODE": "false",
+        }, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_gmail_multipart_and_verified_starttls(self):
+        with patch.object(allocation_emails.smtplib, "SMTP") as smtp:
+            subject, body = allocation_emails._message(dict(BOOKING, name="<script>Aanya</script>"), ROOMS)
+            allocation_emails._send(BOOKING["email"], subject, body, "allocation:1")
+            smtp.assert_called_once_with("smtp.gmail.com", 587, timeout=15)
+            client = smtp.return_value.__enter__.return_value
+            client.starttls.assert_called_once()
+            client.login.assert_called_once_with("sender@gmail.com", "fake-app-password")
+            msg = client.send_message.call_args.args[0]
+            self.assertEqual(msg.get_content_type(), "multipart/alternative")
+            self.assertIn("Payment ID: pay_email_test", msg.get_body(preferencelist=("plain",)).get_content())
+            markup = msg.get_body(preferencelist=("html",)).get_content()
+            self.assertIn("&lt;script&gt;", markup)
+            self.assertNotIn("<script>", markup)
+            self.assertIn("viewport", markup)
+            self.assertIn("Room access", body)
+            self.assertIn("Hospitality contact", body)
+            self.assertNotIn("secret", markup)
+
+    def test_test_mode_redirects_without_leaking_original_header(self):
+        with patch.dict(os.environ, {"SMTP_TEST_MODE": "true", "SMTP_TEST_INBOX": "qa@example.com"}), patch.object(allocation_emails.smtplib, "SMTP") as smtp:
+            allocation_emails._send(BOOKING["email"], "Test", "Body", "allocation:1")
+            msg = smtp.return_value.__enter__.return_value.send_message.call_args.args[0]
+            self.assertEqual(msg["To"], "qa@example.com")
+            self.assertNotIn(BOOKING["email"], str(msg))
+            self.assertTrue(msg["Subject"].startswith("[TEST]"))
+
+    def test_test_mode_requires_inbox_before_connect(self):
+        with patch.dict(os.environ, {"SMTP_TEST_MODE": "true"}), patch.object(allocation_emails.smtplib, "SMTP") as smtp:
+            with self.assertRaises(ValueError):
+                allocation_emails._send(BOOKING["email"], "Test", "Body", "allocation:1")
+            smtp.assert_not_called()
+
+    def test_disabled_and_load_test_block_enqueue_worker_and_transport(self):
+        for settings in ({"SMTP_ENABLED": "false"}, {"LOAD_TEST_MODE": "true"}):
+            with patch.dict(os.environ, settings), patch.object(allocation_emails.smtplib, "SMTP") as smtp:
+                self.assertFalse(allocation_emails.configured())
+                self.assertFalse(allocation_emails.enqueue(None, BOOKING, ROOMS, 1))
+                self.assertFalse(allocation_emails.send_pending_once(None))
+                with self.assertRaises(RuntimeError):
+                    allocation_emails._send(BOOKING["email"], "Test", "Body", "allocation:1")
+                smtp.assert_not_called()
+
+    def test_explicit_enablement_required(self):
+        os.environ.pop("SMTP_ENABLED")
+        self.assertFalse(allocation_emails.configured())
+
+
+class QueueGuardTests(unittest.TestCase):
+    def _claim(self, budget=0, active=None):
+        from unittest.mock import MagicMock
+        conn = MagicMock()
+        get_conn = MagicMock()
+        get_conn.return_value.__enter__.return_value = conn
+        cur = conn.cursor.return_value.__enter__.return_value
+        job = (1, "allocation:1", "qa@example.com", "Test", "Body", 0, "pay_test")
+        cur.fetchone.side_effect = [job, ("gate",), active, (budget,)]
+        with patch.dict(os.environ, {"SMTP_MAX_PER_SECOND": "1", "SMTP_MAX_PER_DAY": "400"}):
+            result = allocation_emails._claim(get_conn)
+        return result, cur
+
+    def test_daily_budget_defers_without_incrementing_attempts(self):
+        (job, wait), cur = self._claim(budget=400)
+        self.assertIsNone(job)
+        self.assertEqual(wait, 60)
+        self.assertFalse(any("attempts=attempts+1" in call.args[0] for call in cur.execute.call_args_list))
+
+    def test_active_lease_defers_competing_worker(self):
+        (job, wait), cur = self._claim(active=(1,))
+        self.assertIsNone(job)
+        self.assertEqual(wait, 1)
+        self.assertFalse(any("attempts=attempts+1" in call.args[0] for call in cur.execute.call_args_list))
+
+    def test_claim_reserves_attempt_and_expires_exhausted_jobs(self):
+        (job, wait), cur = self._claim()
+        self.assertIsNotNone(job)
+        self.assertEqual(wait, 0)
+        self.assertIn("retry_exhausted", cur.execute.call_args_list[0].args[0])
+        self.assertIn("attempts=attempts+1", cur.execute.call_args.args[0])
+
+
+class AdminEmailTests(unittest.TestCase):
+    def test_admin_test_is_queued_and_operators_are_denied(self):
+        import app
+        from unittest.mock import MagicMock
+        conn = MagicMock()
+        client = app.app.test_client()
+        with patch.object(app, "get_auth_identity", return_value={"role": "operator"}), patch.object(app, "get_conn") as db:
+            self.assertEqual(client.post("/api/admin/email/test", json={}).status_code, 403)
+            db.assert_not_called()
+        with patch.object(app, "get_auth_identity", return_value=None):
+            self.assertEqual(client.post("/api/admin/email/test", json={}).status_code, 401)
+        with patch.object(app, "get_auth_identity", return_value={"role": "admin"}), patch.object(allocation_emails, "configured", return_value=True), patch.object(app, "get_conn", return_value=conn), patch.object(allocation_emails, "_send") as smtp:
+            self.assertEqual(client.post("/api/admin/email/test", json={}).status_code, 400)
+            result = client.post("/api/admin/email/test", json={"recipient": "qa@example.com", "idempotency_key": "smtp-test-001"})
+            self.assertEqual(result.status_code, 202)
+            sql, params = conn.cursor.return_value.__enter__.return_value.execute.call_args.args
+            self.assertIn("ON CONFLICT", sql)
+            self.assertEqual(params[0], "test:smtp-test-001")
+            conn.commit.assert_called_once()
+            smtp.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get("HOSPI_TEST_DATABASE_URL"), "Requires isolated HOSPI_TEST_DATABASE_URL")
@@ -98,8 +212,8 @@ class OutboxIntegrationTests(unittest.TestCase):
 
     def setUp(self):
         self.env = patch.dict(os.environ, {
-            "SMTP_HOST": "smtp.example.test", "ALLOCATION_EMAIL_WORKER": "standalone",
-            "SMTP_MAX_PER_SECOND": "10000",
+            "SMTP_ENABLED": "true", "SMTP_HOST": "smtp.example.test", "ALLOCATION_EMAIL_WORKER": "standalone",
+            "SMTP_MAX_PER_SECOND": "10000", "SMTP_MAX_PER_DAY": "100000",
             "ALLOCATION_EMAIL_FROM": "hospi@example.test",
         })
         self.env.start()
