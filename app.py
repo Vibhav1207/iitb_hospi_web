@@ -3021,9 +3021,9 @@ def recovery_monitor():
             return jsonify(ok=False,error="A fenced generation and valid rows are required."),409
         cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
         s = dr.state(cur,"FOR UPDATE")
-        cur.execute("SELECT base, sealed, journal, imported_at FROM public.dr_manual_sessions WHERE generation=%s",(generation,))
+        cur.execute("SELECT base, sealed, journal, imported_at, merges FROM public.dr_manual_sessions WHERE generation=%s",(generation,))
         session_row = cur.fetchone()
-        if session_row and s["generation"] != generation and session_row[3] is not None and session_row[1:3] == (body["rows"],body.get("journal")):
+        if session_row and s["generation"] != generation and session_row[3] is not None and session_row[1:3] == (body["rows"],body.get("journal")) and session_row[4] == body.get("merges",[]):
             return jsonify(ok=True,mode=s["mode"],generation=s["generation"],duplicate=True)
         if s["mode"] != "MANUAL_SHEETS" or s["generation"] != generation or not session_row:
             return jsonify(ok=False,error="No active fence for this generation."),409
@@ -3032,10 +3032,15 @@ def recovery_monitor():
             return jsonify(ok=False,error="Journal baseline differs from committed occupancy."),409
         # Keep the sealed input even if validation rejects it.
         rows = body["rows"]
-        cur.execute("UPDATE public.dr_manual_sessions SET sealed=%s::jsonb,journal=%s::jsonb WHERE generation=%s",
-                    (json.dumps(rows),json.dumps(body.get("journal")),generation))
+        cur.execute("UPDATE public.dr_manual_sessions SET sealed=%s::jsonb,journal=%s::jsonb,merges=%s::jsonb WHERE generation=%s",
+                    (json.dumps(rows),json.dumps(body.get("journal")),json.dumps(body.get("merges",[])),generation))
         cur.execute("SAVEPOINT manual_import")
         cur.execute("SELECT set_config('hospi.dr_import',%s,true)",(str(generation),))
+        try:
+            dr.import_emergency_merges(cur,generation,body.get("merges",[]))
+        except ValueError as exc:
+            cur.execute("ROLLBACK TO SAVEPOINT manual_import")
+            return jsonify(ok=False,error=str(exc)),409
         result = _apply_allocation_transfer_tx(cur,{"records":rows},None)
         if not result["ok"] or result.get("preserved"):
             if result.get("preserved"):

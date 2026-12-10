@@ -314,3 +314,34 @@ def group_errors(cur):
         WHERE (b.boys,b.girls) IS DISTINCT FROM (g.boys,g.girls) ORDER BY b.leader
     """)
     return [r[0] for r in cur.fetchall()]
+
+
+def import_emergency_merges(cur, generation, merges):
+    """Only merge metadata, in the sealed allocation import transaction."""
+    if not isinstance(merges,list):
+        raise ValueError("merges must be a list")
+    cur.execute('SELECT "Payment ID","Merged Into" FROM registrations ORDER BY "Payment ID" FOR UPDATE')
+    current = dict(cur.fetchall())
+    cur.execute("SELECT census FROM dr_manual_sessions WHERE generation=%s",(generation,))
+    grant = cur.fetchone()[0]
+    allowed = {g[0] for g in grant["groups"]}
+    seen, operations = set(), set()
+    updates = []
+    for merge in merges:
+        if not isinstance(merge,dict): raise ValueError("Invalid merge")
+        leader, members, op = merge.get("leader_payment_id"),merge.get("member_payment_ids"),merge.get("operation_id")
+        if not isinstance(op,str) or not op or op in operations or leader not in allowed or current.get(leader):
+            raise ValueError("Invalid merge leader or operation")
+        operations.add(op)
+        previous = merge.get("previous_merged_into")
+        if not isinstance(members,list) or not members or not all(isinstance(m,str) for m in members) or not isinstance(previous,dict) or set(previous)!=set(members): raise ValueError("Invalid merge members")
+        for member in members:
+            if member == leader or member not in allowed or member in seen or (current.get(member) or None) != (previous.get(member) or None) or (previous.get(member) and previous[member] not in members):
+                raise ValueError("Conflicting merge ownership")
+            if member in [x[1] for x in updates] or any(parent==member and child not in members for child,parent in current.items()):
+                raise ValueError("Cannot merge a leader with existing children")
+            seen.add(member);current[member]=leader;updates.append((leader,member))
+    cur.execute("SELECT set_config('hospi.dr_merge_import',%s,true)",(str(generation),))
+    for leader,member in updates:
+        cur.execute('UPDATE registrations SET "Merged Into"=%s WHERE "Payment ID"=%s',(leader,member))
+    cur.execute("SELECT set_config('hospi.dr_merge_import','',true)")

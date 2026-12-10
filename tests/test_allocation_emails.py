@@ -4,6 +4,9 @@ import os
 import ssl
 import unittest
 from unittest.mock import patch
+from pathlib import Path
+
+from botocore.exceptions import ClientError, NoCredentialsError
 
 import allocation_emails
 
@@ -12,6 +15,15 @@ BOOKING = {
     "payment_id": "pay_email_test", "name": "Aanya Rao", "team": "Team Nova",
     "email": "aanya@example.com", "males": 2, "females": 1,
 }
+SES_ENV = {"ALLOCATION_EMAIL_PROVIDER":"ses", "AWS_REGION":"us-east-1",
+           "SENDER_EMAIL":"sender@example.test", "SENDER_DISPLAY_NAME":"Techfest",
+           "SES_MAX_PER_SECOND":"10000"}
+
+
+def ses_error(code, message):
+    return ClientError({"Error":{"Code":code,"Message":message}}, "SendEmail")
+
+
 ROOMS = [
     {"hostel": "Boys Hostel", "room": 101, "mine": 2, "password": "secret"},
     {"hostel": "Girls Hostel", "room": 202, "mine": 1, "password": "secret"},
@@ -19,6 +31,28 @@ ROOMS = [
 
 
 class MessageTests(unittest.TestCase):
+    def test_ses_uses_sdk_region_timeouts_and_no_smtp(self):
+        allocation_emails._ses_client.cache_clear()
+        self.addCleanup(allocation_emails._ses_client.cache_clear)
+        with patch.dict(os.environ, SES_ENV, clear=True), patch("boto3.client") as factory:
+            self.assertTrue(allocation_emails.configured())
+            factory.return_value.send_email.return_value = {"MessageId":"stub-id"}
+            for _ in range(2):
+                self.assertEqual(allocation_emails._send("lead@example.test","Subject","Body","allocation:1"),"stub-id")
+            factory.assert_called_once()
+            self.assertEqual(factory.call_args.args, ("sesv2",))
+            self.assertEqual(factory.call_args.kwargs["region_name"], "us-east-1")
+            self.assertEqual(factory.call_args.kwargs["config"].retries["total_max_attempts"],1)
+            payload = factory.return_value.send_email.call_args.kwargs
+            self.assertEqual(payload["FromEmailAddress"],"Techfest <sender@example.test>")
+            self.assertEqual(payload["Destination"],{"ToAddresses":["lead@example.test"]})
+
+    def test_missing_ses_settings_do_not_fall_back(self):
+        with patch.dict(os.environ, {"ALLOCATION_EMAIL_PROVIDER":"ses","SMTP_HOST":"example.test",
+                                     "ALLOCATION_EMAIL_FROM":"lead@example.test"}, clear=True):
+            self.assertFalse(allocation_emails.configured())
+            self.assertFalse(allocation_emails.send_pending_once(None))
+
     def test_team_lead_receives_both_room_assignments_without_room_password(self):
         subject, body = allocation_emails._message(BOOKING, ROOMS)
         self.assertIn("Team Nova", subject)
@@ -88,6 +122,8 @@ class OutboxIntegrationTests(unittest.TestCase):
         cls.db_url = os.environ["HOSPI_TEST_DATABASE_URL"]
         if not cls.db_url.endswith("dbname=hospi_pr_test"):
             raise RuntimeError("Email tests require the hospi_pr_test database.")
+        with cls.psycopg.connect(cls.db_url) as conn:
+            conn.execute((Path(__file__).resolve().parents[1] / "migrate_allocation_email_ses.sql").read_text())
 
     @classmethod
     def tearDownClass(cls):
@@ -124,6 +160,57 @@ class OutboxIntegrationTests(unittest.TestCase):
                 result = allocation_emails.enqueue(cur, booking, ROOMS, history_id)
             conn.commit()
         return result
+
+    def test_ses_acceptance_restart_and_duplicate_event(self):
+        with patch.dict(os.environ, SES_ENV), patch.object(allocation_emails, "_ses_client") as factory:
+            self._queue()
+            self._queue()
+            factory.return_value.send_email.return_value = {"MessageId":"accepted-id"}
+            allocation_emails._claim(self._conn)
+            with self._conn() as conn:
+                conn.execute("UPDATE allocation_email_outbox SET locked_at=now()-interval '3 minutes'")
+            self.assertTrue(allocation_emails.send_pending_once(self._conn))
+            factory.return_value.send_email.assert_called_once()
+            with self._conn() as conn:
+                self.assertEqual(conn.execute("SELECT status,provider_message_id,attempts FROM allocation_email_outbox").fetchall(),
+                                 [("sent","accepted-id",2)])
+
+    def test_ses_retry_classification_and_shared_cooldown(self):
+        cases = [
+            (NoCredentialsError(), "pending", "ses_credentials"),
+            (ses_error("ExpiredTokenException","sensitive provider text"), "pending", "ses_configuration_or_authorization"),
+            (ses_error("AccessDeniedException","missing IAM permission"), "pending", "ses_configuration_or_authorization"),
+            (ses_error("TooManyRequestsException","maximum sending rate exceeded"), "pending", "ses_throttled"),
+            (ses_error("TooManyRequestsException","daily message quota exceeded"), "pending", "ses_quota"),
+            (ses_error("MessageRejected","invalid recipient address"), "failed", "ses_invalid_recipient"),
+            (ses_error("MessageRejected","recipient is not verified in sandbox"), "pending", "ses_configuration_or_authorization"),
+            (ses_error("InternalServerError","temporary service error"), "pending", "ses_service_failure"),
+        ]
+        with patch.dict(os.environ, SES_ENV), patch.object(allocation_emails,"_ses_client") as factory:
+            for exc, status, reason in cases:
+                with self.subTest(reason=reason):
+                    with self._conn() as conn:
+                        conn.execute("TRUNCATE allocation_email_outbox RESTART IDENTITY")
+                        conn.execute("DELETE FROM app_settings WHERE key='allocation_email_next_send'")
+                    self._queue()
+                    factory.return_value.send_email.side_effect = exc
+                    self.assertTrue(allocation_emails.send_pending_once(self._conn))
+                    with self._conn() as conn:
+                        self.assertEqual(conn.execute("SELECT status,last_error FROM allocation_email_outbox").fetchone(),(status,reason))
+                        if reason in ("ses_credentials","ses_quota","ses_throttled"):
+                            seconds = conn.execute("SELECT value::double precision-extract(epoch FROM clock_timestamp()) FROM app_settings WHERE key='allocation_email_next_send'").fetchone()[0]
+                            self.assertGreater(seconds,{"ses_credentials":290,"ses_quota":3590,"ses_throttled":10}[reason])
+                    if reason == "ses_throttled":
+                        self.assertFalse(allocation_emails.send_pending_once(self._conn))
+                        with self._conn() as conn:
+                            conn.execute("UPDATE allocation_email_outbox SET next_attempt_at=now()")
+                            conn.execute("DELETE FROM app_settings WHERE key='allocation_email_next_send'")
+                        factory.return_value.send_email.side_effect = None
+                        factory.return_value.send_email.return_value = {"MessageId":"after-throttle"}
+                        self.assertTrue(allocation_emails.send_pending_once(self._conn))
+                        with self._conn() as conn:
+                            self.assertEqual(conn.execute("SELECT status,attempts,provider_message_id FROM allocation_email_outbox").fetchone(),
+                                             ("sent",2,"after-throttle"))
 
     def test_enqueue_once_per_allotment_and_send(self):
         self.assertTrue(self._queue())
@@ -508,11 +595,12 @@ with patch.object(smtplib, 'SMTP') as smtp, patch.object(smtplib, 'SMTP_SSL') as
             ConnectionPool(self.db_url, min_size=1, max_size=1) as pool,
             patch.object(sheets_sync, "_get_spreadsheet", side_effect=AssertionError) as sheet,
             patch("requests.sessions.Session.request", side_effect=AssertionError) as http,
-            patch.dict(os.environ, {"SMTP_SECURITY": "starttls", "SMTP_PORT": "2587"}),
-            patch.object(allocation_emails.smtplib, "SMTP") as smtp,
-            patch.object(allocation_emails.smtplib, "SMTP_SSL", side_effect=AssertionError),
-            patch.object(allocation_emails.ssl, "create_default_context", return_value=ssl.create_default_context()),
+            patch.dict(os.environ, SES_ENV),
+            patch.object(allocation_emails, "_ses_client") as factory,
+            patch.object(allocation_emails.smtplib, "SMTP", side_effect=AssertionError),
         ):
+            ids = iter(f"mock-acceptance-{i}" for i in range(7000))
+            factory.return_value.send_email.side_effect = lambda **_: {"MessageId":next(ids)}
             with pool.connection() as c, c.cursor() as cur, c.pipeline():
                 for event, pid in events:
                     allocation_emails.enqueue(cur, dict(BOOKING, payment_id=pid), ROOMS, event)
@@ -520,14 +608,12 @@ with patch.object(smtplib, 'SMTP') as smtp, patch.object(smtplib, 'SMTP_SSL') as
             for _ in range(7000):
                 self.assertTrue(allocation_emails.send_pending_once(pool.connection))
             self.assertFalse(allocation_emails.send_pending_once(pool.connection))
-            submissions = smtp.return_value.__enter__.return_value.send_message.call_args_list
-            self.assertEqual(len(submissions), 7000)
-            self.assertEqual(len({call.args[0]["Message-ID"] for call in submissions}), 7000)
+            self.assertEqual(factory.return_value.send_email.call_count,7000)
             sheet.assert_not_called()
             http.assert_not_called()
         with self._conn() as c:
             self.assertEqual(c.execute("SELECT count(*) FROM allocation_email_outbox "
-                                       "WHERE status='sent' AND attempts=1").fetchone(), (7000,))
+                                       "WHERE status='sent' AND attempts=1 AND provider_message_id IS NOT NULL").fetchone(), (7000,))
         print(f"7000 mocked submissions in {time.monotonic()-started:.2f}s", flush=True)
 
     def test_three_counters_latency_and_sheets(self):
@@ -569,16 +655,18 @@ with patch.object(smtplib, 'SMTP') as smtp, patch.object(smtplib, 'SMTP_SSL') as
             list(executor.map(scan, [1, 2, 3]))  # Warm the web pool and create worker fixtures.
             for index, mode in enumerate(("disabled", "enabled", "unavailable", "slow")):
                 started = threading.Event()
-                def submit(*args):
+                def submit(**kwargs):
                     started.set()
                     if mode == "slow":
                         time.sleep(15)
                     elif mode == "unavailable":
                         raise ConnectionRefusedError()
+                    return {"MessageId":"concurrent-stub"}
 
                 validate.reset_mock()
-                with patch.dict(os.environ, {"SMTP_HOST": "" if not index else "smtp.example.test"}), \
-                        patch.object(allocation_emails, "_send", side_effect=submit):
+                with patch.dict(os.environ, {**SES_ENV, "SENDER_EMAIL": SES_ENV["SENDER_EMAIL"] if index else ""}), \
+                        patch.object(allocation_emails, "_ses_client") as factory:
+                    factory.return_value.send_email.side_effect = submit
                     if index:
                         # Keep one due job available regardless of the previous worker's speed.
                         fixture = clients[0].post("/api/scan", json={"payment_id": f"pay_run_{100+index}"})
