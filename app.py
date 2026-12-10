@@ -314,10 +314,16 @@ class _PooledConn:
     def close(self):
         if not self._closed:
             self._closed = True
+            broken = False
             try:
                 self._conn.rollback()
             except Exception:
-                pass
+                broken = True
+            if broken:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
             self._pool.putconn(self._conn)
 
     def __enter__(self):
@@ -334,6 +340,8 @@ class _PooledConn:
 
 def _get_pool():
     global _db_pool
+    if os.environ.get("DB_CONNECTION_MODE", "pool").strip().lower() in ("direct", "nonpooled"):
+        return None
     if ConnectionPool is None or not DATABASE_URL:
         return None
     if _db_pool is None:
@@ -430,6 +438,10 @@ def get_conn():
             "DATABASE_URL still contains a placeholder (<region> or [YOUR-PASSWORD]). "
             "Copy the exact Session/Transaction Pooler URI from Supabase -> Connect -> Connection string."
         )
+    if os.environ.get("DB_CONNECTION_MODE", "pool").strip().lower() in ("direct", "nonpooled"):
+        # Emergency isolation mode: one short-lived, caller-owned connection.
+        # Callers already guarantee close() in finally/context-manager paths.
+        return psycopg.connect(DATABASE_URL, autocommit=False, connect_timeout=10)
     pool = _get_pool()
     if pool is not None:
         return _PooledConn(pool, pool.getconn())
