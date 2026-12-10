@@ -1,7 +1,7 @@
 flask
-psycopg[binary]
-psycopg-pool
-gunicorn
+psycopg[binary]==3.3.10
+psycopg-pool==3.3.4
+gunicorn==27.0.1
 gspread
 google-auth
-boto3
+boto3==1.44.22

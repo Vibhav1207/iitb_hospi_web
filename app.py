@@ -314,10 +314,18 @@ class _PooledConn:
     def close(self):
         if not self._closed:
             self._closed = True
+            broken = False
             try:
                 self._conn.rollback()
             except Exception:
-                pass
+                # A failed rollback commonly means the TLS/socket is unusable.
+                # Never return that connection as reusable pool capacity.
+                broken = True
+            if broken:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
             self._pool.putconn(self._conn)
 
     def __enter__(self):
