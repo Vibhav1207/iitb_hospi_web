@@ -19,7 +19,7 @@
         "Last confirmed synchronization  " + (state.last_sync || "Unknown"),
         "Google Sheets failures  " + state.failures + (state.blocked ? " (credentials require attention)" : ""),
         "Automatic allotments  " + (data.automatic ? "Allowed" : "Paused"),
-        "Backup authority  " + (data.manual ? "Main counters fenced; verify backup grant" : "Closed"),
+        "Manual Sheets  " + (data.manual ? "Fenced; verify activation in DR Control" : "Closed"),
         "Outgoing synchronization  " + (data.outgoing ? "Allowed" : state.checkpoint),
         "Outbox  " + JSON.stringify(data.outbox),
         ...data.history.map(row => row.join(" · "))

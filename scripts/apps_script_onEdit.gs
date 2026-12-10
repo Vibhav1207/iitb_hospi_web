@@ -96,15 +96,13 @@ function onSheetEdit(e) {
   // Generate timestamp and unique nonce
   var ts = Math.floor(Date.now() / 1000).toString();
   var nonce = Utilities.getUuid();
-  var operationId = Utilities.getUuid();
 
   var payloadObj = {
     spreadsheet_id: e.source.getId(),
     tab: tabName,
     headers: headers,
     rows: values,
-    edited_at_ms: Date.now(),
-    operation_id: operationId
+    edited_at_ms: Date.now()
   };
 
   // The backend re-reads the full allocation worksheet for this tab, so a cut
@@ -136,20 +134,18 @@ function onSheetEdit(e) {
   // committed state while the full worksheet was being read. Retry the same
   // signed request briefly; the nonce is not consumed for a deferred attempt.
   for (var attempt = 0; attempt < 3; attempt++) {
-    try { response = UrlFetchApp.fetch(url, {
+    response = UrlFetchApp.fetch(url, {
       method: "post",
       contentType: "application/json",
       payload: rawBody,
       headers: {
         "X-Webhook-Timestamp": ts,
         "X-Webhook-Nonce": nonce,
-        "X-Webhook-Signature": sigHex,
-        "X-Operation-ID": operationId
+        "X-Webhook-Signature": sigHex
       },
       muteHttpExceptions: true
     });
     status = response.getResponseCode();
-    } catch (err) { status = 0; }
     if (isAllocTab && (status === 409 || status === 503) && attempt < 2) {
       Utilities.sleep(350 + attempt * 300);
       continue;
@@ -158,14 +154,8 @@ function onSheetEdit(e) {
   }
   var duration = Date.now() - startTime;
 
-  // Detect failed webhook requests. B4: keep the event durably so drFlushWebhooks
-  // can replay it with a fresh timestamp and nonce and the same operation id.
-  if (!drWebhookAccepted(response)) {
-    if (typeof drQueueWebhook === "function") {
-      drQueueWebhook(payloadObj, "HTTP " + status);
-      console.warn("Webhook queued for replay: HTTP " + status + " | Tab: " + tabName);
-      return;
-    }
+  // Detect failed webhook requests
+  if (status < 200 || status >= 300) {
     throw new Error(
       "Webhook failed: HTTP " + status +
       " | Tab: " + tabName +
@@ -212,8 +202,7 @@ function onSheetChange(e) {
     return v.length === 1 ? "0" + v : v;
   }).join("");
 
-  var res;
-  try { res = UrlFetchApp.fetch(url, {
+  var res = UrlFetchApp.fetch(url, {
     method: "post",
     contentType: "application/json",
     payload: rawBody,
@@ -224,14 +213,5 @@ function onSheetChange(e) {
     },
     muteHttpExceptions: true
   });
-  } catch (err) {}
-  if (!drWebhookAccepted(res)) {
-    if (typeof drQueueWebhook !== "function") throw Error("Discovery webhook failed");
-    drQueueWebhook(JSON.parse(rawBody), "Discovery webhook failed");
-  }
-}
-function drWebhookAccepted(response) {
-  if (!response || response.getResponseCode() < 200 || response.getResponseCode() >= 300) return false;
-  try { return JSON.parse(response.getContentText()).ok === true; }
-  catch (err) { return false; }
+  console.log("onSheetChange(" + ct + ") -> HTTP " + res.getResponseCode());
 }

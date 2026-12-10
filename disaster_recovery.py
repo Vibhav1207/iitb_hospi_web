@@ -38,27 +38,18 @@ def transaction(get_conn):
 
 def state(cur, lock=""):
     cur.execute("SELECT mode, generation, coalesce(valid_until > clock_timestamp(),false), blocked, "
-                "checkpoint, reason, verified_at, last_sync, changed_at, failures, successes, "
-                "inventory_source, coalesce(extended_until > clock_timestamp(),false), extended_until, "
-                "inventory_verified_by, "
-                "CASE WHEN verified_at IS NULL THEN NULL "
-                "ELSE extract(epoch FROM clock_timestamp()-verified_at)::bigint END "
+                "checkpoint, reason, verified_at, last_sync, changed_at, failures, successes "
                 "FROM public.dr_control WHERE singleton " + lock)
     row = cur.fetchone()
     if not row:
         raise Paused("Missing disaster recovery control row.")
     return dict(zip(("mode","generation","fresh","blocked","checkpoint","reason","verified_at",
-                     "last_sync","changed_at","failures","successes","inventory_source",
-                     "extended","extended_until","inventory_verified_by","inventory_age_seconds"), row))
+                     "last_sync","changed_at","failures","successes"), row))
 
 
 def status(get_conn):
     with transaction(get_conn) as cur:
         return state(cur)
-
-
-def database_allowed(s):
-    return not s["blocked"] and (s["extended"] if s["inventory_source"] == "database" else s["fresh"])
 
 
 def authorize(cur, expected=None, inbound=False):
@@ -67,7 +58,7 @@ def authorize(cur, expected=None, inbound=False):
         raise Paused("Authority changed during validation. Retry the request.")
     if s["mode"] == "NORMAL":
         return
-    if not inbound and s["mode"] == "DATABASE_ONLY" and database_allowed(s):
+    if not inbound and s["mode"] == "DATABASE_ONLY" and s["fresh"]:
         cur.execute("SELECT set_config('hospi.dr_generation',%s,true)", (str(s["generation"]),))
         return
     raise Paused("Allotment paused. " + s["reason"])
@@ -114,13 +105,6 @@ def failed(get_conn, exc, generation):
         if s["mode"] == "NORMAL" and (permanent or n >= max(1,int(os.getenv("DR_FAILURE_THRESHOLD","3")))):
             mode = "DATABASE_ONLY" if s["fresh"] and not permanent else "RECOVERING"
             transition(cur, mode, "Sheets " + kind)
-            if mode == "DATABASE_ONLY":
-                # The verified database inventory becomes authoritative for a
-                # bounded extended window. Each recovery tick re-validates it.
-                cur.execute("UPDATE public.dr_control SET inventory_source='database', "
-                            "extended_until=clock_timestamp()+%s * interval '1 second', "
-                            "inventory_verified_by='automatic' WHERE singleton",
-                            (extended_outage_seconds(),))
 
 
 def save(cur, kind, snapshot):
@@ -143,78 +127,6 @@ def rooms_digest(records):
     fields = ("Hostel Type","Type","Capacity","Beds","Bed","Lock Put","Cleaning","Password","Room Password")
     return digest(sorted([r["Hostel Name"],int(r["Room Number"]),*[str(r.get(f,"")).strip() for f in fields]]
                          for r in records))
-
-
-def extended_outage_seconds():
-    return max(300, min(86400, int(os.getenv("DR_EXTENDED_OUTAGE_SECONDS", "21600"))))
-
-
-def verify_database_inventory(cur):
-    """Validate the PostgreSQL inventory before extending database authority.
-
-    Returns (ok, errors). Every check is read-only and uses the same room and
-    allocation rules as the allocator, so an extension never weakens capacity,
-    gender or occupancy validation.
-    """
-    errors = []
-    cur.execute('SELECT count(*) FROM public.rooms')
-    if int(cur.fetchone()[0] or 0) == 0:
-        errors.append("Room inventory is empty")
-    cur.execute('SELECT "Hostel Name","Room Number" FROM public.rooms '
-                'GROUP BY 1,2 HAVING count(*) > 1 LIMIT 5')
-    for hostel, number in cur.fetchall():
-        errors.append("Duplicate room %s %s" % (hostel, number))
-    cur.execute('SELECT count(*) FROM public.rooms WHERE "Hostel Type" NOT IN (\'Boys\',\'Girls\')')
-    if int(cur.fetchone()[0] or 0):
-        errors.append("Room with invalid hostel type")
-    cur.execute('SELECT count(*) FROM public.rooms WHERE "Capacity" <= 0')
-    if int(cur.fetchone()[0] or 0):
-        errors.append("Room with non-positive capacity")
-    cur.execute('SELECT count(*) FROM public.allocations a '
-                'LEFT JOIN public.rooms r USING ("Hostel Name","Room Number") '
-                'WHERE r."Hostel Name" IS NULL')
-    if int(cur.fetchone()[0] or 0):
-        errors.append("Allocation references a missing room")
-    cur.execute('''
-        SELECT count(*) FROM (
-          SELECT a."Hostel Name",a."Room Number",
-                 count(*) FILTER (WHERE m.pid IS NOT NULL AND m.pid <> '') AS used,
-                 least(r."Capacity",coalesce(r."Bed",r."Capacity"),5) AS cap
-          FROM public.allocations a JOIN public.rooms r USING ("Hostel Name","Room Number")
-          CROSS JOIN LATERAL unnest(ARRAY[a."Mem 1",a."Mem 2",a."Mem 3",a."Mem 4",a."Mem 5"]) AS m(pid)
-          GROUP BY 1,2,r."Capacity",r."Bed"
-        ) x WHERE used > cap
-    ''')
-    if int(cur.fetchone()[0] or 0):
-        errors.append("Room is over capacity")
-    invalid = group_errors(cur)
-    if invalid:
-        errors.append("Incorrect registered bed totals for " + ", ".join(invalid[:5]))
-    return (not errors), errors
-
-
-def extend_database_authority(cur, actor, seconds=None):
-    """Administrator-verified extension of database-only authority.
-
-    Requires DATABASE_ONLY mode and a clean inventory check. Does not contact
-    Google Sheets, so it works while Sheets is unreachable.
-    """
-    ok, errors = verify_database_inventory(cur)
-    if not ok:
-        return False, errors
-    lifetime = max(1, min(3600, int(os.getenv("DR_INVENTORY_TTL_SECONDS", "300"))))
-    window = seconds or extended_outage_seconds()
-    cur.execute("UPDATE public.dr_control SET valid_until=clock_timestamp()+%s * interval '1 second', "
-                "extended_until=clock_timestamp()+%s * interval '1 second', "
-                "inventory_source='database', inventory_verified_by=%s, blocked=false, "
-                "verified_at=clock_timestamp(), failures=0, "
-                "reason='Database inventory verified by ' || %s "
-                "WHERE singleton AND mode='DATABASE_ONLY'", (lifetime, window, actor, actor))
-    if cur.rowcount != 1:
-        return False, ["Database-only authority is not active"]
-    # The rooms baseline stays at the last Sheets-verified digest. Recovery
-    # compares the sheet against it, so an extension must not rewrite it.
-    return True, []
 
 
 def verify_rooms(cur, records, errors):
@@ -314,34 +226,3 @@ def group_errors(cur):
         WHERE (b.boys,b.girls) IS DISTINCT FROM (g.boys,g.girls) ORDER BY b.leader
     """)
     return [r[0] for r in cur.fetchall()]
-
-
-def import_emergency_merges(cur, generation, merges):
-    """Only merge metadata, in the sealed allocation import transaction."""
-    if not isinstance(merges,list):
-        raise ValueError("merges must be a list")
-    cur.execute('SELECT "Payment ID","Merged Into" FROM registrations ORDER BY "Payment ID" FOR UPDATE')
-    current = dict(cur.fetchall())
-    cur.execute("SELECT census FROM dr_manual_sessions WHERE generation=%s",(generation,))
-    grant = cur.fetchone()[0]
-    allowed = {g[0] for g in grant["groups"]}
-    seen, operations = set(), set()
-    updates = []
-    for merge in merges:
-        if not isinstance(merge,dict): raise ValueError("Invalid merge")
-        leader, members, op = merge.get("leader_payment_id"),merge.get("member_payment_ids"),merge.get("operation_id")
-        if not isinstance(op,str) or not op or op in operations or leader not in allowed or current.get(leader):
-            raise ValueError("Invalid merge leader or operation")
-        operations.add(op)
-        previous = merge.get("previous_merged_into")
-        if not isinstance(members,list) or not members or not all(isinstance(m,str) for m in members) or not isinstance(previous,dict) or set(previous)!=set(members): raise ValueError("Invalid merge members")
-        for member in members:
-            if member == leader or member not in allowed or member in seen or (current.get(member) or None) != (previous.get(member) or None) or (previous.get(member) and previous[member] not in members):
-                raise ValueError("Conflicting merge ownership")
-            if member in [x[1] for x in updates] or any(parent==member and child not in members for child,parent in current.items()):
-                raise ValueError("Cannot merge a leader with existing children")
-            seen.add(member);current[member]=leader;updates.append((leader,member))
-    cur.execute("SELECT set_config('hospi.dr_merge_import',%s,true)",(str(generation),))
-    for leader,member in updates:
-        cur.execute('UPDATE registrations SET "Merged Into"=%s WHERE "Payment ID"=%s',(leader,member))
-    cur.execute("SELECT set_config('hospi.dr_merge_import','',true)")

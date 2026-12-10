@@ -466,54 +466,6 @@ def wake_outbox_worker(get_conn):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def recover_abandoned_outbox_claims(get_conn, stale_seconds=120):
-    """Return jobs abandoned by a crashed worker to the pending queue."""
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        ensure_outbox_table(cur)
-        cur.execute(
-            "UPDATE public.sheet_sync_outbox SET status='pending', locked_at=NULL, "
-            "worker_id=NULL, claim_token=NULL, updated_at=NOW() "
-            "WHERE status='processing' AND locked_at < NOW() - %s * interval '1 second'",
-            (int(stale_seconds),),
-        )
-        conn.commit()
-        return cur.rowcount
-    except Exception:
-        if conn is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-        return 0
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-
-def start_outbox_worker(get_conn):
-    """B5: resume pending outbox work at startup without new operator activity.
-
-    One wake-up only. The worker exits when the queue is empty, so idle Sheets
-    API usage does not change.
-    """
-    if not is_configured():
-        return
-    recover_abandoned_outbox_claims(get_conn)
-    if dr.enabled():
-        try:
-            if dr.status(get_conn)["mode"] != "NORMAL":
-                return
-        except Exception:
-            return
-    wake_outbox_worker(get_conn)
-
-
 def _claim_check_pending(get_conn):
     conn = None
     try:
@@ -2721,10 +2673,8 @@ def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
         s = dr.status(get_conn)
         generation = s["generation"]
         if s["mode"] != "NORMAL":
-            # B2: a verified, administrator- or worker-extended database window
-            # keeps the database inventory authoritative without Sheets access.
-            return {"ok": s["mode"] == "DATABASE_ONLY" and dr.database_allowed(s),
-                    "generation": generation, "error": "Live room validation paused. " + s["reason"]}
+            return {"ok": s["mode"] == "DATABASE_ONLY" and s["fresh"], "generation": generation,
+                    "error": "Live room validation paused. " + s["reason"]}
         if not is_configured():
             return {"ok": False, "error": "Missing Sheets configuration."}
     if not is_configured():

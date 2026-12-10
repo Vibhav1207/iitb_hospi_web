@@ -22,6 +22,7 @@
     <summary>Disaster Recovery</summary>
     <pre id="drStatus" aria-live="polite"></pre>
     <button type="button" data-dr="database_only">Use verified database inventory</button>
+    <button type="button" data-dr="manual">Prepare manual Sheets handoff</button>
     <button type="button" data-dr="pause">Pause allotments</button>
     <button type="button" data-dr="retry">Retry verification</button>
     <div id="drConflicts"></div>
@@ -147,7 +148,7 @@
               <div style="display:flex;gap:8px;align-items:center">
                 {% if is_admin %}
                 <button id="fixManualBtn" class="secondary sm" type="button" onclick="runFixManual()"
-                  title="Sync allotment highlights and prepare the sorted registration roster">Fix</button>
+                  title="Sync allotment highlights and prepare sorted Manual emergency sheet">Fix</button>
                 {% endif %}
                 <button class="secondary sm" type="button" onclick="loadRegistrations()">Refresh</button>
               </div>
@@ -507,18 +508,9 @@
     }
 
     async function loadStats() {
-      if (loadStats.inFlight) return;
-      loadStats.inFlight = true;
       try {
         const res = await fetch("/api/stats");
-        if (!res.ok) {
-          const banner = document.getElementById("drWarning");
-          if (banner) {
-            banner.hidden = false;
-            banner.textContent = "Status unavailable. Verify allocation authority before issuing rooms.";
-          }
-          return;
-        }
+        if (!res.ok) return;
         const s = await res.json();
         if (s.recovery) {
           const banner = document.getElementById("drWarning");
@@ -533,31 +525,24 @@
           `<div>Free beds – <span class="boys-val">Boys: ${s.Boys.free_beds}/${s.Boys.total_beds}</span>${bFallback}</div>` +
           `<div><span class="girls-val">Girls: ${s.Girls.free_beds}/${s.Girls.total_beds}</span>${gFallback}</div>`;
       } catch (e) { }
-      finally { loadStats.inFlight = false; }
     }
 
     let allotmentsEtag = "";
     let lastLogsRenderKey = "";
 
     async function fetchAllotmentsConditional() {
-      if (fetchAllotmentsConditional.inFlight) return { notModified: true };
-      fetchAllotmentsConditional.inFlight = true;
       const headers = {};
+      if (allotmentsEtag) headers["If-None-Match"] = allotmentsEtag;
+      const res = await fetch("/api/allotments", { headers });
+      if (res.status === 401) { window.location.href = "/desk/login"; throw new Error("Unauthorized"); }
+      if (res.status === 304) return { notModified: true };
+      const etag = res.headers.get("ETag");
+      if (etag) allotmentsEtag = etag;
+      const text = await res.text();
       try {
-        if (allotmentsEtag) headers["If-None-Match"] = allotmentsEtag;
-        const res = await fetch("/api/allotments", { headers });
-        if (res.status === 401) { window.location.href = "/desk/login"; throw new Error("Unauthorized"); }
-        if (res.status === 304) return { notModified: true };
-        const etag = res.headers.get("ETag");
-        if (etag) allotmentsEtag = etag;
-        const text = await res.text();
-        try {
-          return JSON.parse(text);
-        } catch (e) {
-          return { ok: false, error: `Server answered HTTP ${res.status} with non-JSON reply.` };
-        }
-      } finally {
-        fetchAllotmentsConditional.inFlight = false;
+        return JSON.parse(text);
+      } catch (e) {
+        return { ok: false, error: `Server answered HTTP ${res.status} with non-JSON reply.` };
       }
     }
 
@@ -1336,6 +1321,7 @@
           `This will:\n` +
           `1. Sync light-green highlighting on "Registrations" for all ${preData.allotted_count} committed allotted Payment IDs (without reordering "Registrations").\n` +
           `2. Copy "Registrations" into "Manual" with allotted green rows at the top and pending non-green rows at the bottom.\n\n` +
+          `IMPORTANT: Before starting emergency manual allotments, operators MUST stop automated allotments to prevent double-booking.\n\n` +
           `Proceed?`;
         if (!confirm(msg)) return;
 
@@ -1350,10 +1336,11 @@
           return;
         }
         alert(
-          `Registration roster prepared.\n` +
+          `Manual emergency list prepared.\n` +
           `Total rows: ${data.total_rows}\n` +
           `Allotted (top, green): ${data.allotted_rows}\n` +
-          `Pending (bottom): ${data.pending_rows}\n`
+          `Pending (bottom): ${data.pending_rows}\n\n` +
+          `Reminder: Stop automated allotments before beginning emergency manual allotments.`
         );
       } catch (e) {
         alert("Network error while preparing Manual sheet.");

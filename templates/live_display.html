@@ -467,8 +467,6 @@
     }
 
     async function pollLiveState() {
-      if (pollLiveState.inFlight) return;
-      pollLiveState.inFlight = true;
       const pill = document.getElementById('connPill');
       try {
         const qs = lastVersion !== null ? `?since_version=${encodeURIComponent(lastVersion)}` : '';
@@ -497,8 +495,6 @@
           lastVersion = null;
           renderWaiting('Reconnecting to server… Please wait');
         }
-      } finally {
-        pollLiveState.inFlight = false;
       }
     }
 

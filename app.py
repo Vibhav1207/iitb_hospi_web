@@ -314,18 +314,10 @@ class _PooledConn:
     def close(self):
         if not self._closed:
             self._closed = True
-            broken = False
             try:
                 self._conn.rollback()
             except Exception:
-                # A failed rollback commonly means the TLS/socket is unusable.
-                # Never return that connection as reusable pool capacity.
-                broken = True
-            if broken:
-                try:
-                    self._conn.close()
-                except Exception:
-                    pass
+                pass
             self._pool.putconn(self._conn)
 
     def __enter__(self):
@@ -2528,9 +2520,6 @@ def webhook_sheets_edit():
         control = dr.status(get_conn)
         if control["mode"] != "NORMAL" or ts_val <= control["changed_at"].timestamp():
             return jsonify(ok=False, error="Webhook belongs to a suspended authority generation."), 409
-        if operation_time := body.get("edited_at_ms"):
-            if not isinstance(operation_time,(int,float)) or operation_time < control["changed_at"].timestamp()*1000:
-                return jsonify(ok=False,error="Edit predates the current authority generation."),409
         webhook_generation = control["generation"]
     timer.mark("auth_parse")
 
@@ -2601,18 +2590,6 @@ def webhook_sheets_edit():
                 return jsonify(ok=False, error="Replayed webhook nonce."), 401
             timer.mark("nonce_write")
 
-            # B4: stable operation id makes a replayed delivery idempotent.
-            operation_id = (request.headers.get("X-Operation-ID") or "").strip()[:200]
-            if dr.enabled() and operation_id and not is_discover:
-                cur.execute("INSERT INTO public.dr_webhook_operations(operation_id,tab) "
-                            "VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING 1",
-                            (operation_id, body.get("tab")))
-                if cur.fetchone() is None:
-                    conn.commit()
-                    timer.mark("duplicate_operation")
-                    timer.log(200)
-                    return jsonify(ok=True, duplicate=True)
-
             if is_discover:
                 conn.commit()
                 return None
@@ -2622,9 +2599,6 @@ def webhook_sheets_edit():
                     cur, alloc_snapshot or {}, body.get("edited_at_ms"), timer=timer
                 )
                 timer.mark("apply_rows")
-                if dr.enabled() and not res.get("ok", True):
-                    conn.rollback()
-                    return jsonify(res), 409
                 conn.commit()
                 timer.mark("commit")
                 if res.get("changed"):
@@ -2641,9 +2615,6 @@ def webhook_sheets_edit():
                 body.get("rows") or [],
                 edited_at_ms=body.get("edited_at_ms"),
             )
-            if dr.enabled() and res.get("errors"):
-                conn.rollback()
-                return jsonify(ok=False, **res),409
             timer.mark("apply_rows")
             conn.commit()
             timer.mark("commit")
@@ -2918,12 +2889,6 @@ def disaster_recovery_admin():
             elif action == "retry" and s["mode"] == "RECOVERING":
                 dr.transition(cur,"RECOVERING","Administrator requested verification")
                 cur.execute("UPDATE public.dr_control SET blocked=false,next_probe=NULL WHERE singleton")
-            elif action == "verify_inventory" and s["mode"] == "DATABASE_ONLY":
-                # B2: administrator confirms the physical inventory. Works without
-                # Google Sheets connectivity and re-validates the database first.
-                ok, errors = dr.extend_database_authority(cur, "administrator")
-                if not ok:
-                    return jsonify(error="Inventory verification failed.", details=errors), 409
             else:
                 return jsonify(error="Transition requires current authority and verified inventory."), 409
         control = dr.state(cur)
@@ -2939,30 +2904,8 @@ def disaster_recovery_admin():
             return jsonify(conflict=cur.fetchone())
         return jsonify(enabled=True,control=control,outbox=counts,history=history,conflicts=conflicts,
                        render="reachable",supabase="reachable",automatic=control["mode"]=="NORMAL" or
-                       (control["mode"]=="DATABASE_ONLY" and dr.database_allowed(control)),
-                       outgoing=control["mode"]=="NORMAL",
+                       (control["mode"]=="DATABASE_ONLY" and control["fresh"]),outgoing=control["mode"]=="NORMAL",
                        manual=control["mode"]=="MANUAL_SHEETS")
-
-
-@app.get("/api/recovery-status")
-def recovery_status():
-    """Small unauthenticated status for the staff banner. No sensitive data."""
-    if not dr.enabled():
-        return jsonify(enabled=False)
-    try:
-        s = dr.status(get_conn)
-    except Exception:
-        return jsonify(enabled=True, mode="UNKNOWN", reason="Recovery status unavailable."), 503
-    return jsonify(
-        enabled=True,
-        mode=s["mode"],
-        reason=s["reason"],
-        inventory_source=s["inventory_source"],
-        inventory_age_seconds=s["inventory_age_seconds"],
-        extended=s["extended"],
-        extended_until=_iso_utc(s["extended_until"]),
-        automatic=s["mode"] == "NORMAL" or (s["mode"] == "DATABASE_ONLY" and dr.database_allowed(s)),
-    )
 
 
 @app.post("/api/disaster-recovery/resolve")
@@ -3014,57 +2957,37 @@ def recovery_monitor():
     body = request.get_json(silent=True) or {}
     with dr.transaction(get_conn) as cur:
         s = dr.state(cur)
-        sealed = body.get("action") in ("sealed", "local_sealed")
-        if not sealed:
-            if s["mode"] != "MANUAL_SHEETS" or body.get("known_generation") == s["generation"]:
-                return jsonify(ok=True,mode=s["mode"],generation=s["generation"])
-            cur.execute("SELECT base,census,opened_at FROM public.dr_manual_sessions WHERE generation=%s",(s["generation"],))
-            base, census, stamp = cur.fetchone()
-            return jsonify(ok=True,mode=s["mode"],generation=s["generation"],base=base,census=census,
-                           snapshot_at=_iso_utc(stamp))
-        generation = body.get("generation")
-        if type(generation) is not int or not isinstance(body.get("rows"),list) or not all(
-            isinstance(row,dict) for row in body["rows"]
-        ):
-            return jsonify(ok=False,error="A fenced generation and valid rows are required."),409
+        if s["mode"] != "MANUAL_SHEETS":
+            return jsonify(ok=True,mode=s["mode"],generation=s["generation"])
+        generation = s["generation"]
+        cur.execute("SELECT base,census FROM public.dr_manual_sessions WHERE generation=%s",(generation,))
+        base, census = cur.fetchone()
+        if body.get("action") != "sealed":
+            return jsonify(ok=True,mode=s["mode"],generation=generation,base=base,census=census)
+        if body.get("generation") != generation or not isinstance(body.get("rows"),list):
+            return jsonify(error="Stale or incomplete manual checkpoint."), 409
         cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
         s = dr.state(cur,"FOR UPDATE")
-        cur.execute("SELECT base, sealed, journal, imported_at, merges FROM public.dr_manual_sessions WHERE generation=%s",(generation,))
-        session_row = cur.fetchone()
-        if session_row and s["generation"] != generation and session_row[3] is not None and session_row[1:3] == (body["rows"],body.get("journal")) and session_row[4] == body.get("merges",[]):
-            return jsonify(ok=True,mode=s["mode"],generation=s["generation"],duplicate=True)
-        if s["mode"] != "MANUAL_SHEETS" or s["generation"] != generation or not session_row:
-            return jsonify(ok=False,error="No active fence for this generation."),409
-        base = session_row[0]
-        if _dr_db_image(cur) != sorted(base) or ("base" in body and body["base"] != base):
-            return jsonify(ok=False,error="Journal baseline differs from committed occupancy."),409
+        if s["generation"] != generation or _dr_db_image(cur) != sorted(base):
+            return jsonify(error="Manual authority no longer matches database."), 409
         # Keep the sealed input even if validation rejects it.
         rows = body["rows"]
-        cur.execute("UPDATE public.dr_manual_sessions SET sealed=%s::jsonb,journal=%s::jsonb,merges=%s::jsonb WHERE generation=%s",
-                    (json.dumps(rows),json.dumps(body.get("journal")),json.dumps(body.get("merges",[])),generation))
+        cur.execute("UPDATE public.dr_manual_sessions SET sealed=%s::jsonb,journal=%s::jsonb WHERE generation=%s",
+                    (json.dumps(rows),json.dumps(body.get("journal")),generation))
         cur.execute("SAVEPOINT manual_import")
         cur.execute("SELECT set_config('hospi.dr_import',%s,true)",(str(generation),))
-        try:
-            dr.import_emergency_merges(cur,generation,body.get("merges",[]))
-        except ValueError as exc:
-            cur.execute("ROLLBACK TO SAVEPOINT manual_import")
-            return jsonify(ok=False,error=str(exc)),409
         result = _apply_allocation_transfer_tx(cur,{"records":rows},None)
-        if not result["ok"] or result.get("preserved"):
-            if result.get("preserved"):
-                result["errors"].append({"error":"Journal omits committed participants", "participants":result["preserved"]})
+        if not result["ok"]:
             cur.execute("ROLLBACK TO SAVEPOINT manual_import")
             dr.conflict(cur,generation,"manual",base,rows,result["errors"])
             return jsonify(error="Manual edits require review.",errors=result["errors"]),409
-        cur.execute("UPDATE public.dr_manual_sessions SET imported_at=clock_timestamp() WHERE generation=%s",(generation,))
-        dr.transition(cur,"RECOVERING","Backup journal imported","probe")
+        dr.transition(cur,"RECOVERING","Manual journal imported","probe")
         cur.execute("UPDATE public.dr_control SET blocked=false,next_probe=NULL WHERE singleton")
         return jsonify(ok=True,mode="RECOVERING",generation=generation+1)
 
 
 # Outside request handling. Dedicated deployments disable the embedded poller.
 recovery_worker.start(get_conn)
-sheets_sync.start_outbox_worker(get_conn)
 allocation_emails.start_embedded_worker()
 allocation_whatsapp.start_embedded_worker()
 
