@@ -2520,6 +2520,9 @@ def webhook_sheets_edit():
         control = dr.status(get_conn)
         if control["mode"] != "NORMAL" or ts_val <= control["changed_at"].timestamp():
             return jsonify(ok=False, error="Webhook belongs to a suspended authority generation."), 409
+        if operation_time := body.get("edited_at_ms"):
+            if not isinstance(operation_time,(int,float)) or operation_time < control["changed_at"].timestamp()*1000:
+                return jsonify(ok=False,error="Edit predates the current authority generation."),409
         webhook_generation = control["generation"]
     timer.mark("auth_parse")
 
@@ -2592,7 +2595,7 @@ def webhook_sheets_edit():
 
             # B4: stable operation id makes a replayed delivery idempotent.
             operation_id = (request.headers.get("X-Operation-ID") or "").strip()[:200]
-            if dr.enabled() and operation_id:
+            if dr.enabled() and operation_id and not is_discover:
                 cur.execute("INSERT INTO public.dr_webhook_operations(operation_id,tab) "
                             "VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING 1",
                             (operation_id, body.get("tab")))
@@ -2611,6 +2614,9 @@ def webhook_sheets_edit():
                     cur, alloc_snapshot or {}, body.get("edited_at_ms"), timer=timer
                 )
                 timer.mark("apply_rows")
+                if dr.enabled() and not res.get("ok", True):
+                    conn.rollback()
+                    return jsonify(res), 409
                 conn.commit()
                 timer.mark("commit")
                 if res.get("changed"):
@@ -2627,6 +2633,9 @@ def webhook_sheets_edit():
                 body.get("rows") or [],
                 edited_at_ms=body.get("edited_at_ms"),
             )
+            if dr.enabled() and res.get("errors"):
+                conn.rollback()
+                return jsonify(ok=False, **res),409
             timer.mark("apply_rows")
             conn.commit()
             timer.mark("commit")
@@ -2922,7 +2931,7 @@ def disaster_recovery_admin():
             return jsonify(conflict=cur.fetchone())
         return jsonify(enabled=True,control=control,outbox=counts,history=history,conflicts=conflicts,
                        render="reachable",supabase="reachable",automatic=control["mode"]=="NORMAL" or
-                       (control["mode"]=="DATABASE_ONLY" and (control["fresh"] or control["extended"])),
+                       (control["mode"]=="DATABASE_ONLY" and dr.database_allowed(control)),
                        outgoing=control["mode"]=="NORMAL",
                        manual=control["mode"]=="MANUAL_SHEETS")
 
@@ -2944,7 +2953,7 @@ def recovery_status():
         inventory_age_seconds=s["inventory_age_seconds"],
         extended=s["extended"],
         extended_until=_iso_utc(s["extended_until"]),
-        automatic=s["mode"] == "NORMAL" or (s["mode"] == "DATABASE_ONLY" and (s["fresh"] or s["extended"])),
+        automatic=s["mode"] == "NORMAL" or (s["mode"] == "DATABASE_ONLY" and dr.database_allowed(s)),
     )
 
 
@@ -2987,60 +2996,6 @@ def resolve_recovery_conflict():
         return jsonify(ok=True)
 
 
-def _import_local_emergency(cur, body):
-    """B3: import an Apps Script local journal as a proposal, never as authority.
-
-    Only free rooms are filled. Participants already allotted in PostgreSQL are
-    rejected and reported, so a recovered database can never be double-booked.
-    """
-    rows = body.get("rows")
-    if not isinstance(rows, list):
-        return jsonify(error="Missing local journal rows."), 400
-    cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
-    s = dr.state(cur, "FOR UPDATE")
-    if s["mode"] == "MANUAL_SHEETS":
-        return jsonify(error="Manual authority is active. Seal it before importing a local journal."), 409
-    cur.execute('SELECT "Hostel Name","Room Number","Mem 1","Mem 2","Mem 3","Mem 4","Mem 5" FROM Allocations')
-    keys = ("Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5")
-    current = [dict(zip(keys, row)) for row in cur.fetchall()]
-    occupied = {(r["Hostel Name"], int(r["Room Number"])) for r in current}
-    allotted = {str(r[k]).strip() for r in current for k in keys[2:] if r[k]}
-    accepted, conflicts, seen = [], [], set()
-    for row in rows:
-        try:
-            key = (str(row.get("Hostel Name") or "").strip(), int(row.get("Room Number")))
-        except (TypeError, ValueError):
-            conflicts.append({"row": row, "reason": "Invalid room"})
-            continue
-        members = [str(row.get(k) or "").strip() for k in keys[2:]]
-        members = [m for m in members if m]
-        if not members:
-            continue
-        if key in occupied:
-            conflicts.append({"room": list(key), "reason": "Room already occupied in the database"})
-            continue
-        duplicate = [m for m in members if m in allotted or m in seen]
-        if duplicate:
-            conflicts.append({"room": list(key), "reason": "Participant already allotted", "participants": duplicate})
-            continue
-        seen.update(members)
-        accepted.append(dict(row))
-    cur.execute("INSERT INTO public.dr_local_emergency(base,rows,journal,applied,conflicts) "
-                "VALUES (%s::jsonb,%s::jsonb,%s::jsonb,%s,%s::jsonb)",
-                (json.dumps(body.get("base")), json.dumps(rows), json.dumps(body.get("journal")),
-                 len(accepted), json.dumps(conflicts)))
-    if not accepted:
-        return jsonify(ok=True, applied=0, conflicts=conflicts), 200
-    cur.execute("SELECT set_config('hospi.dr_import',%s,true)", (str(s["generation"]),))
-    result = _apply_allocation_transfer_tx(cur, {"records": current + accepted}, None)
-    if not result.get("ok"):
-        return jsonify(error="Local journal fails eligibility checks.", details=result), 409
-    if conflicts:
-        dr.conflict(cur, s["generation"], "local_emergency", body.get("base"), rows, accepted)
-    sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
-    return jsonify(ok=True, applied=len(accepted), conflicts=conflicts), 200
-
-
 @app.post("/api/webhooks/recovery-monitor")
 def recovery_monitor():
     secret = os.getenv("SHEETS_WEBHOOK_SECRET","")
@@ -3051,23 +3006,30 @@ def recovery_monitor():
     body = request.get_json(silent=True) or {}
     with dr.transaction(get_conn) as cur:
         s = dr.state(cur)
-        if body.get("action") == "local_sealed" and s["mode"] != "MANUAL_SHEETS":
-            return _import_local_emergency(cur, body)
-        if s["mode"] != "MANUAL_SHEETS":
-            return jsonify(ok=True,mode=s["mode"],generation=s["generation"])
-        generation = s["generation"]
-        cur.execute("SELECT base,census FROM public.dr_manual_sessions WHERE generation=%s",(generation,))
-        base, census = cur.fetchone()
-        if body.get("action") == "local_sealed":
-            return _import_local_emergency(cur, body)
-        if body.get("action") != "sealed":
-            return jsonify(ok=True,mode=s["mode"],generation=generation,base=base,census=census)
-        if body.get("generation") != generation or not isinstance(body.get("rows"),list):
-            return jsonify(error="Stale or incomplete manual checkpoint."), 409
+        sealed = body.get("action") in ("sealed", "local_sealed")
+        if not sealed:
+            if s["mode"] != "MANUAL_SHEETS" or body.get("known_generation") == s["generation"]:
+                return jsonify(ok=True,mode=s["mode"],generation=s["generation"])
+            cur.execute("SELECT base,census,opened_at FROM public.dr_manual_sessions WHERE generation=%s",(s["generation"],))
+            base, census, stamp = cur.fetchone()
+            return jsonify(ok=True,mode=s["mode"],generation=s["generation"],base=base,census=census,
+                           snapshot_at=_iso_utc(stamp))
+        generation = body.get("generation")
+        if type(generation) is not int or not isinstance(body.get("rows"),list) or not all(
+            isinstance(row,dict) for row in body["rows"]
+        ):
+            return jsonify(ok=False,error="A fenced generation and valid rows are required."),409
         cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
         s = dr.state(cur,"FOR UPDATE")
-        if s["generation"] != generation or _dr_db_image(cur) != sorted(base):
-            return jsonify(error="Manual authority no longer matches database."), 409
+        cur.execute("SELECT base, sealed, journal, imported_at FROM public.dr_manual_sessions WHERE generation=%s",(generation,))
+        session_row = cur.fetchone()
+        if session_row and s["generation"] != generation and session_row[3] is not None and session_row[1:3] == (body["rows"],body.get("journal")):
+            return jsonify(ok=True,mode=s["mode"],generation=s["generation"],duplicate=True)
+        if s["mode"] != "MANUAL_SHEETS" or s["generation"] != generation or not session_row:
+            return jsonify(ok=False,error="No active fence for this generation."),409
+        base = session_row[0]
+        if _dr_db_image(cur) != sorted(base) or ("base" in body and body["base"] != base):
+            return jsonify(ok=False,error="Journal baseline differs from committed occupancy."),409
         # Keep the sealed input even if validation rejects it.
         rows = body["rows"]
         cur.execute("UPDATE public.dr_manual_sessions SET sealed=%s::jsonb,journal=%s::jsonb WHERE generation=%s",
@@ -3075,11 +3037,14 @@ def recovery_monitor():
         cur.execute("SAVEPOINT manual_import")
         cur.execute("SELECT set_config('hospi.dr_import',%s,true)",(str(generation),))
         result = _apply_allocation_transfer_tx(cur,{"records":rows},None)
-        if not result["ok"]:
+        if not result["ok"] or result.get("preserved"):
+            if result.get("preserved"):
+                result["errors"].append({"error":"Journal omits committed participants", "participants":result["preserved"]})
             cur.execute("ROLLBACK TO SAVEPOINT manual_import")
             dr.conflict(cur,generation,"manual",base,rows,result["errors"])
             return jsonify(error="Manual edits require review.",errors=result["errors"]),409
-        dr.transition(cur,"RECOVERING","Manual journal imported","probe")
+        cur.execute("UPDATE public.dr_manual_sessions SET imported_at=clock_timestamp() WHERE generation=%s",(generation,))
+        dr.transition(cur,"RECOVERING","Backup journal imported","probe")
         cur.execute("UPDATE public.dr_control SET blocked=false,next_probe=NULL WHERE singleton")
         return jsonify(ok=True,mode="RECOVERING",generation=generation+1)
 

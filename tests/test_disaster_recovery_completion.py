@@ -12,6 +12,7 @@ from psycopg import sql
 
 import app
 import disaster_recovery as dr
+import recovery_worker
 import sheets_sync as sheets
 from test_disaster_recovery import RecoveryIntegration
 
@@ -95,23 +96,46 @@ class Completion(RecoveryIntegration):
         self.assertEqual(bad.status_code, 409)
         self.assertIn("Room inventory is empty", bad.json["details"])
 
-    def test_local_emergency_journal_import_preserves_db_allocations(self):
-        # B3: local journal is a proposal; duplicate participants are conflicts.
-        self.failover()
-        self.assertTrue(self.allot(1).json["ok"])
-        client = app.app.test_client()
-        body = {"action": "local_sealed", "base": [], "journal": [["op-1"]],
-                "rows": [{"Hostel Name": "H", "Room Number": 1, "Mem 1": "pay_dr_1"},
-                         {"Hostel Name": "H", "Room Number": 2, "Mem 1": "pay_dr_2"}]}
-        response = client.post("/api/webhooks/recovery-monitor", json=body,
-                               headers={"Authorization": "Bearer test-only"})
-        self.assertEqual(response.status_code, 200, response.json)
-        self.assertEqual(response.json["applied"], 1)
-        self.assertEqual(len(response.json["conflicts"]), 1)
+    def test_normal_tick_wakes_pending_outbox_after_reconnect(self):
         with self.db() as conn:
-            members = conn.execute('SELECT "Mem 1" FROM allocations ORDER BY "Room Number"').fetchall()
-            self.assertEqual([m[0] for m in members], ["pay_dr_1", "pay_dr_2"])
-            self.assertEqual(conn.execute("SELECT count(*) FROM dr_local_emergency").fetchone()[0], 1)
+            sheets.enqueue_outbox(conn.cursor(),"allocations")
+        with patch.object(sheets,"wake_outbox_worker") as wake:
+            recovery_worker.tick(app.get_conn)
+            wake.assert_called_once_with(app.get_conn)
+
+    def test_independent_fence_refuses_stale_inventory(self):
+        with self.db() as conn:
+            conn.execute("SELECT dr_provision_capability(%s)",("z"*48,))
+            conn.execute("UPDATE dr_monitor SET last_backend=now()-interval '4 minutes'")
+            conn.execute("UPDATE dr_control SET valid_until=now()-interval '1 second'")
+            self.assertFalse(conn.execute("SELECT dr_prepare_manual(%s)",("z"*48,)).fetchone()[0]["ok"])
+        self.assertEqual(dr.status(app.get_conn)["mode"],"NORMAL")
+
+    def test_independent_fence_returns_event_scale_census(self):
+        with self.db() as conn:
+            conn.execute("SELECT dr_provision_capability(%s)",("z"*48,))
+            conn.execute("UPDATE dr_monitor SET last_backend=now()-interval '4 minutes'")
+            grant = conn.execute("SELECT dr_prepare_manual(%s)",("z"*48,)).fetchone()[0]
+            self.assertTrue(grant["ok"],grant)
+            self.assertEqual(len(grant["census"]["groups"]),7000)
+            self.assertEqual(grant["mode"],"MANUAL_SHEETS")
+        self.assertEqual(self.allot(2).status_code,503)
+
+    def test_unfenced_local_journal_is_rejected(self):
+        response = app.app.test_client().post("/api/webhooks/recovery-monitor",
+            json={"action":"local_sealed","base":[],"rows":[{"Hostel Name":"H","Room Number":1,"Mem 1":"pay_dr_1"}]},
+            headers={"Authorization":"Bearer test-only"})
+        self.assertEqual(response.status_code,409)
+        with self.db() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM allocations").fetchone()[0],0)
+
+    def test_split_group_remains_valid_during_database_only(self):
+        with self.db() as conn:
+            conn.execute("""UPDATE registrations SET "Total Males"=6 WHERE "Payment ID"='pay_dr_1'""")
+        self.assertTrue(self.allot(1).json["ok"])
+        self.failover()
+        recovery_worker.maintain_database_authority(app.get_conn)
+        self.assertEqual(dr.status(app.get_conn)["mode"],"DATABASE_ONLY")
 
     def test_duplicate_webhook_operation_id_is_idempotent(self):
         # B4 scenarios 11-13: stable operation id, duplicate delivery, replay.
@@ -171,6 +195,16 @@ class Completion(RecoveryIntegration):
             with self.assertRaises(psycopg.errors.UndefinedObject):
                 with conn.transaction():
                     conn.execute("SELECT public.dr_grant_app_role('missing_role')")
+            conn.execute("CREATE ROLE dr_app_rotated NOLOGIN")
+            conn.execute("SELECT dr_grant_app_role('dr_app_rotated')")
+            conn.execute("SET ROLE dr_app_rotated")
+            self.assertEqual(conn.execute("SELECT count(*) FROM dr_control").fetchone()[0],1)
+            conn.execute("RESET ROLE")
+            conn.execute("SET ROLE dr_app_test")
+            self.assertEqual(conn.execute("SELECT count(*) FROM dr_control").fetchone()[0],0)
+            conn.execute("RESET ROLE")
+            conn.execute("DROP OWNED BY dr_app_rotated")
+            conn.execute("DROP ROLE dr_app_rotated")
             conn.execute("DROP OWNED BY dr_app_test")
             conn.execute("DROP ROLE IF EXISTS dr_app_test")
             conn.rollback()
@@ -181,8 +215,8 @@ class Completion(RecoveryIntegration):
         with self.db() as conn:
             cur = conn.cursor()
             dr.authorize(cur)
-            conn.execute("UPDATE dr_control SET valid_until=clock_timestamp()+interval '200 milliseconds', "
-                         "extended_until=NULL")
+            conn.execute("UPDATE dr_control SET valid_until=clock_timestamp()+interval '1 minute', "
+                         "extended_until=clock_timestamp()+interval '200 milliseconds'")
             conn.execute('INSERT INTO allocations("Hostel Name","Room Number","Mem 1") '
                          "VALUES ('H',1,'pay_dr_1')")
             time.sleep(.25)

@@ -57,13 +57,17 @@ def status(get_conn):
         return state(cur)
 
 
+def database_allowed(s):
+    return not s["blocked"] and (s["extended"] if s["inventory_source"] == "database" else s["fresh"])
+
+
 def authorize(cur, expected=None, inbound=False):
     s = state(cur, "FOR SHARE")
     if expected is not None and expected != s["generation"]:
         raise Paused("Authority changed during validation. Retry the request.")
     if s["mode"] == "NORMAL":
         return
-    if not inbound and s["mode"] == "DATABASE_ONLY" and (s["fresh"] or s["extended"]):
+    if not inbound and s["mode"] == "DATABASE_ONLY" and database_allowed(s):
         cur.execute("SELECT set_config('hospi.dr_generation',%s,true)", (str(s["generation"]),))
         return
     raise Paused("Allotment paused. " + s["reason"])
@@ -183,16 +187,9 @@ def verify_database_inventory(cur):
     ''')
     if int(cur.fetchone()[0] or 0):
         errors.append("Room is over capacity")
-    cur.execute('''
-        SELECT count(*) FROM (
-          SELECT pid FROM public.allocations
-          CROSS JOIN LATERAL unnest(ARRAY["Mem 1","Mem 2","Mem 3","Mem 4","Mem 5"]) AS m(pid)
-          WHERE pid IS NOT NULL AND pid <> ''
-          GROUP BY pid HAVING count(DISTINCT ("Hostel Name","Room Number")) > 1
-        ) x
-    ''')
-    if int(cur.fetchone()[0] or 0):
-        errors.append("Participant is allotted to more than one room")
+    invalid = group_errors(cur)
+    if invalid:
+        errors.append("Incorrect registered bed totals for " + ", ".join(invalid[:5]))
     return (not errors), errors
 
 

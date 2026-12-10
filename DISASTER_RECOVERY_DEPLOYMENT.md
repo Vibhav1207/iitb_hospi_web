@@ -1,5 +1,7 @@
 # Disaster recovery — deployment guide, runbook and completion report
 
+> Historical document. For current deployment and event-day instructions see [Backup recovery implementation](BACKUP_RECOVERY_IMPLEMENTATION.md).
+
 Branch: `fix/disaster-recovery-completion` (from `main` `b4c4d88`).
 Nothing here is deployed. No production migration or trigger was run.
 
