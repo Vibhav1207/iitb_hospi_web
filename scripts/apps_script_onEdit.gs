@@ -96,13 +96,15 @@ function onSheetEdit(e) {
   // Generate timestamp and unique nonce
   var ts = Math.floor(Date.now() / 1000).toString();
   var nonce = Utilities.getUuid();
+  var operationId = Utilities.getUuid();
 
   var payloadObj = {
     spreadsheet_id: e.source.getId(),
     tab: tabName,
     headers: headers,
     rows: values,
-    edited_at_ms: Date.now()
+    edited_at_ms: Date.now(),
+    operation_id: operationId
   };
 
   // The backend re-reads the full allocation worksheet for this tab, so a cut
@@ -141,7 +143,8 @@ function onSheetEdit(e) {
       headers: {
         "X-Webhook-Timestamp": ts,
         "X-Webhook-Nonce": nonce,
-        "X-Webhook-Signature": sigHex
+        "X-Webhook-Signature": sigHex,
+        "X-Operation-ID": operationId
       },
       muteHttpExceptions: true
     });
@@ -154,8 +157,14 @@ function onSheetEdit(e) {
   }
   var duration = Date.now() - startTime;
 
-  // Detect failed webhook requests
+  // Detect failed webhook requests. B4: keep the event durably so drFlushWebhooks
+  // can replay it with a fresh timestamp and nonce and the same operation id.
   if (status < 200 || status >= 300) {
+    if (typeof drQueueWebhook === "function") {
+      drQueueWebhook(payloadObj, "HTTP " + status);
+      console.warn("Webhook queued for replay: HTTP " + status + " | Tab: " + tabName);
+      return;
+    }
     throw new Error(
       "Webhook failed: HTTP " + status +
       " | Tab: " + tabName +

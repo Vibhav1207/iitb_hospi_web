@@ -2590,6 +2590,18 @@ def webhook_sheets_edit():
                 return jsonify(ok=False, error="Replayed webhook nonce."), 401
             timer.mark("nonce_write")
 
+            # B4: stable operation id makes a replayed delivery idempotent.
+            operation_id = (request.headers.get("X-Operation-ID") or "").strip()[:200]
+            if dr.enabled() and operation_id:
+                cur.execute("INSERT INTO public.dr_webhook_operations(operation_id,tab) "
+                            "VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING 1",
+                            (operation_id, body.get("tab")))
+                if cur.fetchone() is None:
+                    conn.commit()
+                    timer.mark("duplicate_operation")
+                    timer.log(200)
+                    return jsonify(ok=True, duplicate=True)
+
             if is_discover:
                 conn.commit()
                 return None
@@ -2889,6 +2901,12 @@ def disaster_recovery_admin():
             elif action == "retry" and s["mode"] == "RECOVERING":
                 dr.transition(cur,"RECOVERING","Administrator requested verification")
                 cur.execute("UPDATE public.dr_control SET blocked=false,next_probe=NULL WHERE singleton")
+            elif action == "verify_inventory" and s["mode"] == "DATABASE_ONLY":
+                # B2: administrator confirms the physical inventory. Works without
+                # Google Sheets connectivity and re-validates the database first.
+                ok, errors = dr.extend_database_authority(cur, "administrator")
+                if not ok:
+                    return jsonify(error="Inventory verification failed.", details=errors), 409
             else:
                 return jsonify(error="Transition requires current authority and verified inventory."), 409
         control = dr.state(cur)
@@ -2904,8 +2922,30 @@ def disaster_recovery_admin():
             return jsonify(conflict=cur.fetchone())
         return jsonify(enabled=True,control=control,outbox=counts,history=history,conflicts=conflicts,
                        render="reachable",supabase="reachable",automatic=control["mode"]=="NORMAL" or
-                       (control["mode"]=="DATABASE_ONLY" and control["fresh"]),outgoing=control["mode"]=="NORMAL",
+                       (control["mode"]=="DATABASE_ONLY" and (control["fresh"] or control["extended"])),
+                       outgoing=control["mode"]=="NORMAL",
                        manual=control["mode"]=="MANUAL_SHEETS")
+
+
+@app.get("/api/recovery-status")
+def recovery_status():
+    """Small unauthenticated status for the staff banner. No sensitive data."""
+    if not dr.enabled():
+        return jsonify(enabled=False)
+    try:
+        s = dr.status(get_conn)
+    except Exception:
+        return jsonify(enabled=True, mode="UNKNOWN", reason="Recovery status unavailable."), 503
+    return jsonify(
+        enabled=True,
+        mode=s["mode"],
+        reason=s["reason"],
+        inventory_source=s["inventory_source"],
+        inventory_age_seconds=s["inventory_age_seconds"],
+        extended=s["extended"],
+        extended_until=_iso_utc(s["extended_until"]),
+        automatic=s["mode"] == "NORMAL" or (s["mode"] == "DATABASE_ONLY" and (s["fresh"] or s["extended"])),
+    )
 
 
 @app.post("/api/disaster-recovery/resolve")
@@ -2947,6 +2987,60 @@ def resolve_recovery_conflict():
         return jsonify(ok=True)
 
 
+def _import_local_emergency(cur, body):
+    """B3: import an Apps Script local journal as a proposal, never as authority.
+
+    Only free rooms are filled. Participants already allotted in PostgreSQL are
+    rejected and reported, so a recovered database can never be double-booked.
+    """
+    rows = body.get("rows")
+    if not isinstance(rows, list):
+        return jsonify(error="Missing local journal rows."), 400
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+    s = dr.state(cur, "FOR UPDATE")
+    if s["mode"] == "MANUAL_SHEETS":
+        return jsonify(error="Manual authority is active. Seal it before importing a local journal."), 409
+    cur.execute('SELECT "Hostel Name","Room Number","Mem 1","Mem 2","Mem 3","Mem 4","Mem 5" FROM Allocations')
+    keys = ("Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5")
+    current = [dict(zip(keys, row)) for row in cur.fetchall()]
+    occupied = {(r["Hostel Name"], int(r["Room Number"])) for r in current}
+    allotted = {str(r[k]).strip() for r in current for k in keys[2:] if r[k]}
+    accepted, conflicts, seen = [], [], set()
+    for row in rows:
+        try:
+            key = (str(row.get("Hostel Name") or "").strip(), int(row.get("Room Number")))
+        except (TypeError, ValueError):
+            conflicts.append({"row": row, "reason": "Invalid room"})
+            continue
+        members = [str(row.get(k) or "").strip() for k in keys[2:]]
+        members = [m for m in members if m]
+        if not members:
+            continue
+        if key in occupied:
+            conflicts.append({"room": list(key), "reason": "Room already occupied in the database"})
+            continue
+        duplicate = [m for m in members if m in allotted or m in seen]
+        if duplicate:
+            conflicts.append({"room": list(key), "reason": "Participant already allotted", "participants": duplicate})
+            continue
+        seen.update(members)
+        accepted.append(dict(row))
+    cur.execute("INSERT INTO public.dr_local_emergency(base,rows,journal,applied,conflicts) "
+                "VALUES (%s::jsonb,%s::jsonb,%s::jsonb,%s,%s::jsonb)",
+                (json.dumps(body.get("base")), json.dumps(rows), json.dumps(body.get("journal")),
+                 len(accepted), json.dumps(conflicts)))
+    if not accepted:
+        return jsonify(ok=True, applied=0, conflicts=conflicts), 200
+    cur.execute("SELECT set_config('hospi.dr_import',%s,true)", (str(s["generation"]),))
+    result = _apply_allocation_transfer_tx(cur, {"records": current + accepted}, None)
+    if not result.get("ok"):
+        return jsonify(error="Local journal fails eligibility checks.", details=result), 409
+    if conflicts:
+        dr.conflict(cur, s["generation"], "local_emergency", body.get("base"), rows, accepted)
+    sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
+    return jsonify(ok=True, applied=len(accepted), conflicts=conflicts), 200
+
+
 @app.post("/api/webhooks/recovery-monitor")
 def recovery_monitor():
     secret = os.getenv("SHEETS_WEBHOOK_SECRET","")
@@ -2957,11 +3051,15 @@ def recovery_monitor():
     body = request.get_json(silent=True) or {}
     with dr.transaction(get_conn) as cur:
         s = dr.state(cur)
+        if body.get("action") == "local_sealed" and s["mode"] != "MANUAL_SHEETS":
+            return _import_local_emergency(cur, body)
         if s["mode"] != "MANUAL_SHEETS":
             return jsonify(ok=True,mode=s["mode"],generation=s["generation"])
         generation = s["generation"]
         cur.execute("SELECT base,census FROM public.dr_manual_sessions WHERE generation=%s",(generation,))
         base, census = cur.fetchone()
+        if body.get("action") == "local_sealed":
+            return _import_local_emergency(cur, body)
         if body.get("action") != "sealed":
             return jsonify(ok=True,mode=s["mode"],generation=generation,base=base,census=census)
         if body.get("generation") != generation or not isinstance(body.get("rows"),list):
@@ -2988,6 +3086,7 @@ def recovery_monitor():
 
 # Outside request handling. Dedicated deployments disable the embedded poller.
 recovery_worker.start(get_conn)
+sheets_sync.start_outbox_worker(get_conn)
 allocation_emails.start_embedded_worker()
 allocation_whatsapp.start_embedded_worker()
 

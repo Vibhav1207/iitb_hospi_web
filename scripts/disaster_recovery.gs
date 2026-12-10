@@ -1,7 +1,26 @@
-/* Add to the existing bound project. Install drMonitor as a time trigger.
- * DR_ADMIN_EMAILS and DR_OPERATOR_EMAILS are comma-separated Script Properties.
- * Keep the script project editable only by trusted administrators.
+/* Techfest Hospitality — disaster recovery helpers (bound to the master spreadsheet).
+ *
+ * Script Properties (Project Settings → Script properties):
+ *   WEBHOOK_URL            https://<host>/api/webhooks/sheets-edit
+ *   SHEETS_WEBHOOK_SECRET  same value as Render
+ *   ALLOC_TAB_NAME         optional, default "Allocations"
+ *   DR_ADMIN_EMAILS        comma-separated administrator Google accounts
+ *   DR_OPERATOR_EMAILS     comma-separated staff accounts allowed to edit DR sheets
+ *   DR_SUPABASE_URL        https://<project>.supabase.co   (no path)
+ *   DR_PUBLISHABLE_KEY     Supabase anon / publishable key
+ *   DR_FENCE_CAPABILITY    long random secret, provisioned once with
+ *                          SELECT public.dr_provision_capability('<value>');
+ *
+ * Triggers:
+ *   onSheetEdit   From spreadsheet / On edit
+ *   onSheetChange From spreadsheet / On change
+ *   drMonitor     Time-driven / Minutes timer / every 1 minute
+ *   drFlushWebhooks Time-driven / Minutes timer / every 1 minute
+ *
+ * The capability is never written to a sheet, a log or a cell. Only its SHA-256
+ * hash is stored in PostgreSQL (public.dr_monitor.token_hash).
  */
+
 function drPeople(key) {
   return (PropertiesService.getScriptProperties().getProperty(key) || '').toLowerCase()
     .split(',').map(function (v) { return v.trim(); }).filter(String);
@@ -45,14 +64,15 @@ function drControl(message) {
     sheet.getRange('A2:B2').setValues([[new Date(),message]]);
 }
 
-function drPost(body) {
+function drPost(body, operationId) {
   var props = PropertiesService.getScriptProperties();
   var url = props.getProperty('WEBHOOK_URL') || '';
   if (!/^https:\/\/[^/]+\/api\/webhooks\/sheets-edit$/.test(url)) throw Error('Invalid WEBHOOK_URL');
+  var headers = {Authorization:'Bearer '+props.getProperty('SHEETS_WEBHOOK_SECRET')};
+  if (operationId) headers['X-Operation-ID'] = operationId;
   var res = UrlFetchApp.fetch(url.replace(/sheets-edit$/,'recovery-monitor'), {
     method:'post', contentType:'application/json', followRedirects:false,
-    headers:{Authorization:'Bearer '+props.getProperty('SHEETS_WEBHOOK_SECRET')},
-    payload:JSON.stringify(body), muteHttpExceptions:true
+    headers:headers, payload:JSON.stringify(body), muteHttpExceptions:true
   });
   if (res.getResponseCode() !== 200) throw Error('Recovery monitor HTTP '+res.getResponseCode());
   var data = JSON.parse(res.getContentText());
@@ -112,6 +132,20 @@ function drSnapshot(gen, actor) {
   });
 }
 
+function drCacheCensus(data) {
+  if (!data || !data.census) return;
+  PropertiesService.getDocumentProperties().setProperty('dr_census', JSON.stringify({
+    rooms: data.census.rooms, groups: data.census.groups, ready: data.census.ready,
+    base: data.base || [], generation: data.generation || 0, cached_at: new Date().toISOString()
+  }));
+}
+
+function drCachedCensus() {
+  var raw = PropertiesService.getDocumentProperties().getProperty('dr_census');
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (e) { return null; }
+}
+
 function drMonitor() {
   drLocked(function () {
     var props = PropertiesService.getDocumentProperties();
@@ -132,11 +166,17 @@ function drMonitor() {
         'Backend or database unreachable. Prepare manual staffing. Inventory and authority require verification.');
       if (n < 3 || phase === 'ACTIVE' || phase === 'SEALED') return;
       data = drFenceWithoutRender();
-      if (!data || data.ok !== true || data.mode !== 'MANUAL_SHEETS') return;
+      if (!data || data.ok !== true || data.mode !== 'MANUAL_SHEETS') {
+        // B3: Supabase is unreachable too. Start the local journal only when a
+        // verified census was cached during the last successful contact.
+        if (drLocalStart()) return;
+        return;
+      }
     }
     var failed = Number(props.getProperty('dr_failures') || 0);
     props.setProperty('dr_failures','0');
     if (data.mode === 'MANUAL_SHEETS') {
+      drCacheCensus(data);
       if (gen !== data.generation || !phase) {
         var sheet = drTab('DR Inventory '+data.generation,drHeaders);
         drProtect(sheet,false);
@@ -163,6 +203,7 @@ function drMonitor() {
     } else {
       if (phase === 'ACTIVE') throw Error('Authority mismatch. Stop manual entries and contact administrator');
       props.setProperty('dr_phase','');
+      if (props.getProperty('dr_local_phase') === 'LOCAL_SEALED') drPostLocalSeal();
       drControl(data.mode === 'NORMAL' ? 'NORMAL. Automatic counters active.' :
         data.mode + '. Keep manual allotments closed. Avoid changing room configuration.');
     }
@@ -207,8 +248,13 @@ function drSealManual() {
 
 function drRecordEdit(e) {
   var name = e.range.getSheet().getName();
-  if (!/^DR (Inventory |Journal |Rooms |Groups |Control)/.test(name)) return false;
+  if (!/^DR (Inventory |Journal |Rooms |Groups |Control|Local )/.test(name)) return false;
   var props = PropertiesService.getDocumentProperties();
+  if (name === 'DR Local Inventory' && props.getProperty('dr_local_phase') === 'LOCAL_ACTIVE')
+    drLocked(function () {
+      try { drLocalSnapshot(e.user ? e.user.getEmail() : ''); }
+      catch (error) { drControl('Draft rejected: '+error.message+'. Correct the inventory before issuing keys.'); throw error; }
+    });
   var gen = props.getProperty('dr_generation');
   if (name === 'DR Inventory '+gen && props.getProperty('dr_phase') === 'ACTIVE')
     drLocked(function () {
@@ -217,7 +263,6 @@ function drRecordEdit(e) {
     });
   return true;
 }
-
 
 function drFenceWithoutRender() {
   var props = PropertiesService.getScriptProperties();
@@ -230,6 +275,146 @@ function drFenceWithoutRender() {
     payload:JSON.stringify({capability:props.getProperty('DR_FENCE_CAPABILITY')})
   });
   return res.getResponseCode() === 200 ? JSON.parse(res.getContentText()) : null;
+}
+
+/* ---------- B3: local emergency journal (no Render, no Supabase) ---------- */
+
+function drLocalStart() {
+  var props = PropertiesService.getDocumentProperties();
+  if (props.getProperty('dr_local_phase')) return true;
+  var census = drCachedCensus();
+  if (!census || !census.rooms || !census.rooms.length) {
+    drControl('Backend and database unreachable. No verified census is cached. Use paper and reconcile later.');
+    return false;
+  }
+  var sheet = drTab('DR Local Inventory',drHeaders);
+  drProtect(sheet,true);
+  var initial = (census.base || []).map(function (r) {
+    var row = r.slice(); while (row.length < 8) row.push(''); return row;
+  });
+  var existing = drRows(sheet);
+  if (existing.length && JSON.stringify(existing.map(function(r){return r.slice(0,8);})) !==
+      JSON.stringify(initial.map(function(r){return r.map(String);})))
+    throw Error('Existing local inventory differs from the cached database snapshot');
+  drEnsureRows(sheet,initial.length+1);
+  if (initial.length && !existing.length) sheet.getRange(2,1,initial.length,8).setValues(initial);
+  drTab('DR Local Journal',['Operation ID','Time','Operator','Room key','Previous','New','Operation']);
+  props.setProperty('dr_local_phase','LOCAL_ACTIVE');
+  drControl('LOCAL EMERGENCY. Database unreachable. Enter allocations only in DR Local Inventory. ' +
+    'Cached census from '+census.cached_at+'.');
+  return true;
+}
+
+function drLocalSnapshot(actor) {
+  var props = PropertiesService.getDocumentProperties();
+  var census = drCachedCensus();
+  if (!census) throw Error('No cached census');
+  var sheet = SpreadsheetApp.getActive().getSheetByName('DR Local Inventory');
+  var journal = SpreadsheetApp.getActive().getSheetByName('DR Local Journal');
+  var rows = drRows(sheet);
+  drValidateData(census.rooms, census.groups, rows, census.ready);
+  var old = new Map();
+  drRows(journal).forEach(function (r) { if (r[5]) old.set(r[3],r[5]); else old.delete(r[3]); });
+  var current = new Map();
+  rows.forEach(function (r) {
+    if (!r[0] || !/^\d+$/.test(r[1])) throw Error('Every local row requires a hostel and numeric room');
+    var key = JSON.stringify([r[0],Number(r[1])]);
+    if (current.has(key)) throw Error('Duplicate room '+key);
+    current.set(key,JSON.stringify(r.slice(0,8)));
+  });
+  var events = [];
+  new Set(Array.from(current.keys()).concat(Array.from(old.keys()))).forEach(function (key) {
+    var previous = old.get(key) || '', next = current.get(key) || '';
+    if (previous !== next) events.push([Utilities.getUuid(),new Date(),actor || '',key,previous,next,
+      next ? (previous ? 'edit' : 'add') : 'missing row']);
+  });
+  if (events.length) {
+    drEnsureRows(journal,journal.getLastRow()+events.length);
+    journal.getRange(journal.getLastRow()+1,1,events.length,7).setValues(events);
+  }
+  return rows;
+}
+
+function drLocalSeal() {
+  if (!drAdminConfirm('Seal the local emergency journal and stop manual entries?')) return;
+  drLocked(function () {
+    var props = PropertiesService.getDocumentProperties();
+    if (props.getProperty('dr_local_phase') !== 'LOCAL_ACTIVE') throw Error('No local emergency session');
+    drLocalSnapshot(Session.getActiveUser().getEmail());
+    drProtect(SpreadsheetApp.getActive().getSheetByName('DR Local Inventory'),false);
+    props.setProperty('dr_local_phase','LOCAL_SEALED');
+    drControl('Local journal sealed. It will be imported automatically when the backend is reachable.');
+  });
+}
+
+function drPostLocalSeal() {
+  var props = PropertiesService.getDocumentProperties();
+  var census = drCachedCensus();
+  if (!census) return;
+  var rows = drRows(SpreadsheetApp.getActive().getSheetByName('DR Local Inventory')).map(function (row) {
+    var record = {};
+    drHeaders.forEach(function (h,i) { record[h] = row[i] || ''; });
+    return record;
+  });
+  var journal = drRows(SpreadsheetApp.getActive().getSheetByName('DR Local Journal'));
+  var data = drPost({action:'local_sealed', base:census.base || [], rows:rows, journal:journal},
+    'local-'+census.cached_at);
+  if (data.ok === true) {
+    props.setProperty('dr_local_phase','LOCAL_IMPORTED');
+    drControl('Local journal imported. Applied '+data.applied+' rows. Conflicts: '+
+      (data.conflicts ? data.conflicts.length : 0)+'.');
+  }
+}
+
+/* ---------- B4: durable webhook queue ---------- */
+
+function drQueueWebhook(payload, error) {
+  var sheet = drTab('DR Webhook Queue',['Operation ID','Created','Tab','Payload','Attempts','Last Error','Status']);
+  var op = payload.operation_id || Utilities.getUuid();
+  payload.operation_id = op;
+  sheet.appendRow([op,new Date(),payload.tab || '',JSON.stringify(payload),1,String(error || '').slice(0,300),'PENDING']);
+  return op;
+}
+
+function drFlushWebhooks() {
+  drLocked(function () {
+    var sheet = SpreadsheetApp.getActive().getSheetByName('DR Webhook Queue');
+    if (!sheet) return;
+    var values = sheet.getDataRange().getValues();
+    var props = PropertiesService.getScriptProperties();
+    var url = props.getProperty('WEBHOOK_URL');
+    var secret = props.getProperty('SHEETS_WEBHOOK_SECRET');
+    if (!url || !secret) return;
+    var sent = 0;
+    for (var i = 1; i < values.length && sent < 20; i++) {
+      if (String(values[i][6]) !== 'PENDING') continue;
+      var payload = JSON.parse(values[i][3]);
+      var ts = Math.floor(Date.now()/1000).toString();
+      var nonce = Utilities.getUuid();
+      var raw = JSON.stringify(payload);
+      var sig = Utilities.computeHmacSha256Signature(ts+'.'+nonce+'.'+raw, secret)
+        .map(function (b) { var v = (b < 0 ? b + 256 : b).toString(16); return v.length === 1 ? '0'+v : v; }).join('');
+      var res = UrlFetchApp.fetch(url, {
+        method:'post', contentType:'application/json', payload:raw, muteHttpExceptions:true,
+        headers:{'X-Webhook-Timestamp':ts,'X-Webhook-Nonce':nonce,'X-Webhook-Signature':sig,
+                 'X-Operation-ID':String(values[i][0])}
+      });
+      var code = res.getResponseCode();
+      if (code >= 200 && code < 300) {
+        sheet.getRange(i+1,7).setValue('DONE');
+        sent++;
+      } else {
+        var attempts = Number(values[i][4] || 0) + 1;
+        sheet.getRange(i+1,5).setValue(attempts);
+        sheet.getRange(i+1,6).setValue('HTTP '+code);
+        if (attempts >= 20) {
+          sheet.getRange(i+1,7).setValue('FAILED');
+          drControl('Webhook queue has a permanent failure. Inspect DR Webhook Queue row '+(i+1)+'.');
+        }
+        break; // preserve ordering: stop on the first failure
+      }
+    }
+  });
 }
 
 function propsPhase() {
@@ -253,10 +438,16 @@ function drReference(name,headers,data) {
 
 function drValidate(gen,rows) {
   var book = SpreadsheetApp.getActive();
-  var rooms = new Map(), leaders = new Map(), limits = new Map(), used = new Map(), seen = new Set();
+  var rooms = drRows(book.getSheetByName('DR Rooms '+gen));
+  var groups = drRows(book.getSheetByName('DR Groups '+gen));
   var ready = PropertiesService.getDocumentProperties().getProperty('dr_only_ready') !== 'false';
-  drRows(book.getSheetByName('DR Rooms '+gen)).forEach(function(r) {rooms.set(JSON.stringify([r[0],Number(r[1])]),r);});
-  drRows(book.getSheetByName('DR Groups '+gen)).forEach(function(r) {
+  drValidateData(rooms,groups,rows,ready);
+}
+
+function drValidateData(roomRows,groupRows,rows,ready) {
+  var rooms = new Map(), leaders = new Map(), limits = new Map(), used = new Map(), seen = new Set();
+  roomRows.forEach(function(r) {rooms.set(JSON.stringify([r[0],Number(r[1])]),r);});
+  groupRows.forEach(function(r) {
     var root = r[3] || r[0], counts = limits.get(root) || [0,0];
     leaders.set(r[0],root);
     limits.set(root,[counts[0]+Number(r[1]),counts[1]+Number(r[2])]);
