@@ -1,6 +1,7 @@
 """Durable request coordination. No allocation algorithm or external service calls."""
 import hashlib
 import json
+import time
 import uuid
 from functools import wraps
 
@@ -68,6 +69,7 @@ def coordinated(connect, identity, normalize, hydrate):
     def decorate(fn):
         @wraps(fn)
         def wrapped(*args, **kwargs):
+            recovery_started = time.perf_counter()
             key = request.headers.get("X-Request-ID")
             if request.endpoint == "app_lookup" and not (request.get_json(silent=True) or {}).get("display_intent"):
                 return fn(*args, **kwargs)
@@ -137,6 +139,7 @@ def coordinated(connect, identity, normalize, hydrate):
                                             "revision=allocation_counter_intents.revision+1, published_version=NULL",
                                             (who["counter_id"], key))
                         g.allocation_operation = {"id": key, "generation": generation}
+                        g.recovery_coord_ms = (time.perf_counter() - recovery_started) * 1000
                         response = None
                         try:
                             response = make_response(fn(*args, **kwargs))

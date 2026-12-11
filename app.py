@@ -517,9 +517,12 @@ class _RequestTimer:
 
     def log(self, status):
         total = self.total_ms()
+        recovery_ms = getattr(g, "recovery_coord_ms", None)
         app.logger.info(
-            "TIMING req=%s route=%s status=%s total_ms=%.2f stages=%s",
-            self.req_id, self.route, status, total, json.dumps(self.stages),
+            "TIMING req=%s route=%s status=%s total_ms=%.2f recovery_ms=%s stages=%s",
+            self.req_id, self.route, status, total,
+            "%.2f" % recovery_ms if recovery_ms is not None else "n/a",
+            json.dumps(self.stages),
         )
         return total
 
@@ -1378,7 +1381,6 @@ def scan():
 
             sheets_sync.wake_outbox_worker(get_conn)
 
-            occupant_details(cur, given)
             return jsonify(ok=True, booking=booking, rooms=given,
                            members=member_list(given, pid, booking["males"], booking["females"]),
                            live_counter_id=live_cid, live_version=live_ver)
