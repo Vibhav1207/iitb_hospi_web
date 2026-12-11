@@ -153,7 +153,7 @@
                 <span id="allotAllStatus" class="muted" aria-live="polite"></span>
                 <button class="secondary sm" type="button" onclick="controlAllotAll('pause')">Pause</button>
                 <button class="secondary sm" type="button" onclick="controlAllotAll('resume')">Resume</button>
-                <button class="secondary sm" type="button" onclick="controlAllotAll('cancel')">Cancel</button>
+                <button class="secondary sm" type="button" onclick="controlAllotAll('cancel')">Stop after current</button>
                 {% endif %}
                 <button class="secondary sm" type="button" onclick="loadRegistrations()">Refresh</button>
               </div>
@@ -405,21 +405,266 @@
       });
     }
 
+    const pendingKey = "hospi.pendingAllocations.v2:" + {{ recovery_owner | tojson }};
+    let pendingAllocation = null, recoveryChecking = false;
+    const recoveryResults = new Map(); // Password-bearing results stay in memory only.
+    const normalizePayment = value => (String(value).match(/pay_[A-Za-z0-9_.-]+/i) || [String(value).trim()])[0];
+    function operations() {
+      const list = [];
+      for (let n = 0; n < localStorage.length; n++) {
+        const key = localStorage.key(n);
+        if (key?.startsWith(pendingKey + ":")) {
+          const op = JSON.parse(localStorage.getItem(key));
+          if (op?.id && op.payment_id && Number.isFinite(op.started)) list.push(op);
+        }
+      }
+      return list.sort((a,b) => a.started-b.started);
+    }
+    function saveOperation(op) {
+      localStorage.setItem(pendingKey + ":" + op.id, JSON.stringify({
+        id:op.id, payment_id:op.payment_id, started:op.started, parked:!!op.parked}));
+    }
+    function forgetOperation(id) {
+      localStorage.removeItem(pendingKey + ":" + id);
+      recoveryResults.delete(id);
+    }
+    const recoveryStates = new Map(), recoveryActions = new Set(), statusFlights = new Map(), displayPreparing = new Set();
+    function recoveryPanel() {
+      let box = document.getElementById("allocationRecovery");
+      if (!box) {
+        box = document.createElement("div"); box.id = "allocationRecovery";
+        box.className = "tf-subpanel"; box.setAttribute("aria-live", "polite");
+        document.getElementById("resultCard").insertAdjacentElement("beforebegin", box);
+      }
+      const list = operations();
+      document.querySelectorAll('button[onclick*="submitId"]').forEach(button => {button.disabled = !!pendingAllocation;});
+      box.hidden = !list.length;
+      box.innerHTML = list.map(op => {
+        const status = recoveryStates.get(op.id) || {state:"UNKNOWN",safe_retry:false};
+        const elapsed = Math.floor((Date.now()-op.started)/1000);
+        let label = !navigator.onLine ? "Connection interrupted. Waiting for internet connection." :
+          status.state === "COMMITTED" ? "Allocation completed successfully." :
+          status.state === "UNKNOWN" ? "Allocation status uncertain. Please wait." :
+          elapsed >= 10 ? "Allocation is taking longer than usual. Please wait." : "Allocating rooms...";
+        if (status.state === "FAILED") label = "Request did not commit. Safe retry is available.";
+        if (status.error) label = status.error;
+        return `<div style="padding:12px;border-bottom:1px solid var(--border-subtle)">
+          <b>${esc(op.payment_id)}</b> — ${esc(label)}<br>
+          Status: ${esc(status.state)} · Elapsed: ${elapsed}s ${op.parked ? "· Parked" : ""}
+          <div class="row" style="margin-top:8px;flex-wrap:wrap">
+          <button type="button" class="secondary sm" data-recovery="check" data-id="${esc(op.id)}">Check Status</button>
+          ${elapsed >= 60 || op.parked || status.state === "FAILED" ? `
+          <button type="button" class="secondary sm" data-recovery="retry" data-id="${esc(op.id)}" ${status.safe_retry && !status.legacy ? "" : "disabled"}>Retry Safely</button>
+          <button type="button" class="secondary sm" data-recovery="wait" data-id="${esc(op.id)}">Continue Waiting</button>
+          <button type="button" class="secondary sm" data-recovery="escalate" data-id="${esc(op.id)}">Escalate to Organizer</button>` : ""}
+          ${!op.parked && status.state !== "COMMITTED" ? `<button type="button" class="secondary sm" data-recovery="park" data-id="${esc(op.id)}">Park and Continue</button>` : ""}
+          ${recoveryResults.has(op.id) ? `<button type="button" class="secondary sm" data-recovery="view" data-id="${esc(op.id)}">View Result</button>` : ""}
+          </div></div>`;
+      }).join("");
+      box.onclick = async event => {
+        const button = event.target.closest("button[data-recovery]");
+        if (!button) return;
+        const op = operations().find(item => item.id === button.dataset.id);
+        if (!op) return;
+        if (recoveryActions.has(op.id)) return;
+        recoveryActions.add(op.id);
+        button.disabled = true;
+        try {
+        const action = button.dataset.recovery;
+        if (action === "check" || action === "wait") await checkOperation(op);
+        if (action === "retry") {
+          await checkOperation(op);
+          const status = recoveryStates.get(op.id);
+          if (status?.safe_retry && !status.legacy) await transmitOperation(op);
+        }
+        if (action === "park") {
+          op.parked = true; saveOperation(op);
+          // Locally park even if disconnected. The tombstone is retried on the
+          // next recovery tick before unrelated submissions are enabled.
+          try { await parkOperation(op); } catch (_) {}
+          pendingAllocation = null; busy = false;
+          document.getElementById("pid").value = "";
+          try { if (scanner) scanner.resume(); } catch (_) {}
+        }
+        if (action === "view") {
+          if (pendingAllocation && pendingAllocation.id !== op.id) {
+            alert("Park the active allocation before viewing this result."); return;
+          }
+          if (pendingAllocation?.id === op.id) return; // Foreground waiter owns rendering.
+          const result = recoveryResults.get(op.id);
+          if (result) {forgetOperation(op.id); pendingAllocation = null;
+            show(op.payment_id, {...result, live_version:null, live_counter_id:null}); busy = true;}
+        }
+        if (action === "escalate") alert("Contact the Hospitality organizer. Request: " + op.id +
+          "\nPayment ID: " + op.payment_id + "\nStatus: " + (recoveryStates.get(op.id)?.state || "UNKNOWN") +
+          "\nDo not allot this booking under another request ID.");
+        } catch (error) {
+          alert("Recovery action needs attention: " + error.message);
+        } finally {recoveryActions.delete(op.id); recoveryPanel();}
+      };
+    }
+    async function parkOperation(op) {
+      const response = await fetch("/api/allocation-requests/"+encodeURIComponent(op.id)+"/park", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({payment_id:op.payment_id}), signal:AbortSignal.timeout(15000)});
+      if (!response.ok) throw new Error("Could not confirm parking with server");
+    }
+    async function checkOperation(op) {
+      if (displayPreparing.has(op.id)) return;
+      if (statusFlights.has(op.id)) return statusFlights.get(op.id);
+      const flight = checkOperationImpl(op).finally(() => statusFlights.delete(op.id));
+      statusFlights.set(op.id, flight);
+      return flight;
+    }
+    async function checkOperationImpl(op) {
+      try {
+        if (op.parked) await parkOperation(op);
+        const response = await fetch("/api/allocation-requests/"+encodeURIComponent(op.id)+"?payment_id="+encodeURIComponent(op.payment_id),
+          {signal:AbortSignal.timeout(15000), cache:"no-store"});
+        if (!response.ok) throw new Error(response.status === 403 ? "Sign in as the operator who started this request." :
+          response.status === 401 ? "Session expired. Sign in again to recover this operation." :
+          "Server temporarily unavailable. Reconnecting...");
+        const status = await response.json();
+        recoveryStates.set(op.id, status);
+        if (status.state === "COMMITTED" && status.result) recoveryResults.set(op.id, status.result);
+      } catch (error) {
+        recoveryStates.set(op.id, {state:"UNKNOWN",safe_retry:false,error:error.message});
+      }
+      recoveryPanel();
+    }
+    async function registerDisplayIntent(op) {
+      const current = await fetch("/api/live/intent", {cache:"no-store", signal:AbortSignal.timeout(15000)});
+      if (!current.ok) throw new Error("Counter display intent could not be read");
+      const baseline = await current.json();
+      const stored = operations().find(item => item.id === op.id);
+      if (!stored || stored.parked || pendingAllocation?.id !== op.id) throw new Error("Operation was parked");
+      const response = await fetch("/api/live/intent", {method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({request_id:op.id,expected_revision:baseline.revision}), signal:AbortSignal.timeout(15000)});
+      if (!response.ok) throw new Error("A newer counter action superseded this display intent");
+    }
+    async function transmitOperation(op, firstSubmission = false) {
+      if (firstSubmission) displayPreparing.add(op.id);
+      recoveryStates.set(op.id, {state:"PROCESSING",safe_retry:false});
+      recoveryPanel();
+      try {
+        // Only a new intentional scan may acquire focus. Safe retries and
+        // recovery checks never register a replacement display intent.
+        if (firstSubmission && LOGGED_IN_COUNTER_ID) await registerDisplayIntent(op);
+        displayPreparing.delete(op.id);
+        const stored = operations().find(item => item.id === op.id);
+        if (firstSubmission && (!stored || stored.parked || pendingAllocation?.id !== op.id)) return;
+        // Transport timeout is not a rollback signal. The server UUID fence
+        // handles a deliberately selected safe retry with the same payload.
+        const response = await fetch("/api/scan", {method:"POST",
+          headers:{"Content-Type":"application/json", "X-Request-ID":op.id},
+          body:JSON.stringify({payment_id:op.payment_id,
+            ...(LOGGED_IN_COUNTER_ID ? {display_intent:op.id} : {})}), signal:AbortSignal.timeout(45000)});
+        const result = await response.json();
+        if (result.state === "PROCESSING") return;
+        // Only a direct successful response may finish the foreground UI.
+        if (response.ok && (result.ok || result.already || result.locked)) {
+          recoveryResults.set(op.id, result);
+          recoveryStates.set(op.id, {state:result.ok ? "COMMITTED" : "FAILED",safe_retry:false});
+        } else {
+          await checkOperation(op);
+          const status = recoveryStates.get(op.id);
+          if (status) status.error = result.error || "Allocation status uncertain. Please wait.";
+        }
+      } catch (_) {
+        displayPreparing.delete(op.id);
+        if (recoveryStates.get(op.id)?.state !== "COMMITTED") {
+          recoveryStates.set(op.id, {state:"UNKNOWN",safe_retry:false,
+            error:"Connection interrupted. Waiting for internet connection."});
+        }
+      }
+      recoveryPanel();
+    }
+    async function resilientAllocation(id) {
+      const pid = normalizePayment(id);
+      const legacy = JSON.parse(localStorage.getItem("hospi.pendingAllocation.v1") || "null");
+      if (legacy && normalizePayment(legacy.payment_id) === pid) {
+        throw new Error("This booking has a pre-upgrade pending request (" + legacy.id +
+          "). Ask the organizer to reconcile it before creating another allocation.");
+      }
+      // Confirm parked tombstones before sending an unrelated allocation. This
+      // also handles an original POST that was delayed before reaching backend.
+      for (const parked of operations().filter(op => op.parked)) await parkOperation(parked);
+      const prepare = () => {
+        const existing = operations().find(op => op.payment_id === pid);
+        if (existing) return {existing};
+        const op = {id:crypto.randomUUID(),payment_id:pid,started:Date.now(),parked:false};
+        saveOperation(op); return {op};
+      };
+      const prepared = navigator.locks ? await navigator.locks.request(pendingKey, prepare) : prepare();
+      const existing = prepared.existing;
+      if (existing) {
+        await checkOperation(existing);
+        alert("This booking has a preserved request. Use its recovery controls.");
+        return null;
+      }
+      const op = prepared.op;
+      // A storage failure prevents transmission rather than losing the UUID.
+      pendingAllocation = op;
+      transmitOperation(op, true);
+      while (pendingAllocation?.id === op.id) {
+        if (recoveryResults.has(op.id)) {
+          const result = recoveryResults.get(op.id);
+          forgetOperation(op.id); pendingAllocation = null; recoveryPanel();
+          return result;
+        }
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+      return null;
+    }
+    let recoveryDelay = 2000, recoveryCursor = 0;
+    async function recoveryTick() {
+      if (!recoveryChecking && navigator.onLine) {
+        recoveryChecking = true;
+        try {
+          // One sequential scheduler across all operations; no per-job poll storms.
+          const queue = operations().filter(op => !recoveryResults.has(op.id));
+          if (queue.length) {
+            const op = queue[recoveryCursor++ % queue.length];
+            await checkOperation(op);
+          }
+        } finally {recoveryChecking = false;}
+      }
+      recoveryDelay = Math.min(30000, recoveryDelay*1.5);
+      setTimeout(recoveryTick, recoveryDelay + Math.random()*1000);
+    }
+    window.addEventListener("online", () => {
+      recoveryDelay = 2000;
+      for (const op of operations()) {
+        if (!recoveryResults.has(op.id)) recoveryStates.set(op.id, {
+          state:"UNKNOWN",safe_retry:false,error:"Connection restored. Verifying allocation..."});
+      }
+      recoveryPanel();
+    });
+    window.addEventListener("storage", event => {if (event.key?.startsWith(pendingKey + ":")) recoveryPanel();});
+    window.addEventListener("DOMContentLoaded", () => {
+      try {
+        // Treat restored operations as parked: never display old results over a
+        // participant currently being handled, or replay their POST on startup.
+        for (const op of operations()) {op.parked = true; saveOperation(op);}
+        recoveryPanel(); recoveryTick();
+        const legacy = JSON.parse(localStorage.getItem("hospi.pendingAllocation.v1") || "null");
+        if (legacy) alert("A pre-upgrade pending operation is preserved. Contact the organizer with request " +
+          legacy.id + " before reallocating that booking. Other participants can still be handled.");
+        setInterval(recoveryPanel, 1000);
+      } catch (_) {busy = true; alert("Browser recovery storage is unavailable. Contact the organizer before allotting.");}
+    });
+
     async function submitId(id) {
       id = (id || "").trim();
       if (!id || busy) return;
       busy = true;
       try { if (scanner && scanner.isScanning) await scanner.pause(true); } catch (e) { }
       let data;
-      try {
-        data = await fetchJson("/api/scan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ payment_id: id })
-        });
-      } catch (e) {
-        data = { ok: false, error: "Cannot reach server: " + e };
-      }
+      try { data = await resilientAllocation(id); }
+      catch (e) { busy = false; alert("Allocation was not submitted: " + e.message);
+        try { if (scanner) scanner.resume(); } catch (_) {} return; }
+      if (!data) {if (!pendingAllocation) busy = false; return;}
       show(id, data);
       loadStats();
     }
@@ -487,7 +732,8 @@
     const LOGGED_IN_COUNTER_ID = {{ session.get('counter_id') if session.get('counter_id') in (1, 2, 3) else 'null' }};
 
     async function next() {
-      if (LOGGED_IN_COUNTER_ID) {
+      if (pendingAllocation) return;
+      if (LOGGED_IN_COUNTER_ID && lastLiveVersion !== null) {
         try {
           const res = await fetch("/api/live/clear", {
             method: "POST",
@@ -1305,15 +1551,17 @@
     }
 
     async function runAllotAll() {
-      const mode = window.prompt("Enter allocation mode: standard or simple", "standard");
-      if (!mode || !["standard", "simple"].includes(mode.toLowerCase())) return;
       const password = window.prompt("Enter administrator password to confirm Allot All:");
       if (!password) return;
-      if (!window.confirm("Start Allot All? Existing allocations will be preserved.")) return;
       const btn = document.getElementById("allotAllBtn");
       if (btn) btn.disabled = true;
       try {
-        const res = await fetch("/api/admin/bulk-allot", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode:mode.toLowerCase(), notifications:"deferred", password})});
+        const previewRes = await fetch("/api/admin/bulk-allot/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({password})});
+        const preview = await previewRes.json();
+        if (!previewRes.ok || !preview.ok) throw new Error(preview.error || "Could not preview Manual worksheet");
+        const summary = `Manual rows: ${preview.manual_rows}\nAlready allotted: ${preview.already_allotted}\nEligible bookings: ${preview.eligible_bookings}\nRequired male beds: ${preview.required_males}\nRequired female beds: ${preview.required_females}\nInvalid rows skipped: ${preview.invalid_rows}`;
+        if (!window.confirm(`Start Allot All from the Manual worksheet?\n\n${summary}\n\nExisting allocations will be preserved.`)) return;
+        const res = await fetch("/api/admin/bulk-allot", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode:"standard", notifications:"deferred", password})});
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.error || "Allot All failed");
         alert("Allot All started. Job groups: " + data.total_groups);

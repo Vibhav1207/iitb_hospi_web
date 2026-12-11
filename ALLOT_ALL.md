@@ -1,9 +1,10 @@
 # Allot All
 
-Allot All is disabled unless `BULK_ALLOT_ENABLED=true`. It runs inside the
-existing Render web process and uses one daemon thread with one transaction per
-group. Existing allocations are checked before every write; the normal
-advisory allocation lock is retained.
+Allot All is disabled unless `BULK_ALLOT_ENABLED=true`. It reads the existing
+`Manual` worksheet in worksheet order, resolves each Payment ID against the
+authoritative database, skips already allotted groups, and uses one daemon
+worker with one transaction per group. Existing allocations are checked again
+before every write; the normal advisory allocation lock is retained.
 
 Apply `migrate_bulk_allot.sql` manually in Supabase SQL Editor only after
 review. The migration is additive and idempotent. No application startup DDL is
@@ -18,10 +19,12 @@ ALLOCATION_EMAIL_WORKER=disabled
 WHATSAPP_ENABLED=false
 ```
 
-The administrator opens Registrations, clicks **Allot All**, selects
-`standard` or `simple`, and confirms the administrator password. Notifications
-are deferred by default. After reviewing the completed job, use the release
-control endpoint to enqueue WhatsApp notices.
+The administrator opens Registrations, clicks **Allot All**, reviews the Manual
+worksheet preview (total rows, already allotted, eligible bookings, and male /
+female bed requirements), and confirms the administrator password. The
+canonical `plan_gender` allocation engine is always used. Notifications are
+deferred by default. After reviewing the completed job, use the release control
+endpoint to enqueue WhatsApp notices.
 
 Read-only schema checks:
 
@@ -43,7 +46,9 @@ FROM pg_indexes
 WHERE schemaname='public' AND indexname LIKE 'bulk_allot%';
 ```
 
-If the process restarts, a queued or running job remains durable. Start the
-application with `BULK_ALLOT_ENABLED=true` to resume processing. A paused job
-must be resumed by an administrator. Cancellation preserves already committed
-allocations and leaves remaining items pending.
+If the process restarts, a queued or running job remains durable. A status read
+restarts the worker for an unfinished job when `BULK_ALLOT_ENABLED=true`. A
+paused job must be resumed by an administrator. Systemic errors pause the job
+with the current item pending; definitive capacity and invalid-booking failures
+are recorded per item and processing continues. Stop/cancellation preserves
+already committed allocations and leaves remaining items pending.

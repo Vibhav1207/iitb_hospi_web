@@ -71,9 +71,12 @@ def _worker_loop(get_conn, allocate_one):
                       allocated_participants=allocated_participants+%s,
                       capacity_groups=capacity_groups+CASE WHEN %s='capacity' THEN 1 ELSE 0 END,
                       invalid_groups=invalid_groups+CASE WHEN %s='invalid' THEN 1 ELSE 0 END,
-                      updated_at=NOW()
+                      updated_at=NOW(),
+                      status=CASE WHEN %s='pending' THEN 'paused' ELSE status END,
+                      last_error=CASE WHEN %s='pending' THEN %s ELSE last_error END
                     WHERE id=%s
-                """, (status, status, int(result.get("participants", 0)), status, status, job_id))
+                """, (status, status, int(result.get("participants", 0)), status, status,
+                      status, status, result.get("error"), job_id))
             # No fixed sleep: each item already uses bounded transactions and
             # the worker must drain a large backlog without starving progress.
     finally:

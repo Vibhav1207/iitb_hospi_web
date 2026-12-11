@@ -24,12 +24,13 @@ try:
     from psycopg_pool import ConnectionPool
 except ImportError:
     ConnectionPool = None
-from flask import Flask, Response, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, Response, g, jsonify, make_response, redirect, render_template, request, session, url_for
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash
 
 from allocator import plan_gender
+import allocation_recovery
 import allocation_emails
 import allocation_whatsapp
 import bulk_allot
@@ -77,6 +78,42 @@ OPERATOR_TOKEN_MAX_AGE = 7 * 24 * 60 * 60
 _rl_lock = threading.Lock()
 _rl_buckets = {}  # (bucket, ip) -> [timestamps]
 _revoked_tokens = set()
+_revoked_display_tokens = set()
+DISPLAY_TOKEN_MAX_AGE = OPERATOR_TOKEN_MAX_AGE
+
+
+def _normalized_origin(value):
+    """Accept an HTTP(S) origin, never a URL with a path or credentials."""
+    try:
+        if not value or any(c.isspace() for c in value):
+            return None
+        parsed = urlsplit(value)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path or parsed.query or parsed.fragment):
+            return None
+        port = parsed.port
+        host = parsed.hostname.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        if port is not None and port != {"http": 80, "https": 443}[parsed.scheme]:
+            host += f":{port}"
+        return f"{parsed.scheme}://{host}"
+    except ValueError:
+        return None
+
+
+def _trusted_browser_origin(origin):
+    normalized = _normalized_origin(origin)
+    if normalized is None:
+        return False
+    if normalized == _normalized_origin(request.host_url.rstrip("/")):
+        return True
+    configured = {
+        _normalized_origin(value.strip().rstrip("/"))
+        for value in os.environ.get("FRONTEND_ORIGINS", "").split(",")
+    }
+    return normalized in configured
 
 
 def _client_ip():
@@ -207,6 +244,54 @@ def revoke_operator_token(token):
         pass
 
 
+def _display_token_serializer():
+    # Separate salt and verifier: display tokens can never be operator tokens.
+    return URLSafeTimedSerializer(app.secret_key, salt="hospi-live-display-v1")
+
+
+def issue_display_token(counter_id):
+    return _display_token_serializer().dumps({
+        "role": "display", "counter_id": counter_id,
+        "username": f"display{counter_id}", "jti": secrets.token_hex(8),
+    })
+
+
+def verify_display_token(token):
+    try:
+        data = _display_token_serializer().loads(token, max_age=DISPLAY_TOKEN_MAX_AGE)
+        if not isinstance(data, dict) or data.get("role") != "display":
+            return None
+        cid, jti = data.get("counter_id"), data.get("jti")
+        if type(cid) is not int or cid not in VALID_COUNTERS or not isinstance(jti, str) or not jti:
+            return None
+        with _rl_lock:
+            if jti in _revoked_display_tokens:
+                return None
+        return {"role": "display", "counter_id": cid, "username": f"display{cid}"}
+    except (BadSignature, SignatureExpired):
+        return None
+
+
+def get_display_identity():
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return verify_display_token(auth[7:].strip())
+    cid = session.get("live_display_counter")
+    if type(cid) is int and cid in VALID_COUNTERS:
+        return {"role": "display", "counter_id": cid, "username": f"display{cid}"}
+    return None
+
+
+def revoke_display_token(token):
+    try:
+        data = _display_token_serializer().loads(token, max_age=DISPLAY_TOKEN_MAX_AGE)
+        if isinstance(data, dict) and isinstance(data.get("jti"), str):
+            with _rl_lock:
+                _revoked_display_tokens.add(data["jti"])
+    except (BadSignature, SignatureExpired):
+        pass
+
+
 def get_auth_identity():
     """Return server-verified {'role', 'counter_id', 'username'} or None."""
     auth = request.headers.get("Authorization", "")
@@ -231,6 +316,16 @@ def _live_display_auth_status(counter_id):
     """Return (allowed, http_status_if_denied) for /live/<counter_id> and /api/live/<counter_id>/state."""
     if counter_id not in VALID_COUNTERS:
         return False, 404
+    # An explicit Bearer credential takes precedence over any browser cookie.
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        display = verify_display_token(auth[7:].strip())
+        if display is not None:
+            return display["counter_id"] == counter_id, 403
+        ident = get_auth_identity()
+        if ident is None:
+            return False, 401
+        return ident["role"] == "admin" or ident["counter_id"] == counter_id, 403
     # Dedicated read-only live display session (counter-specific)
     disp_cid = session.get("live_display_counter")
     if disp_cid is not None:
@@ -252,7 +347,9 @@ def protect_desk_routes():
     if request.method == "OPTIONS":
         return None
     path = request.path
-    if path == "/" or path.startswith(PUBLIC_PREFIXES) or re.match(r"^/api/live/[123]/state$", path):
+    if (path == "/" or path.startswith(PUBLIC_PREFIXES)
+            or re.match(r"^/api/live/[123]/state$", path)
+            or re.match(r"^/api/live/\d+/(login|me|logout)$", path)):
         return None
     ident = get_auth_identity()
     if ident is None:
@@ -815,7 +912,7 @@ def public_home():
 
 @app.route("/desk")
 def index():
-    return render_template("index.html", is_admin=get_auth_identity()["role"] == "admin", dr_enabled=dr.enabled())
+    return render_template("index.html", is_admin=get_auth_identity()["role"] == "admin", dr_enabled=dr.enabled(), recovery_owner=allocation_recovery.owner(get_auth_identity()))
 
 
 def _build_live_display_payload(booking, given):
@@ -851,6 +948,15 @@ def _publish_counter_display(cur, counter_id, payment_id, booking, given):
     """Atomically publish committed allotment details to counter_displays inside caller's tx."""
     if counter_id not in VALID_COUNTERS:
         return None
+    op = getattr(g, "allocation_operation", None)
+    cur.execute("INSERT INTO public.allocation_counter_intents(counter_id,request_id) VALUES (%s,NULL) "
+                "ON CONFLICT DO NOTHING", (counter_id,))
+    cur.execute("SELECT request_id FROM public.allocation_counter_intents WHERE counter_id=%s FOR UPDATE", (counter_id,))
+    latest = cur.fetchone()[0]
+    if op and latest != op["id"]:
+        return None  # A parked/retried/older request must not replace newer display data.
+    if not op:
+        cur.execute("UPDATE public.allocation_counter_intents SET request_id=NULL, revision=revision+1, published_version=NULL WHERE counter_id=%s", (counter_id,))
     payload = _build_live_display_payload(booking, given)
     cur.execute(
         "UPDATE public.counter_displays "
@@ -860,7 +966,109 @@ def _publish_counter_display(cur, counter_id, payment_id, booking, given):
         (payment_id, json.dumps(payload), int(counter_id)),
     )
     row = cur.fetchone()
-    return int(row[0]) if row else None
+    version = int(row[0]) if row else None
+    cur.execute("UPDATE public.allocation_counter_intents SET revision=revision+1, published_version=%s WHERE counter_id=%s",
+                (version, counter_id))
+    return version
+
+
+def _operator_display_identity():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    return ident if ident and ident.get("role") == "operator" and ident.get("counter_id") in VALID_COUNTERS else None
+
+
+def _intentional_lookup():
+    body = request.get_json(silent=True) or {}
+    token = body.get("display_intent")
+    op = getattr(g, "allocation_operation", None)
+    return bool(_operator_display_identity() and op and token == op["id"])
+
+
+def _existing_display_details(cur, booking):
+    # Exactly the same room and gender helpers as fresh allotments. Resolve a
+    # scanned merged member to its authoritative group leader before display.
+    pid = booking["merged_into"]["payment_id"] if booking["locked"] else booking["payment_id"]
+    leader = find_booking(cur, pid) if pid != booking["payment_id"] else booking
+    given = rooms_of(cur, pid) if leader else []
+    if not given:
+        return None
+    occupant_details(cur, given)
+    counter = _operator_display_identity()["counter_id"]
+    version = _publish_counter_display(cur, counter, pid, leader, given)
+    result = dict(ok=True, already=True, allotted=True, booking=leader, rooms=given,
+                  members=member_list(given, pid, leader["males"], leader["females"]),
+                  live_counter_id=counter, live_version=version)
+    if request.endpoint == "app_lookup":
+        result["lookup_payment_id"] = booking["payment_id"]
+    allocation_recovery.commit_result(cur, result, pid)
+    return result
+
+
+def _scan_existing_display(pid):
+    if not _intentional_lookup():
+        return None
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout='500ms'")
+            # Short database-only snapshot, serialized with transfers/resets.
+            # Do not authorize or change disaster-recovery allocation authority.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+            allocation_recovery.fence(cur)
+            booking = find_booking(cur, pid)
+            result = _existing_display_details(cur, booking) if booking else None
+            if not result:
+                conn.rollback()
+                return None
+            conn.commit()
+            return _no_store_response(jsonify(result))
+    except psycopg.errors.LockNotAvailable:
+        return jsonify(ok=False, retryable=True, error="Allocation data is busy. Check request status before retrying."), 503
+    finally:
+        conn.close()
+
+
+@app.route("/api/live/intent", methods=["GET", "POST"])
+def live_display_intent():
+    ident = _operator_display_identity()
+    if not ident:
+        return jsonify(ok=False, error="An authenticated counter operator is required."), 403
+    counter = ident["counter_id"]
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout='500ms'")
+            key = None
+            if request.method == "POST":
+                import uuid
+                body = request.get_json(silent=True) or {}
+                try:
+                    key = str(uuid.UUID(str(body.get("request_id", ""))))
+                    revision = body["expected_revision"]
+                    if type(revision) is not int or revision < 0:
+                        raise ValueError()
+                except (ValueError, KeyError, TypeError):
+                    return jsonify(ok=False, error="Provide a UUID and integer expected_revision."), 400
+                cur.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,7319))", (key,))
+                if not cur.fetchone()[0]:
+                    return jsonify(ok=False, error="Request already processing; reconcile it instead."), 409
+                cur.execute("SELECT 1 FROM public.allocation_requests WHERE request_id=%s", (key,))
+                if cur.fetchone():
+                    return jsonify(ok=False, error="An existing request cannot reclaim display focus."), 409
+            cur.execute("INSERT INTO public.allocation_counter_intents(counter_id,request_id) VALUES (%s,NULL) "
+                        "ON CONFLICT DO NOTHING", (counter,))
+            cur.execute("SELECT revision FROM public.allocation_counter_intents WHERE counter_id=%s FOR UPDATE", (counter,))
+            current = cur.fetchone()[0]
+            if key:
+                if current != revision:
+                    return jsonify(ok=False, error="A newer counter action superseded this scan."), 409
+                cur.execute("UPDATE public.allocation_counter_intents SET request_id=%s, revision=revision+1, "
+                            "published_version=NULL WHERE counter_id=%s RETURNING revision", (key, counter))
+                current = cur.fetchone()[0]
+        conn.commit()
+        return _no_store_response(jsonify(ok=True, counter_id=counter, revision=current))
+    finally:
+        conn.close()
 
 
 def _sync_counter_display_on_room_change(cur, pid, booking, given):
@@ -1060,11 +1268,18 @@ def public_my_room():
 
 
 @app.post("/api/scan")
+@allocation_recovery.coordinated(
+    lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
+    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
 def scan():
     timer = _RequestTimer("scan")
     pid = normalize_pid((request.get_json(silent=True) or {}).get("payment_id", ""))
     if not pid:
         return jsonify(ok=False, error="No Payment ID in QR."), 400
+
+    existing_display = _scan_existing_display(pid)
+    if existing_display is not None:
+        return existing_display
 
     # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 8s.
     val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0)
@@ -1105,6 +1320,10 @@ def scan():
             # Already allotted? -> error + room details + who is in them
             existing = rooms_of(cur, pid)
             if existing:
+                if _intentional_lookup():
+                    result = _existing_display_details(cur, booking)
+                    conn.commit()
+                    return _no_store_response(jsonify(result))
                 occupant_details(cur, existing)
                 conn.rollback()
                 return jsonify(ok=False, already=True,
@@ -1147,6 +1366,8 @@ def scan():
             if sheets_sync.is_configured():
                 sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
             timer.mark("db_write")
+            occupant_details(cur, given)
+            _save_scan_receipt(cur, booking, given, live_cid, live_ver)
             conn.commit()
             timer.mark("commit")
             timer.log(200)
@@ -1259,10 +1480,13 @@ def add_app_cors(resp):
         resp.headers["X-Request-ID"] = g.dr_request_id
     """Allow mobile app / WebView builds to call /api/* endpoints and attach timing headers."""
     if request.path.startswith("/api/"):
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Request-ID, If-None-Match"
-        resp.headers["Access-Control-Expose-Headers"] = "X-Request-ID, X-Response-Time-Ms, ETag"
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.vary.add("Origin")
+        origin = request.headers.get("Origin")
+        if origin and _trusted_browser_origin(origin):
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Request-ID, If-None-Match"
+            resp.headers["Access-Control-Expose-Headers"] = "X-Request-ID, X-Response-Time-Ms, ETag, Content-Disposition"
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     timer = getattr(g, "req_timer", None)
     if timer is not None:
         resp.headers["X-Request-ID"] = timer.req_id
@@ -1302,6 +1526,13 @@ def app_me():
     if ident is None:
         return jsonify(ok=False, error="Unauthorized"), 401
     return jsonify(ok=True, **ident)
+
+
+@app.get("/api/frontend/bootstrap")
+def frontend_bootstrap():
+    """Replace identity and feature values injected into the current Jinja desk."""
+    ident = g.auth_identity
+    return _no_store_response(jsonify(ok=True, **ident, features={"disaster_recovery": dr.enabled()}))
 
 
 @app.route("/api/app/desk-logout", methods=["POST", "OPTIONS"])
@@ -1502,6 +1733,9 @@ def _resolve_booking_by_input(cur, item):
 
 
 @app.route("/api/app/lookup", methods=["POST", "OPTIONS"])
+@allocation_recovery.coordinated(
+    lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
+    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
 def app_lookup():
     if request.method == "OPTIONS":
         return ("", 204)
@@ -1513,6 +1747,12 @@ def app_lookup():
         conn = get_conn()
         cur = conn.cursor()
         timer.mark("db_conn")
+        if body.get("display_intent") and not _intentional_lookup():
+            return jsonify(ok=False, error="A registered operator intent and matching X-Request-ID are required."), 400
+        if _intentional_lookup():
+            cur.execute("SET LOCAL lock_timeout='500ms'")
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
+            allocation_recovery.fence(cur)
         booking, ident = _resolve_booking_by_input(cur, body)
         timer.mark("lookup")
         if not ident:
@@ -1522,6 +1762,17 @@ def app_lookup():
             timer.log(404)
             return jsonify(ok=False, error=f"No registration found for '{ident}'."), 404
         resp = _app_booking_payload(cur, booking)
+        if _intentional_lookup():
+            result = _existing_display_details(cur, booking)
+            if result:
+                # Preserve the Android booking field, including scanned merged
+                # members; add the leader as an optional display-specific field.
+                data = resp.get_json()
+                data.update(live_counter_id=result["live_counter_id"], live_version=result["live_version"],
+                            display_booking=result["booking"])
+                resp = jsonify(data)
+                conn.commit()
+        resp.headers["Cache-Control"] = "no-store"
         timer.mark("payload")
         timer.log(200)
         return resp
@@ -1537,6 +1788,9 @@ def app_lookup():
 
 
 @app.route("/api/app/allot", methods=["POST", "OPTIONS"])
+@allocation_recovery.coordinated(
+    lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
+    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
 def app_allot():
     """Allot rooms for a leader (by QR/Payment ID or email) + optional extra groups to merge."""
     if request.method == "OPTIONS":
@@ -1687,6 +1941,7 @@ def app_allot():
                 outbox_jobs.append(("allotted_rooms", None))
                 sheets_sync.enqueue_outbox_batch(cur, outbox_jobs)
             timer.mark("db_write")
+            _save_scan_receipt(cur, booking, given, live_cid, live_ver)
             conn.commit()
             timer.mark("commit")
 
@@ -1721,8 +1976,14 @@ def app_allot():
 
 
 def _request_receipt(cur, payment_id):
+    allocation_recovery.fence(cur)
     key = request.headers.get("X-Request-ID") or getattr(g, "dr_request_id", None)
-    if not dr.enabled() or not key:
+    if getattr(g, "allocation_operation", None):
+        # Honor committed pre-upgrade tombstones, even if rooms were reset later.
+        cur.execute("SELECT 1 FROM public.dr_requests WHERE endpoint=%s AND request_id=%s", (request.endpoint, key))
+        if not cur.fetchone():
+            return None
+    if not key:
         return None
     if len(key) > 200:
         return jsonify(ok=False,error="Request ID too long."),400
@@ -1732,13 +1993,97 @@ def _request_receipt(cur, payment_id):
                 (request.endpoint,key,fingerprint,payment_id))
     if cur.fetchone():
         return None
-    cur.execute("SELECT payment_id,fingerprint FROM public.dr_requests WHERE endpoint=%s AND request_id=%s",
+    cur.execute("SELECT payment_id,fingerprint,response FROM public.dr_requests WHERE endpoint=%s AND request_id=%s",
                 (request.endpoint,key))
-    pid, previous = cur.fetchone()
+    pid, previous, response = cur.fetchone()
     if fingerprint != previous:
         return jsonify(ok=False,error="Request ID was used for another allotment."),409
+    if response:
+        return jsonify(response)
     return jsonify(ok=False,already=True,committed=True,payment_id=pid,rooms=rooms_of(cur,pid),
-                   request_id=key,error="This request previously committed. Showing current rooms."),409
+                   request_id=key,error="Previously committed; current rooms shown."),409
+
+
+def _save_scan_receipt(cur, booking, given, live_cid, live_ver):
+    key = request.headers.get("X-Request-ID")
+    if key:
+        response = dict(ok=True, booking=booking, rooms=given,
+                        members=member_list(given, booking["payment_id"], booking["males"], booking["females"]),
+                        live_counter_id=live_cid, live_version=live_ver)
+        if getattr(g, "allocation_operation", None):
+            allocation_recovery.commit_result(cur, response, booking["payment_id"])
+        else:
+            cur.execute("UPDATE public.dr_requests SET response=%s::jsonb WHERE endpoint=%s AND request_id=%s",
+                        (json.dumps(allocation_recovery.without_secrets(response), default=str), request.endpoint, key))
+
+
+def _hydrate_allocation_receipt(cur, data):
+    if not data:
+        return None
+    result = dict(data)
+    pid = result.get("booking", {}).get("payment_id")
+    booking = find_booking(cur, pid) if pid else None
+    current = rooms_of(cur, pid) if booking else []
+    signature = lambda rooms: sorted((str(r.get("hostel")), str(r.get("room")), int(r.get("mine", 0))) for r in rooms)
+    if signature(current) != signature(result.get("rooms", [])):
+        return dict(ok=False, committed=True, allocation_changed=True,
+                    error="Allocation committed, but rooms changed since then. Ask the organizer to review current assignments.",
+                    booking=booking, rooms=current)
+    occupant_details(cur, current)
+    result.update(booking=booking, rooms=current,
+                  members=member_list(current, pid, booking["males"], booking["females"]) if booking else [],
+                  recovered=True, live_version=None, live_counter_id=None)
+    if result.get("lookup_payment_id"):
+        scanned = find_booking(cur, result["lookup_payment_id"])
+        if scanned:
+            result.update(booking=scanned, display_booking=booking, allotted=bool(current))
+    return result
+
+
+@app.get("/api/allocation-requests/<request_id>")
+def allocation_request_status(request_id):
+    response = allocation_recovery.status(
+        lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5),
+        g.auth_identity, request_id, _hydrate_allocation_receipt)
+    return _no_store_response(make_response(response))
+
+
+@app.post("/api/allocation-requests/<request_id>/park")
+def park_allocation_request(request_id):
+    # Updating the counter intent prevents a delayed older request publishing
+    # after the operator has moved to another participant. No allocation writes.
+    body = request.get_json(silent=True) or {}
+    try:
+        import uuid
+        request_id = str(uuid.UUID(request_id))
+        fingerprint, payload = allocation_recovery.canonical("scan", body, normalize_pid)
+    except (ValueError, TypeError, AttributeError):
+        return jsonify(error="Invalid request metadata"), 400
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout='500ms'")
+            cur.execute("SELECT owner,fingerprint FROM public.allocation_requests WHERE request_id=%s", (request_id,))
+            row = cur.fetchone()
+            if not row:
+                cur.execute("INSERT INTO public.allocation_requests "
+                            "(request_id,owner,endpoint,fingerprint,payment_id,counter_id,state,generation) "
+                            "VALUES (%s,%s,'scan',%s,%s,%s,'UNKNOWN',0) ON CONFLICT DO NOTHING",
+                            (request_id, allocation_recovery.owner(g.auth_identity), fingerprint,
+                             payload["payment_id"], g.auth_identity.get("counter_id")))
+                cur.execute("SELECT owner,fingerprint FROM public.allocation_requests WHERE request_id=%s", (request_id,))
+                row = cur.fetchone()
+            if row != (allocation_recovery.owner(g.auth_identity), fingerprint):
+                return jsonify(error="Conflicting operator or request payload"), 409
+            counter = g.auth_identity.get("counter_id")
+            if counter in VALID_COUNTERS:
+                cur.execute("UPDATE public.allocation_counter_intents SET request_id=NULL, revision=revision+1, published_version=NULL "
+                            "WHERE counter_id=%s AND request_id=%s", (counter, request_id))
+        conn.commit()
+        return jsonify(ok=True)
+    finally:
+        conn.close()
+
 
 
 def _iso_utc(val):
@@ -1849,7 +2194,7 @@ def upload_registrations_csv():
     if g.auth_identity["role"] != "admin":
         return jsonify(ok=False, error="Administrator access is required to upload registrations."), 403
     origin = request.headers.get("Origin")
-    if origin and urlsplit(origin).netloc != request.host:
+    if origin and not _trusted_browser_origin(origin):
         return jsonify(ok=False, error="Upload must come from this dashboard."), 403
     file = request.files.get("file")
     if file is None or not (file.filename or "").lower().endswith(".csv"):
@@ -1899,21 +2244,6 @@ def fix_manual_registrations_api():
         return jsonify(ok=False, error=str(e)), 500
 
 
-def _simple_bulk_plan(rooms, count):
-    """Deterministic emergency plan: priority, fill order, room number; no optimization."""
-    plan = []
-    remaining = count
-    for room in sorted(rooms, key=lambda r: (r["priority"], r["horder"], r["room"])):
-        if room["free"] <= 0:
-            continue
-        take = min(remaining, room["free"])
-        plan.append((room, take))
-        remaining -= take
-        if remaining == 0:
-            break
-    return plan if remaining == 0 else None
-
-
 def _bulk_allocate_one(get_conn, payment_id, mode, notifications="deferred"):
     """Allocate one still-pending leader using the canonical transactional writer."""
     conn = None
@@ -1933,10 +2263,7 @@ def _bulk_allocate_one(get_conn, payment_id, mode, notifications="deferred"):
         for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
             if n:
                 rooms = load_rooms(cur, gender)
-                if mode == "simple":
-                    plan = _simple_bulk_plan(rooms, n)
-                else:
-                    plan = plan_gender(rooms, n)
+                plan = plan_gender(rooms, n)
                 if plan is None:
                     conn.rollback()
                     return {"status": "capacity", "error": f"insufficient_{gender.lower()}_capacity"}
@@ -1964,6 +2291,41 @@ def _bulk_allocate_one(get_conn, payment_id, mode, notifications="deferred"):
             conn.close()
 
 
+@app.post("/api/admin/email/test")
+def admin_test_email():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if not ident or ident.get("role") != "admin":
+        return jsonify(ok=False, error="Administrator access required."), 403
+    if not allocation_emails.configured():
+        return jsonify(ok=False, error="SMTP delivery is disabled or incomplete."), 409
+    body = request.get_json(silent=True) or {}
+    recipient = str(body.get("recipient") or "").strip()
+    key = str(body.get("idempotency_key") or "").strip()
+    if not allocation_emails.valid_recipient(recipient) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", key):
+        return jsonify(ok=False, error="Provide recipient and an 8-64 character idempotency_key."), 400
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            subject, text = allocation_emails._message(
+                dict(name="Test Participant", team="SMTP configuration test", payment_id="TEST-ONLY"),
+                [dict(hostel="Sample Hostel", room=101, mine=1)])
+            cur.execute("INSERT INTO public.allocation_email_outbox "
+                        "(event_key,payment_id,recipient,subject,body) VALUES (%s,%s,%s,%s,%s) "
+                        "ON CONFLICT (event_key) DO NOTHING",
+                        ("test:" + key, "TEST-ONLY", recipient, "[ADMIN TEST] " + subject, text))
+        conn.commit()
+        return jsonify(ok=True, event_key="test:" + key, status="queued"), 202
+    except Exception:
+        if conn is not None:
+            conn.rollback()
+        app.logger.error("Could not queue SMTP test email")
+        return jsonify(ok=False, error="Could not queue test email."), 503
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 @app.post("/api/admin/bulk-allot")
 def start_bulk_allot():
     ident = getattr(g, "auth_identity", None) or get_auth_identity()
@@ -1985,12 +2347,15 @@ def start_bulk_allot():
             if isinstance(sync_result, dict) and sync_result.get("synced") is False:
                 return jsonify(ok=False, error=sync_result.get("reason") or "Verified inventory unavailable."), 503
         conn = get_conn(); cur = conn.cursor(); lock_for_allotment(cur)
-        cur.execute('SELECT "Payment ID" FROM Registrations WHERE "Merged Into" IS NULL ORDER BY "Registered At", "Payment ID"')
-        payment_ids = [r[0] for r in cur.fetchall()]
+        snapshot = _manual_bulk_snapshot(cur)
+        payment_ids = snapshot["payment_ids"]
+        if not payment_ids:
+            conn.rollback()
+            return jsonify(ok=False, error="Manual worksheet contains no valid participant bookings."), 400
         job = bulk_allot.create_job(cur, mode, notifications, ident.get("username", "admin"), payment_ids)
         conn.commit()
         bulk_allot.start(get_conn, _bulk_allocate_one)
-        return jsonify(ok=True, job_id=str(job[0]), request_id=job[1], total_groups=len(payment_ids))
+        return jsonify(ok=True, job_id=str(job[0]), request_id=job[1], **snapshot, total_groups=len(payment_ids))
     except Exception as exc:
         if conn is not None:
             try: conn.rollback()
@@ -1998,6 +2363,62 @@ def start_bulk_allot():
         return jsonify(ok=False, error="Bulk allocation is unavailable until its additive migration is applied.", detail=type(exc).__name__), 503
     finally:
         if conn is not None: conn.close()
+
+
+def _manual_bulk_snapshot(cur):
+    manual_ids = sheets_sync.read_manual_payment_ids()
+    payment_ids, seen = [], set()
+    already, males, females = 0, 0, 0
+    invalid = 0
+    for raw_pid in manual_ids:
+        pid = normalize_pid(raw_pid)
+        if not pid or pid in seen:
+            continue
+        booking = find_booking(cur, pid)
+        if not booking:
+            invalid += 1
+            continue
+        leader_pid = booking["merged_into"]["payment_id"] if booking["locked"] else booking["payment_id"]
+        if leader_pid in seen:
+            continue
+        seen.add(leader_pid)
+        leader = find_booking(cur, leader_pid) if leader_pid != booking["payment_id"] else booking
+        if rooms_of(cur, leader_pid):
+            already += 1
+        else:
+            payment_ids.append(leader_pid)
+            males += leader["males"]
+            females += leader["females"]
+    return {"manual_rows": len(manual_ids), "already_allotted": already,
+            "eligible_bookings": len(payment_ids), "required_males": males,
+            "required_females": females, "invalid_rows": invalid,
+            "payment_ids": payment_ids}
+
+
+@app.post("/api/admin/bulk-allot/preview")
+def bulk_allot_preview():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if not ident or ident.get("role") != "admin":
+        return jsonify(ok=False, error="Administrator access required."), 403
+    body = request.get_json(silent=True) or {}
+    if not body.get("password") or not hmac.compare_digest(str(body.get("password")), DESK_PASSWORD):
+        return jsonify(ok=False, error="Administrator password required."), 403
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        lock_for_allotment(cur)
+        snapshot = _manual_bulk_snapshot(cur)
+        conn.rollback()
+        snapshot.pop("payment_ids", None)
+        return jsonify(ok=True, **snapshot)
+    except Exception as exc:
+        if conn is not None:
+            conn.rollback()
+        return jsonify(ok=False, error=type(exc).__name__), 503
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @app.get("/api/admin/bulk-allot/status")
@@ -2008,11 +2429,20 @@ def bulk_allot_status():
     conn = None
     try:
         conn = get_conn(); cur = conn.cursor()
-        cur.execute("SELECT id,status,mode,notifications,total_groups,processed_groups,allocated_groups,allocated_participants,capacity_groups,invalid_groups,last_error FROM public.bulk_allot_jobs ORDER BY created_at DESC LIMIT 1")
+        cur.execute("SELECT id,status,mode,notifications,total_groups,processed_groups,allocated_groups,allocated_participants,capacity_groups,invalid_groups,last_error,created_at,started_at,updated_at FROM public.bulk_allot_jobs ORDER BY created_at DESC LIMIT 1")
         row = cur.fetchone()
         if not row: return jsonify(ok=True, job=None)
-        keys = ("id","status","mode","notifications","total_groups","processed_groups","allocated_groups","allocated_participants","capacity_groups","invalid_groups","last_error")
-        return jsonify(ok=True, job=dict(zip(keys, [str(row[0]) if i == 0 else v for i,v in enumerate(row)])))
+        cur.execute("SELECT status, COUNT(*) FROM public.bulk_allot_items WHERE job_id=%s GROUP BY status", (row[0],))
+        counts = dict(cur.fetchall())
+        cur.execute("SELECT payment_id FROM public.bulk_allot_items WHERE job_id=%s AND status='pending' ORDER BY ordinal LIMIT 1", (row[0],))
+        current = cur.fetchone()
+        keys = ("id","status","mode","notifications","total_groups","processed_groups","allocated_groups","allocated_participants","capacity_groups","invalid_groups","last_error","created_at","started_at","updated_at")
+        job = dict(zip(keys, [str(row[0]) if i == 0 else v for i,v in enumerate(row)]))
+        job.update(failed=int(counts.get("failed", 0)), skipped=int(counts.get("invalid", 0) + counts.get("capacity", 0) + counts.get("existing", 0)),
+                   remaining=int(counts.get("pending", 0)), current_payment_id=current[0] if current else None)
+        if job["status"] in ("queued", "running"):
+            bulk_allot.start(get_conn, _bulk_allocate_one)
+        return jsonify(ok=True, job=job)
     except Exception as exc:
         return jsonify(ok=False, error=type(exc).__name__), 503
     finally:
@@ -2826,6 +3256,58 @@ def _no_store_response(resp):
     return resp
 
 
+@app.post("/api/live/<int:counter_id>/login")
+def live_display_api_login(counter_id):
+    if counter_id not in VALID_COUNTERS:
+        return _no_store_response(jsonify(ok=False, error="Counter not found.")), 404
+    bucket = f"live_login_{counter_id}"
+    if _is_rate_limited(bucket, max_hits=5, window_sec=300, record_hit=False):
+        return _no_store_response(jsonify(ok=False, error="Too many failed attempts. Try again in 5 minutes.")), 429
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _no_store_response(jsonify(ok=False, error="A JSON object is required.")), 400
+    password = body.get("password", "")
+    if not _verify_live_display_password(counter_id, password):
+        _is_rate_limited(bucket, max_hits=5, window_sec=300, record_hit=True)
+        return _no_store_response(jsonify(ok=False, error="Incorrect display password.")), 401
+    return _no_store_response(jsonify(
+        ok=True, token=issue_display_token(counter_id), role="display",
+        counter_id=counter_id, username=f"display{counter_id}", expires_in=DISPLAY_TOKEN_MAX_AGE,
+    ))
+
+
+def _display_api_identity(counter_id):
+    if counter_id not in VALID_COUNTERS:
+        return None, 404
+    ident = get_display_identity()
+    if ident is None:
+        return None, 401
+    if ident["counter_id"] != counter_id:
+        return None, 403
+    return ident, 200
+
+
+@app.get("/api/live/<int:counter_id>/me")
+def live_display_api_me(counter_id):
+    ident, status = _display_api_identity(counter_id)
+    if ident is None:
+        return _no_store_response(jsonify(ok=False, error="Unauthorized for this counter display.")), status
+    return _no_store_response(jsonify(ok=True, **ident))
+
+
+@app.post("/api/live/<int:counter_id>/logout")
+def live_display_api_logout(counter_id):
+    ident, status = _display_api_identity(counter_id)
+    if ident is None:
+        return _no_store_response(jsonify(ok=False, error="Unauthorized for this counter display.")), status
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        revoke_display_token(auth[7:].strip())
+    else:
+        session.pop("live_display_counter", None)
+    return _no_store_response(jsonify(ok=True))
+
+
 @app.route("/live/<int:counter_id>/login", methods=["GET", "POST"])
 def live_display_login(counter_id):
     if counter_id not in VALID_COUNTERS:
@@ -2966,6 +3448,17 @@ def _clear_counter_display_tx(target_counter_id, expected_version=None):
                     state=str(row[0]) if row else "WAITING",
                     version=cur_ver,
                 )
+            cur.execute("INSERT INTO public.allocation_counter_intents(counter_id,request_id) VALUES (%s,NULL) "
+                        "ON CONFLICT DO NOTHING", (target_counter_id,))
+            cur.execute("SELECT request_id,published_version FROM public.allocation_counter_intents "
+                        "WHERE counter_id=%s FOR UPDATE", (target_counter_id,))
+            intent_key, published = cur.fetchone()
+            if intent_key is not None and published is None:
+                conn.rollback()
+                return jsonify(ok=True, cleared=False, reason="newer_intent_pending", counter_id=target_counter_id,
+                               version=cur_ver)
+            cur.execute("UPDATE public.allocation_counter_intents SET request_id=NULL, revision=revision+1, "
+                        "published_version=NULL WHERE counter_id=%s", (target_counter_id,))
             cur.execute(
                 "UPDATE public.counter_displays "
                 "SET state = 'WAITING', payment_id = NULL, payload_json = NULL, "
@@ -3030,6 +3523,8 @@ def live_display_clear_api(counter_id=None):
             exp_ver = int(exp_raw)
         except (TypeError, ValueError):
             exp_ver = None
+    if exp_ver is None:
+        return jsonify(ok=True, cleared=False, reason="expected_version_required", counter_id=target_cid)
     return _clear_counter_display_tx(target_cid, expected_version=exp_ver)
 
 

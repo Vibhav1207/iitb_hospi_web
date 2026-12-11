@@ -3063,6 +3063,35 @@ def fix_manual_registrations_sheet(get_conn, check_only=False):
         }
 
 
+def read_manual_payment_ids():
+    """Read non-empty Payment IDs from the existing Manual worksheet in order."""
+    if not is_configured():
+        raise RuntimeError("Google Sheets env vars (GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_JSON) are not set.")
+    with _sheet_lock:
+        ss = _get_spreadsheet()
+        try:
+            ws_manual = ss.worksheet("Manual")
+        except Exception as exc:
+            raise RuntimeError("Existing 'Manual' worksheet not found in Master Spreadsheet.") from exc
+        try:
+            values = ws_manual.get_all_values(value_render_option="FORMULA")
+        except TypeError:
+            values = ws_manual.get_all_values()
+    if not values:
+        return []
+    headers = [str(value).strip() for value in values[0]]
+    if "Payment ID" not in headers:
+        raise RuntimeError("'Manual' worksheet is missing 'Payment ID' header.")
+    pid_col = headers.index("Payment ID")
+    result, seen = [], set()
+    for row in values[1:]:
+        pid = str(row[pid_col]).strip() if len(row) > pid_col else ""
+        if pid and pid not in seen:
+            seen.add(pid)
+            result.append(pid)
+    return result
+
+
 def refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0):
     """Backward-compatible wrapper around validate_rooms_from_sheet."""
     return validate_rooms_from_sheet(get_conn, max_age=max_age, total_timeout=wait_seconds)
