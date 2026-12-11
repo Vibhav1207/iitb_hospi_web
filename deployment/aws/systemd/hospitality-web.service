@@ -1,0 +1,30 @@
+[Unit]
+Description=Techfest Hospitality web
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=hospi
+Group=hospi
+WorkingDirectory=/opt/hospitality/app
+EnvironmentFile=/etc/hospitality/hospitality.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/opt/hospitality/venv/bin/python deployment/aws/scripts/check-runtime.py
+ExecStart=/opt/hospitality/venv/bin/gunicorn -c deployment/aws/gunicorn/gunicorn.conf.py wsgi:application
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=135
+KillSignal=SIGTERM
+KillMode=mixed
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

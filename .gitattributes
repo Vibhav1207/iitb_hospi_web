@@ -1,0 +1,2 @@
+deployment/aws/** text eol=lf
+wsgi.py text eol=lf

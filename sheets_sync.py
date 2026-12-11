@@ -646,6 +646,7 @@ def _release_dist_sheet_lock(lock_conn):
 
 _retry_wakeup = threading.Event()
 _ss_cache_lock = threading.Lock()
+_http_transport_lock = threading.RLock()
 _cached_ss = None
 _cached_ss_key = None
 _cached_ss_ts = 0.0
@@ -821,7 +822,15 @@ def _get_spreadsheet():
     else:
         creds = Credentials.from_service_account_file(json_file, scopes=SCOPES)
     client = gspread.authorize(creds)
-    if dr.enabled():
+    if os.environ.get("SHEETS_SERIALIZE_HTTP") == "1":
+        # AuthorizedSession is shared by cached worksheets. Serialize transport
+        # access in the AWS single-process deployment, including credential refresh.
+        original_request = client.http_client.request
+        def serialized_request(*args, **kwargs):
+            with _http_transport_lock:
+                return original_request(*args, **kwargs)
+        client.http_client.request = serialized_request
+    if dr.enabled() or os.environ.get("SHEETS_SERIALIZE_HTTP") == "1":
         client.set_timeout((2, 5))
     ss = client.open_by_key(sheet_id)
     with _ss_cache_lock:
@@ -2713,20 +2722,19 @@ def validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0):
                 conn = None
                 try:
                     t_v0 = time.perf_counter()
+                    # Keep the version snapshot connection for the post-Sheets
+                    # lock/upsert phase. This removes one acquire/release while
+                    # retaining the before/after version fence around the read.
                     conn = get_conn()
                     cur = conn.cursor()
                     pre_ver = _get_sync_state(cur, "rooms_config")
                     conn.rollback()
-                    conn.close()
-                    conn = None
                     t_pre_db = time.perf_counter()
 
                     ss = _get_spreadsheet()
                     room_records = read_room_records(ss, use_cache=(attempt == 0))
                     t_sheets = time.perf_counter()
 
-                    conn = get_conn()
-                    cur = conn.cursor()
                     cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
                     t_lock = time.perf_counter()
                     curr_ver = _get_sync_state(cur, "rooms_config")

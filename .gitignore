@@ -18,3 +18,16 @@ credentials*.json
 !.env.example
 regression-results.txt
 hospitality-results.txt
+
+# AWS credentials, exports, backups and generated local environments
+*.pem
+*.key
+*.dump
+*.backup
+*.pgpass
+*.pg_service.conf
+*.sql.gz
+*.tar.gz
+deployment/aws/env/*.env
+deployment/aws/backups/
+!deployment/aws/env/*.env.example

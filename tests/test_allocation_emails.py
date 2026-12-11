@@ -86,6 +86,8 @@ class GmailSafetyTests(unittest.TestCase):
             "SMTP_USERNAME": "sender@gmail.com", "SMTP_PASSWORD": "fake-app-password",
             "SMTP_FROM_EMAIL": "sender@gmail.com", "SMTP_FROM_NAME": "Techfest Hospitality",
             "LOAD_TEST_MODE": "false", "SMTP_TEST_MODE": "false",
+            # Windows/OpenSSL needs its OS directory even in an isolated env.
+            **{key: os.environ[key] for key in ("SystemRoot", "SYSTEMROOT", "WINDIR") if key in os.environ},
         }, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)

@@ -1,9 +1,0 @@
-# Plain static deploy: the only browser-facing file is templates/index.html,
-# which contains no Jinja template tags, so it is published as-is.
-# There is no framework and no build step.
-#
-# Note: the page's /api/scan and /api/stats calls are served by the Flask app
-# (app.py), which needs a local SQL Server and does not run on Netlify.
-[build]
-  command = ""
-  publish = "templates"
