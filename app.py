@@ -351,11 +351,16 @@ def protect_desk_routes():
     if request.method == "OPTIONS":
         return None
     path = request.path
+    if path == "/api/app/allot" and request.method == "POST":
+        g.request_t0 = time.perf_counter()
     if (path == "/" or path.startswith(PUBLIC_PREFIXES)
             or re.match(r"^/api/live/[123]/state$", path)
             or re.match(r"^/api/live/\d+/(login|me|logout)$", path)):
         return None
+    auth_started = time.perf_counter()
     ident = get_auth_identity()
+    if path == "/api/app/allot":
+        g.authentication_ms = round((time.perf_counter() - auth_started) * 1000, 2)
     if ident is None:
         if path.startswith("/api/"):
             return jsonify(ok=False, error="Unauthorized. Please sign in."), 401
@@ -503,9 +508,42 @@ class _RequestTimer:
         self.route = route
         self.req_id = (request.headers.get("X-Request-ID") or "").strip() or secrets.token_hex(16)
         g.dr_request_id = self.req_id
-        self.t0 = time.perf_counter()
+        self.t0 = getattr(g, "request_t0", time.perf_counter())
         self.last = self.t0
         self.stages = {}
+        self.stage_totals = {}
+
+    def mark_stage(self, name, started):
+        self.stage_totals[name] = round((time.perf_counter() - started) * 1000, 2)
+
+    def diagnostics(self):
+        now = time.perf_counter()
+        stages = dict(self.stage_totals)
+        recovery = getattr(g, "recovery_stages", {})
+        stages.update({f"recovery_{k}_ms": v for k, v in recovery.items()})
+        stages["authentication_ms"] = round(getattr(g, "authentication_ms", 0.0), 2)
+        stages["recovery_coordination_ms"] = round(getattr(g, "recovery_coord_ms", 0.0), 2)
+        stages["total_application_ms"] = round((now - self.t0) * 1000, 2)
+        return {"total_ms": stages["total_application_ms"], "timing_scope": "Flask application from before_request through recovery finalization; excludes after_request, WSGI transmission, and client/network wait.", "overlapping": [
+            "authentication_ms", "recovery_coordination_ms", "recovery_connection_ms",
+            "recovery_schema_check_ms", "recovery_request_lock_ms", "recovery_registration_ms",
+            "recovery_finalization_ms", "sheet_validation_ms", "database_connection_ms",
+            "lock_waiting_ms", "booking_lookup_ms", "allocation_algorithm_ms",
+            "database_writes_ms", "notification_outbox_enqueue_ms", "sheet_outbox_enqueue_ms",
+            "live_display_publication_ms", "commit_ms", "response_preparation_ms",
+            "total_application_ms",
+        ], "stages_ms": stages}
+
+    def finish_response_diagnostics(self, response):
+        """Serialize diagnostics after response preparation and before recovery finalization."""
+        self.mark_stage("response_preparation_ms", self.response_started)
+        payload = response.get_json(silent=True)
+        if isinstance(payload, dict):
+            payload["timing_ms"] = self.total_ms()
+            payload["timing_diagnostics"] = self.diagnostics()
+            response.set_data(json.dumps(payload, default=str))
+            response.headers["Content-Length"] = str(len(response.get_data()))
+        return response
 
     def mark(self, name):
         now = time.perf_counter()
@@ -1814,7 +1852,9 @@ def app_allot():
     note = str(body.get("note") or "").strip() or None
 
     # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 8s.
+    sheet_started = time.perf_counter()
     val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0)
+    timer.mark_stage("sheet_validation_ms", sheet_started)
     timer.mark("sheet_val")
     if not val_res.get("ok", True):
         timer.log(503)
@@ -1823,14 +1863,20 @@ def app_allot():
     def _tx():
         conn = None
         try:
+            connection_started = time.perf_counter()
             conn = get_conn()
             cur = conn.cursor()
+            timer.mark_stage("database_connection_ms", connection_started)
             timer.mark("db_conn")
             g.dr_generation = val_res.get("generation")
+            lock_started = time.perf_counter()
             lock_for_allotment(cur)
+            timer.mark_stage("lock_waiting_ms", lock_started)
             timer.mark("lock_wait")
 
+            lookup_started = time.perf_counter()
             leader, leader_ident = _resolve_booking_by_input(cur, leader_input)
+            booking_lookup_ms = time.perf_counter() - lookup_started
             if not leader_ident:
                 conn.rollback()
                 return jsonify(ok=False, error="Leader QR / Payment ID or email is required."), 400
@@ -1866,6 +1912,8 @@ def app_allot():
             # Merge any additional groups scanned/added by QR or email
             affected_pids = []
             seen_pids = {leader_pid}
+            merged_any = False
+            merge_started = time.perf_counter()
             for item in members_input:
                 member, m_ident = _resolve_booking_by_input(cur, item)
                 if not m_ident:
@@ -1898,10 +1946,17 @@ def app_allot():
                     (leader_pid, m_pid, m_pid),
                 )
                 affected_pids.extend(r[0] for r in cur.fetchall())
+                merged_any = True
 
-            # Reload leader booking so males/females include newly merged members
-            booking = find_booking(cur, leader_pid)
+            # Initial booking already includes current merged members. Reload only
+            # after transactional merge updates, avoiding duplicate reads normally.
+            if merged_any:
+                booking_lookup_ms += time.perf_counter() - merge_started
+                lookup_started = time.perf_counter()
+                booking = find_booking(cur, leader_pid)
+                booking_lookup_ms += time.perf_counter() - lookup_started
             timer.mark("lookup_merge")
+            timer.stage_totals["booking_lookup_ms"] = round(booking_lookup_ms * 1000, 2)
             if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
                 m["males"] < 0 or m["females"] < 0 for m in booking.get("merged_members") or []
             ):
@@ -1913,6 +1968,7 @@ def app_allot():
                 timer.log(400)
                 return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking), 400
 
+            algorithm_started = time.perf_counter()
             plans = []
             for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
                 if n == 0:
@@ -1927,7 +1983,9 @@ def app_allot():
                     ), 400
                 plans.append((gender, p))
             timer.mark("rooms_algo")
+            timer.mark_stage("allocation_algorithm_ms", algorithm_started)
 
+            writes_started = time.perf_counter()
             for gender, p in plans:
                 write_group_plan(cur, p, booking, gender)
 
@@ -1939,7 +1997,10 @@ def app_allot():
             bump_allotments_version(cur)
             ident = getattr(g, "auth_identity", None) or get_auth_identity()
             live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
+            display_started = time.perf_counter()
             live_ver = _publish_counter_display(cur, live_cid, leader_pid, booking, given) if live_cid else None
+            live_publication_ms = round((time.perf_counter() - display_started) * 1000, 2) if live_cid else 0.0
+            enqueue_started = time.perf_counter()
             if sheets_sync.is_configured():
                 outbox_jobs = []
                 if affected_pids:
@@ -1947,15 +2008,22 @@ def app_allot():
                 outbox_jobs.append(("allocations", None))
                 outbox_jobs.append(("allotted_rooms", None))
                 sheets_sync.enqueue_outbox_batch(cur, outbox_jobs)
+            outbox_enqueue_ms = time.perf_counter() - enqueue_started
             timer.mark("db_write")
+            timer.mark_stage("database_writes_ms", writes_started)
+            timer.stage_totals["live_display_publication_ms"] = live_publication_ms
+            timer.stage_totals["notification_outbox_enqueue_ms"] = round(
+                timer.stage_totals["database_writes_ms"] - live_publication_ms - outbox_enqueue_ms, 2)
+            timer.stage_totals["sheet_outbox_enqueue_ms"] = round(outbox_enqueue_ms * 1000, 2)
             _save_scan_receipt(cur, booking, given, live_cid, live_ver)
+            commit_started = time.perf_counter()
             conn.commit()
+            timer.mark_stage("commit_ms", commit_started)
             timer.mark("commit")
 
+            timer.response_started = time.perf_counter()
             sheets_sync.wake_outbox_worker(get_conn)
-            timer.mark("response_prep")
-            timer.log(200)
-            return jsonify(
+            payload = dict(
                 ok=True,
                 booking=booking,
                 rooms=given,
@@ -1964,7 +2032,13 @@ def app_allot():
                 live_version=live_ver,
                 request_id=timer.req_id,
                 timing_ms=timer.total_ms(),
+                timing_diagnostics=timer.diagnostics(),
             )
+            response = jsonify(payload)
+            response = timer.finish_response_diagnostics(response)
+            timer.mark("response_prep")
+            timer.log(200)
+            return response
         except Exception:
             if conn is not None:
                 try:
