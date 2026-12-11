@@ -153,7 +153,7 @@
                 <span id="allotAllStatus" class="muted" aria-live="polite"></span>
                 <button class="secondary sm" type="button" onclick="controlAllotAll('pause')">Pause</button>
                 <button class="secondary sm" type="button" onclick="controlAllotAll('resume')">Resume</button>
-                <button class="secondary sm" type="button" onclick="controlAllotAll('cancel')">Cancel</button>
+                <button class="secondary sm" type="button" onclick="controlAllotAll('cancel')">Stop after current</button>
                 {% endif %}
                 <button class="secondary sm" type="button" onclick="loadRegistrations()">Refresh</button>
               </div>
@@ -1551,15 +1551,17 @@
     }
 
     async function runAllotAll() {
-      const mode = window.prompt("Enter allocation mode: standard or simple", "standard");
-      if (!mode || !["standard", "simple"].includes(mode.toLowerCase())) return;
       const password = window.prompt("Enter administrator password to confirm Allot All:");
       if (!password) return;
-      if (!window.confirm("Start Allot All? Existing allocations will be preserved.")) return;
       const btn = document.getElementById("allotAllBtn");
       if (btn) btn.disabled = true;
       try {
-        const res = await fetch("/api/admin/bulk-allot", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode:mode.toLowerCase(), notifications:"deferred", password})});
+        const previewRes = await fetch("/api/admin/bulk-allot/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({password})});
+        const preview = await previewRes.json();
+        if (!previewRes.ok || !preview.ok) throw new Error(preview.error || "Could not preview Manual worksheet");
+        const summary = `Manual rows: ${preview.manual_rows}\nAlready allotted: ${preview.already_allotted}\nEligible bookings: ${preview.eligible_bookings}\nRequired male beds: ${preview.required_males}\nRequired female beds: ${preview.required_females}\nInvalid rows skipped: ${preview.invalid_rows}`;
+        if (!window.confirm(`Start Allot All from the Manual worksheet?\n\n${summary}\n\nExisting allocations will be preserved.`)) return;
+        const res = await fetch("/api/admin/bulk-allot", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode:"standard", notifications:"deferred", password})});
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.error || "Allot All failed");
         alert("Allot All started. Job groups: " + data.total_groups);

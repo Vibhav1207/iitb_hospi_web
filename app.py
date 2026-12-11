@@ -2244,21 +2244,6 @@ def fix_manual_registrations_api():
         return jsonify(ok=False, error=str(e)), 500
 
 
-def _simple_bulk_plan(rooms, count):
-    """Deterministic emergency plan: priority, fill order, room number; no optimization."""
-    plan = []
-    remaining = count
-    for room in sorted(rooms, key=lambda r: (r["priority"], r["horder"], r["room"])):
-        if room["free"] <= 0:
-            continue
-        take = min(remaining, room["free"])
-        plan.append((room, take))
-        remaining -= take
-        if remaining == 0:
-            break
-    return plan if remaining == 0 else None
-
-
 def _bulk_allocate_one(get_conn, payment_id, mode, notifications="deferred"):
     """Allocate one still-pending leader using the canonical transactional writer."""
     conn = None
@@ -2278,10 +2263,7 @@ def _bulk_allocate_one(get_conn, payment_id, mode, notifications="deferred"):
         for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
             if n:
                 rooms = load_rooms(cur, gender)
-                if mode == "simple":
-                    plan = _simple_bulk_plan(rooms, n)
-                else:
-                    plan = plan_gender(rooms, n)
+                plan = plan_gender(rooms, n)
                 if plan is None:
                     conn.rollback()
                     return {"status": "capacity", "error": f"insufficient_{gender.lower()}_capacity"}
@@ -2365,12 +2347,15 @@ def start_bulk_allot():
             if isinstance(sync_result, dict) and sync_result.get("synced") is False:
                 return jsonify(ok=False, error=sync_result.get("reason") or "Verified inventory unavailable."), 503
         conn = get_conn(); cur = conn.cursor(); lock_for_allotment(cur)
-        cur.execute('SELECT "Payment ID" FROM Registrations WHERE "Merged Into" IS NULL ORDER BY "Registered At", "Payment ID"')
-        payment_ids = [r[0] for r in cur.fetchall()]
+        snapshot = _manual_bulk_snapshot(cur)
+        payment_ids = snapshot["payment_ids"]
+        if not payment_ids:
+            conn.rollback()
+            return jsonify(ok=False, error="Manual worksheet contains no valid participant bookings."), 400
         job = bulk_allot.create_job(cur, mode, notifications, ident.get("username", "admin"), payment_ids)
         conn.commit()
         bulk_allot.start(get_conn, _bulk_allocate_one)
-        return jsonify(ok=True, job_id=str(job[0]), request_id=job[1], total_groups=len(payment_ids))
+        return jsonify(ok=True, job_id=str(job[0]), request_id=job[1], **snapshot, total_groups=len(payment_ids))
     except Exception as exc:
         if conn is not None:
             try: conn.rollback()
@@ -2378,6 +2363,62 @@ def start_bulk_allot():
         return jsonify(ok=False, error="Bulk allocation is unavailable until its additive migration is applied.", detail=type(exc).__name__), 503
     finally:
         if conn is not None: conn.close()
+
+
+def _manual_bulk_snapshot(cur):
+    manual_ids = sheets_sync.read_manual_payment_ids()
+    payment_ids, seen = [], set()
+    already, males, females = 0, 0, 0
+    invalid = 0
+    for raw_pid in manual_ids:
+        pid = normalize_pid(raw_pid)
+        if not pid or pid in seen:
+            continue
+        booking = find_booking(cur, pid)
+        if not booking:
+            invalid += 1
+            continue
+        leader_pid = booking["merged_into"]["payment_id"] if booking["locked"] else booking["payment_id"]
+        if leader_pid in seen:
+            continue
+        seen.add(leader_pid)
+        leader = find_booking(cur, leader_pid) if leader_pid != booking["payment_id"] else booking
+        if rooms_of(cur, leader_pid):
+            already += 1
+        else:
+            payment_ids.append(leader_pid)
+            males += leader["males"]
+            females += leader["females"]
+    return {"manual_rows": len(manual_ids), "already_allotted": already,
+            "eligible_bookings": len(payment_ids), "required_males": males,
+            "required_females": females, "invalid_rows": invalid,
+            "payment_ids": payment_ids}
+
+
+@app.post("/api/admin/bulk-allot/preview")
+def bulk_allot_preview():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if not ident or ident.get("role") != "admin":
+        return jsonify(ok=False, error="Administrator access required."), 403
+    body = request.get_json(silent=True) or {}
+    if not body.get("password") or not hmac.compare_digest(str(body.get("password")), DESK_PASSWORD):
+        return jsonify(ok=False, error="Administrator password required."), 403
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        lock_for_allotment(cur)
+        snapshot = _manual_bulk_snapshot(cur)
+        conn.rollback()
+        snapshot.pop("payment_ids", None)
+        return jsonify(ok=True, **snapshot)
+    except Exception as exc:
+        if conn is not None:
+            conn.rollback()
+        return jsonify(ok=False, error=type(exc).__name__), 503
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @app.get("/api/admin/bulk-allot/status")
@@ -2388,11 +2429,20 @@ def bulk_allot_status():
     conn = None
     try:
         conn = get_conn(); cur = conn.cursor()
-        cur.execute("SELECT id,status,mode,notifications,total_groups,processed_groups,allocated_groups,allocated_participants,capacity_groups,invalid_groups,last_error FROM public.bulk_allot_jobs ORDER BY created_at DESC LIMIT 1")
+        cur.execute("SELECT id,status,mode,notifications,total_groups,processed_groups,allocated_groups,allocated_participants,capacity_groups,invalid_groups,last_error,created_at,started_at,updated_at FROM public.bulk_allot_jobs ORDER BY created_at DESC LIMIT 1")
         row = cur.fetchone()
         if not row: return jsonify(ok=True, job=None)
-        keys = ("id","status","mode","notifications","total_groups","processed_groups","allocated_groups","allocated_participants","capacity_groups","invalid_groups","last_error")
-        return jsonify(ok=True, job=dict(zip(keys, [str(row[0]) if i == 0 else v for i,v in enumerate(row)])))
+        cur.execute("SELECT status, COUNT(*) FROM public.bulk_allot_items WHERE job_id=%s GROUP BY status", (row[0],))
+        counts = dict(cur.fetchall())
+        cur.execute("SELECT payment_id FROM public.bulk_allot_items WHERE job_id=%s AND status='pending' ORDER BY ordinal LIMIT 1", (row[0],))
+        current = cur.fetchone()
+        keys = ("id","status","mode","notifications","total_groups","processed_groups","allocated_groups","allocated_participants","capacity_groups","invalid_groups","last_error","created_at","started_at","updated_at")
+        job = dict(zip(keys, [str(row[0]) if i == 0 else v for i,v in enumerate(row)]))
+        job.update(failed=int(counts.get("failed", 0)), skipped=int(counts.get("invalid", 0) + counts.get("capacity", 0) + counts.get("existing", 0)),
+                   remaining=int(counts.get("pending", 0)), current_payment_id=current[0] if current else None)
+        if job["status"] in ("queued", "running"):
+            bulk_allot.start(get_conn, _bulk_allocate_one)
+        return jsonify(ok=True, job=job)
     except Exception as exc:
         return jsonify(ok=False, error=type(exc).__name__), 503
     finally:
