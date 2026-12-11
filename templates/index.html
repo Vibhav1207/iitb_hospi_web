@@ -405,21 +405,72 @@
       });
     }
 
+    const pendingKey = "hospi.pendingAllocation.v1";
+    let pendingAllocation = null;
+    function pendingNotice(text, started) {
+      document.getElementById("resultCard").style.display = "block";
+      document.getElementById("result").textContent = text + " (" + Math.floor((Date.now()-started)/1000) + "s)";
+    }
+    async function resilientAllocation(id, restored = null) {
+      const op = restored || {id: crypto.randomUUID(), payment_id:id, started:Date.now()};
+      // Persist before transmission. No tokens, participant profiles or room passwords.
+      localStorage.setItem(pendingKey, JSON.stringify(op));
+      pendingAllocation = op;
+      let message = "Allocating rooms...", result = null;
+      const clock = setInterval(() => pendingNotice(!navigator.onLine ?
+        "Connection interrupted. Waiting for internet connection." :
+        (message === "Allocating rooms..." && Date.now()-op.started >= 10000 ?
+        "Allocation is taking longer than usual. Please wait." : message), op.started), 1000);
+      pendingNotice(message, op.started);
+      try {
+        if (!restored) {
+          // No abort timer and no automatic POST retry: a timeout cannot establish rollback.
+          fetch("/api/scan", {method:"POST", headers:{"Content-Type":"application/json", "X-Request-ID":op.id},
+            body:JSON.stringify({payment_id:id})}).then(async response => {
+              if (response.ok) result = await response.json();
+              else message = "Allocation status uncertain. Please wait.";
+            }).catch(() => {message = "Connection interrupted. Waiting for internet connection.";});
+        }
+        let delay = 2000;
+        while (!result) {
+          await new Promise(resolve => setTimeout(resolve, delay));
+          delay = Math.min(30000, delay*1.5);
+          if (!navigator.onLine) continue;
+          try {
+            const response = await fetch("/api/allocation-requests/"+encodeURIComponent(op.id),
+              {signal:AbortSignal.timeout(15000), cache:"no-store"});
+            if (!response.ok) {message = "Server temporarily unavailable. Reconnecting..."; continue;}
+            const status = await response.json();
+            if (status.state === "completed") result = status.result;
+            else message = "Allocation status uncertain. Please wait.";
+          } catch (_) {message = "Connection interrupted. Waiting for internet connection.";}
+        }
+        localStorage.removeItem(pendingKey);
+        pendingAllocation = null;
+        return result;
+      } finally {clearInterval(clock);}
+    }
+    window.addEventListener("online", () => {
+      if (pendingAllocation) pendingNotice("Connection restored. Verifying allocation...", pendingAllocation.started);
+    });
+    window.addEventListener("DOMContentLoaded", async () => {
+      try {
+        const op = JSON.parse(localStorage.getItem(pendingKey));
+        if (!op) return;
+        busy = true;
+        const data = await resilientAllocation(op.payment_id, op);
+        show(op.payment_id, data);
+      } catch (_) {busy = true;}
+    });
+
     async function submitId(id) {
       id = (id || "").trim();
       if (!id || busy) return;
       busy = true;
       try { if (scanner && scanner.isScanning) await scanner.pause(true); } catch (e) { }
       let data;
-      try {
-        data = await fetchJson("/api/scan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ payment_id: id })
-        });
-      } catch (e) {
-        data = { ok: false, error: "Cannot reach server: " + e };
-      }
+      try { data = await resilientAllocation(id); }
+      catch (e) { busy = false; return; }
       show(id, data);
       loadStats();
     }
@@ -487,6 +538,7 @@
     const LOGGED_IN_COUNTER_ID = {{ session.get('counter_id') if session.get('counter_id') in (1, 2, 3) else 'null' }};
 
     async function next() {
+      if (pendingAllocation) return;
       if (LOGGED_IN_COUNTER_ID) {
         try {
           const res = await fetch("/api/live/clear", {

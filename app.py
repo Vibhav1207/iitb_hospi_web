@@ -1147,6 +1147,8 @@ def scan():
             if sheets_sync.is_configured():
                 sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
             timer.mark("db_write")
+            occupant_details(cur, given)
+            _save_scan_receipt(cur, booking, given, live_cid, live_ver)
             conn.commit()
             timer.mark("commit")
             timer.log(200)
@@ -1722,7 +1724,7 @@ def app_allot():
 
 def _request_receipt(cur, payment_id):
     key = request.headers.get("X-Request-ID") or getattr(g, "dr_request_id", None)
-    if not dr.enabled() or not key:
+    if not key:
         return None
     if len(key) > 200:
         return jsonify(ok=False,error="Request ID too long."),400
@@ -1732,13 +1734,38 @@ def _request_receipt(cur, payment_id):
                 (request.endpoint,key,fingerprint,payment_id))
     if cur.fetchone():
         return None
-    cur.execute("SELECT payment_id,fingerprint FROM public.dr_requests WHERE endpoint=%s AND request_id=%s",
+    cur.execute("SELECT payment_id,fingerprint,response FROM public.dr_requests WHERE endpoint=%s AND request_id=%s",
                 (request.endpoint,key))
-    pid, previous = cur.fetchone()
+    pid, previous, response = cur.fetchone()
     if fingerprint != previous:
         return jsonify(ok=False,error="Request ID was used for another allotment."),409
+    if response:
+        return jsonify(response)
     return jsonify(ok=False,already=True,committed=True,payment_id=pid,rooms=rooms_of(cur,pid),
-                   request_id=key,error="This request previously committed. Showing current rooms."),409
+                   request_id=key,error="Previously committed; current rooms shown."),409
+
+
+def _save_scan_receipt(cur, booking, given, live_cid, live_ver):
+    key = request.headers.get("X-Request-ID")
+    if key:
+        response = dict(ok=True, booking=booking, rooms=given,
+                        members=member_list(given, booking["payment_id"], booking["males"], booking["females"]),
+                        live_counter_id=live_cid, live_version=live_ver)
+        cur.execute("UPDATE public.dr_requests SET response=%s::jsonb WHERE endpoint=%s AND request_id=%s",
+                    (json.dumps(response, default=str), request.endpoint, key))
+
+
+@app.get("/api/allocation-requests/<request_id>")
+def allocation_request_status(request_id):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT response FROM public.dr_requests WHERE endpoint='scan' AND request_id=%s", (request_id,))
+            row = cur.fetchone()
+        return jsonify(state="completed", result=row[0]) if row and row[0] else jsonify(state="unknown")
+    finally:
+        conn.close()
+
 
 
 def _iso_utc(val):
