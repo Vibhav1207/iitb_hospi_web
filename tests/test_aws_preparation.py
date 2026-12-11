@@ -116,6 +116,83 @@ class AwsConfigurationTests(unittest.TestCase):
                 list(executor.map(lambda _: transport.request(), range(15)))
         self.assertEqual(peak, 1)
 
+    def test_legacy_sheet_sync_queue_absent_is_safe(self):
+        executed = []
+        rolled_back = []
+        class FakeCursor:
+            def execute(self, sql, params=None):
+                executed.append(sql)
+            def fetchone(self):
+                return (None,)
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+            def rollback(self):
+                rolled_back.append(True)
+            def commit(self):
+                raise AssertionError("Should not commit when legacy table is absent")
+            def close(self):
+                pass
+        old_loaded = sheets_sync._retries_loaded
+        try:
+            sheets_sync._retries_loaded = False
+            with patch.dict(os.environ, {"GOOGLE_SHEET_ID": "isolated", "GOOGLE_SERVICE_ACCOUNT_JSON": "{}"}):
+                self.assertEqual(sheets_sync.load_persisted_retries(FakeConn), 0)
+            sheets_sync._clear_persisted_retries(FakeConn)
+            self.assertEqual(executed, ["SELECT to_regclass('public.sheet_sync_queue')"] * 2)
+            self.assertEqual(len(rolled_back), 2)
+        finally:
+            sheets_sync._retries_loaded = old_loaded
+
+    def test_grants_sql_guards_optional_dr_objects(self):
+        sql = (ROOT / "deployment/aws/database/grants.sql").read_text(encoding="utf-8")
+        self.assertIn("to_regclass('public.' || tbl)", sql)
+        self.assertIn("to_regprocedure('public.dr_prepare_manual(text)')", sql)
+        self.assertIn("to_regprocedure('public.dr_census()')", sql)
+
+    def test_check_runtime_supports_16_table_source_schema(self):
+        source_tables = {
+            "public." + t for t in (
+                "allocation_counter_intents", "allocation_email_outbox", "allocation_requests",
+                "allocation_whatsapp_outbox", "allocations", "allotment_history", "allotment_logs",
+                "app_settings", "counter_displays", "dr_requests", "registrations", "rooms",
+                "sheet_sync_outbox", "sync_state", "sync_watermarks", "webhook_nonces",
+            )
+        }
+        class FakeCur:
+            def __init__(self):
+                self._res = None
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+            def execute(self, sql, params=None):
+                if "pg_roles" in sql:
+                    self._res = (False, False)
+                elif "to_regclass" in sql:
+                    name = params[0] if params else "public.dr_control"
+                    self._res = (name,) if name in source_tables else (None,)
+                elif "has_table_privilege" in sql:
+                    self._res = (params[0] in source_tables,)
+            def fetchone(self):
+                return self._res
+        class FakeConn:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+            def cursor(self):
+                return FakeCur()
+        import psycopg
+        with patch.dict(os.environ, {**valid_env(), "BULK_ALLOT_ENABLED": "false"}, clear=True), \
+             patch.object(psycopg, "connect", return_value=FakeConn()):
+            runpy.run_path(str(ROOT / "deployment/aws/scripts/check-runtime.py"))
+        with patch.dict(os.environ, {**valid_env(), "BULK_ALLOT_ENABLED": "true"}, clear=True), \
+             patch.object(psycopg, "connect", return_value=FakeConn()):
+            with self.assertRaises(RuntimeError) as exc:
+                runpy.run_path(str(ROOT / "deployment/aws/scripts/check-runtime.py"))
+            self.assertIn("bulk_allot_jobs", str(exc.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

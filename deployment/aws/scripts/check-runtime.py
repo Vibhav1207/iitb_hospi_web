@@ -11,11 +11,12 @@ with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5) as conn:
         cur.execute("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname=current_user")
         if cur.fetchone() != (False, False):
             raise RuntimeError("Application role must not be superuser or BYPASSRLS")
-        required = ("registrations", "rooms", "allocations", "app_settings", "allotment_logs",
+        required = ["registrations", "rooms", "allocations", "app_settings", "allotment_logs",
                     "allotment_history", "sync_state", "sheet_sync_outbox", "sync_watermarks",
                     "webhook_nonces", "allocation_requests", "allocation_counter_intents",
-                    "counter_displays", "bulk_allot_jobs", "bulk_allot_items",
-                    "allocation_email_outbox", "allocation_whatsapp_outbox")
+                    "counter_displays", "allocation_email_outbox", "allocation_whatsapp_outbox"]
+        if os.environ.get("BULK_ALLOT_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+            required.extend(["bulk_allot_jobs", "bulk_allot_items"])
         for table in required:
             cur.execute("SELECT to_regclass(%s)", ("public."+table,))
             if cur.fetchone()[0] is None:
