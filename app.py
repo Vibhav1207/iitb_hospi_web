@@ -1912,7 +1912,6 @@ def app_allot():
             # Merge any additional groups scanned/added by QR or email
             affected_pids = []
             seen_pids = {leader_pid}
-            merged_any = False
             merge_started = time.perf_counter()
             for item in members_input:
                 member, m_ident = _resolve_booking_by_input(cur, item)
@@ -1946,15 +1945,11 @@ def app_allot():
                     (leader_pid, m_pid, m_pid),
                 )
                 affected_pids.extend(r[0] for r in cur.fetchall())
-                merged_any = True
 
-            # Initial booking already includes current merged members. Reload only
-            # after transactional merge updates, avoiding duplicate reads normally.
-            if merged_any:
-                booking_lookup_ms += time.perf_counter() - merge_started
-                lookup_started = time.perf_counter()
-                booking = find_booking(cur, leader_pid)
-                booking_lookup_ms += time.perf_counter() - lookup_started
+            # Reload after the optional merges so both single and merged-group
+            # allocations always use an initialized, transaction-current booking.
+            booking = find_booking(cur, leader_pid)
+            booking_lookup_ms += time.perf_counter() - merge_started
             timer.mark("lookup_merge")
             timer.stage_totals["booking_lookup_ms"] = round(booking_lookup_ms * 1000, 2)
             if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
