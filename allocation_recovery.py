@@ -85,9 +85,18 @@ def coordinated(connect, identity, normalize, hydrate):
             if not who or who.get("role") not in ("admin", "operator"):
                 return jsonify(ok=False, error="Counter authorization required."), 403
             # Dedicated session: never return a session advisory lock to a pool.
-            with connect() as guard:
+            try:
+                guard_context = connect()
+            except psycopg.errors.UndefinedTable:
+                return jsonify(ok=False, retryable=False,
+                               error="Network recovery is not configured. Apply the recovery database migration before using request recovery."), 503
+            with guard_context as guard:
                 guard.autocommit = True
                 with guard.cursor() as cur:
+                    cur.execute("SELECT to_regclass('public.allocation_requests'), to_regclass('public.allocation_counter_intents')")
+                    if any(value is None for value in cur.fetchone()):
+                        return jsonify(ok=False, retryable=False,
+                                       error="Network recovery is not configured. Apply the recovery database migration before using request recovery."), 503
                     cur.execute("SET statement_timeout='5s'")
                     if not lock(cur, key):
                         cur.execute("SELECT owner,endpoint,fingerprint FROM public.allocation_requests WHERE request_id=%s", (key,))
@@ -192,6 +201,9 @@ def status(connect, who, key, hydrate):
                     result = hydrate(cur, row[2]) if state == "COMMITTED" and row[2] else None
                     return jsonify(state=state, safe_retry=bool(acquired and state in ("FAILED", "UNKNOWN")),
                                    result=result, request_id=key)
+            except psycopg.errors.UndefinedTable:
+                return jsonify(ok=False, retryable=False,
+                               error="Network recovery is not configured. Apply the recovery database migration before using request recovery."), 503
             except psycopg.errors.UniqueViolation:
                 return jsonify(state="UNKNOWN", safe_retry=False,
                                error="This booking has another unresolved request. Contact the organizer."), 409

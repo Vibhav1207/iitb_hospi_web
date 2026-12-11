@@ -107,6 +107,10 @@ def _trusted_browser_origin(origin):
     normalized = _normalized_origin(origin)
     if normalized is None:
         return False
+    # The installed Android WebView uses this fixed secure origin. Keep it
+    # explicit rather than reopening API CORS to arbitrary websites.
+    if normalized in {"https://localhost", "http://localhost"}:
+        return True
     if normalized == _normalized_origin(request.host_url.rstrip("/")):
         return True
     configured = {
@@ -1487,6 +1491,7 @@ def add_app_cors(resp):
             resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Request-ID, If-None-Match"
             resp.headers["Access-Control-Expose-Headers"] = "X-Request-ID, X-Response-Time-Ms, ETag, Content-Disposition"
             resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            resp.headers["Access-Control-Allow-Credentials"] = "true"
     timer = getattr(g, "req_timer", None)
     if timer is not None:
         resp.headers["X-Request-ID"] = timer.req_id
