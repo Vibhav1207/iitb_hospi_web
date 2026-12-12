@@ -116,7 +116,7 @@ def parse_registration_csv(data):
             amount = _parse_amount(values["Amount"], row_number, errors)
             registered_at = _parse_registered_at(values["Registered At"], row_number, errors)
             records.append({
-                "payment_id": pid, "name": name, "email": values["Email"] or None,
+                "payment_id": pid, "name": name, "email": values["Email"].strip().lower() or None,
                 "team": values["Team Name"] or None, "phone": values["Phone"] or None,
                 "males": males, "females": females,
                 "ticket_type": values["Ticket Type"] or None, "amount": amount,
@@ -159,9 +159,9 @@ def upsert_registrations(cur, records):
             }
         related = set().union(*related_by_root.values())
         cur.execute(
-            'SELECT DISTINCT member.payment_id FROM public.allocations a '
+            'SELECT DISTINCT reg."Payment ID" FROM public.allocations a '
             'CROSS JOIN LATERAL unnest(ARRAY[a."Mem 1", a."Mem 2", a."Mem 3", a."Mem 4", a."Mem 5"]) '
-            'AS member(payment_id) WHERE member.payment_id = ANY(%s)',
+            'AS member(email) JOIN public.registrations reg ON reg."Email" = member.email WHERE reg."Payment ID" = ANY(%s)',
             (list(related),),
         )
         occupied = {row[0] for row in cur.fetchall()}

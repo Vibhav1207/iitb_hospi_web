@@ -360,7 +360,7 @@ def _recovery_snapshot(cur, pid):
     cur.execute(
         """
         WITH members AS (
-            SELECT "Payment ID" AS pid, "Name", "Team Name", "Phone",
+            SELECT "Payment ID" AS pid, "Name", "Team Name", "Phone", "Email",
                    "Total Males", "Total Females"
             FROM public.registrations
             WHERE ("Payment ID" = %s AND "Merged Into" IS NULL) OR "Merged Into" = %s
@@ -368,7 +368,7 @@ def _recovery_snapshot(cur, pid):
             SELECT a."Hostel Name", a."Room Number", count(*) AS beds
             FROM public.allocations a
             CROSS JOIN LATERAL unnest(ARRAY[a."Mem 1", a."Mem 2", a."Mem 3", a."Mem 4", a."Mem 5"]) AS bed(pid)
-            JOIN members m ON m.pid = bed.pid
+            JOIN members m ON m."Email" = bed.pid
             GROUP BY 1, 2
         )
         SELECT lead."Name", lead."Team Name", lead."Phone",

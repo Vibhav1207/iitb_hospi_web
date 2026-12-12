@@ -19,9 +19,9 @@ def owner(identity):
 def canonical(endpoint, body, normalize):
     if not isinstance(body, dict):
         raise ValueError("A JSON object is required")
-    # Desk QR wrappers canonicalize to the same Payment ID. Android's full
+    # Desk QR wrappers canonicalize to the same registered email. Android's full
     # allocation document is bound conservatively; list order remains meaningful.
-    value = {"payment_id": normalize(body.get("payment_id", ""))} if endpoint == "scan" else body
+    value = {"payment_id": normalize(body.get("email", ""))} if endpoint == "scan" else body
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), value
 
 
@@ -232,7 +232,7 @@ def status(connect, who, key, hydrate):
                         if cur.fetchone():
                             return jsonify(state="UNKNOWN", safe_retry=False, legacy=True, request_id=key)
                     if not row:
-                        payment_id = request.args.get("payment_id", "").strip()
+                        payment_id = request.args.get("email", "").strip()
                         if acquired and payment_id:
                             fingerprint = hashlib.sha256(json.dumps({"payment_id":payment_id}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                             cur.execute("INSERT INTO public.allocation_requests "

@@ -245,7 +245,7 @@
             <div class="tf-section-head">
               <div>
                 <h2 class="tf-heading">Desk QR Scanner</h2>
-                <div class="muted">Scan a leader QR or enter a Payment ID to allot rooms directly</div>
+                <div class="muted">Scan an existing email QR or enter a registered email to allot rooms directly</div>
               </div>
             </div>
             <div class="tf-subpanel" id="scanCard">
@@ -257,9 +257,9 @@
                 <div id="reader"></div>
               </div>
               <p class="muted" style="text-align:center;margin-bottom:10px">Point camera at QR, or type / USB-scan
-                Payment ID:</p>
+                Registered email:</p>
               <div class="row" style="max-width:520px;margin:0 auto">
-                <input id="pid" placeholder="pay_live_0001" autocomplete="off" />
+                <input id="pid" placeholder="Registered email" autocomplete="off" />
                 <button type="button" onclick="submitId(document.getElementById('pid').value)">Allot</button>
               </div>
             </div>
@@ -415,14 +415,14 @@
         text => submitId(text), () => { }
       ).catch(() => {
         document.getElementById("reader").innerHTML =
-          '<p class="muted" style="text-align:center;padding:18px">Camera not available here – use the Payment ID box below.</p>';
+          '<p class="muted" style="text-align:center;padding:18px">Camera not available here – use the email box below.</p>';
       });
     }
 
     const pendingKey = "hospi.pendingAllocations.v2:" + {{ recovery_owner | tojson }};
     let pendingAllocation = null, recoveryChecking = false;
     const recoveryResults = new Map(); // Password-bearing results stay in memory only.
-    const normalizePayment = value => (String(value).match(/pay_[A-Za-z0-9_.-]+/i) || [String(value).trim()])[0];
+    const normalizePayment = value => (decodeURIComponent(String(value)).match(/[A-Za-z0-9.!#$%&'*+^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/) || [String(value).trim()])[0].toLowerCase();
     function operations() {
       const list = [];
       for (let n = 0; n < localStorage.length; n++) {
@@ -520,7 +520,7 @@
     async function parkOperation(op) {
       const response = await fetch("/api/allocation-requests/"+encodeURIComponent(op.id)+"/park", {
         method:"POST", headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({payment_id:op.payment_id}), signal:AbortSignal.timeout(15000)});
+        body:JSON.stringify({email:op.payment_id}), signal:AbortSignal.timeout(15000)});
       if (!response.ok) throw new Error("Could not confirm parking with server");
     }
     async function checkOperation(op) {
@@ -533,7 +533,7 @@
     async function checkOperationImpl(op) {
       try {
         if (op.parked) await parkOperation(op);
-        const response = await fetch("/api/allocation-requests/"+encodeURIComponent(op.id)+"?payment_id="+encodeURIComponent(op.payment_id),
+        const response = await fetch("/api/allocation-requests/"+encodeURIComponent(op.id)+"?email="+encodeURIComponent(op.payment_id),
           {signal:AbortSignal.timeout(15000), cache:"no-store"});
         if (!response.ok) throw new Error(response.status === 403 ? "Sign in as the operator who started this request." :
           response.status === 401 ? "Session expired. Sign in again to recover this operation." :
@@ -572,7 +572,7 @@
         // handles a deliberately selected safe retry with the same payload.
         const response = await fetch("/api/scan", {method:"POST",
           headers:{"Content-Type":"application/json", "X-Request-ID":op.id},
-          body:JSON.stringify({payment_id:op.payment_id,
+          body:JSON.stringify({email:op.payment_id,
             ...(LOGGED_IN_COUNTER_ID ? {display_intent:op.id} : {})}), signal:AbortSignal.timeout(45000)});
         const result = await response.json();
         if (result.state === "PROCESSING") return;
@@ -731,7 +731,7 @@
                  <thead><tr><th>Room</th><th>Beds used</th><th>Occupants</th></tr></thead><tbody>`;
         for (const r of d.rooms) {
           const occ = (r.occupants || []).map(o =>
-            `<div class="${o.payment_id === b.payment_id ? 'me' : ''}"><span class="mono">${esc(o.payment_id)}</span> × ${o.beds}
+            `<div class="${o.payment_id === b.email ? 'me' : ''}"><span class="mono">${esc(o.payment_id)}</span> × ${o.beds}
              <span class="muted">${esc(o.name || "")}${o.team ? " · " + esc(o.team) : ""}</span></div>`).join("");
           html += `<tr><td>${esc(r.hostel)} – ${esc(r.room)}</td><td>${r.members.length}/${r.cap}</td><td>${occ}</td></tr>`;
         }
@@ -1476,7 +1476,7 @@
       const btn = document.getElementById("saveRoomsBtn");
       btn.disabled = true;
       try {
-        const d = await fetchJson(`/api/allotments/${encodeURIComponent(editingAllotment.payment_id)}/rooms`, {
+        const d = await fetchJson(`/api/allotments/${encodeURIComponent(editingAllotment.email)}/rooms`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1699,7 +1699,7 @@
         const msg =
           warnManual +
           `This will:\n` +
-          `1. Sync light-green highlighting on "Registrations" for all ${preData.allotted_count} committed allotted Payment IDs (without reordering "Registrations").\n` +
+          `1. Sync light-green highlighting on "Registrations" for all ${preData.allotted_count} committed allotted emails (without reordering "Registrations").\n` +
           `2. Copy "Registrations" into "Manual" with allotted green rows at the top and pending non-green rows at the bottom.\n\n` +
           `IMPORTANT: Before starting emergency manual allotments, operators MUST stop automated allotments to prevent double-booking.\n\n` +
           `Proceed?`;
