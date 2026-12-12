@@ -19,3 +19,4 @@ errorlog = "-"
 access_log_format = '%(h)s %(m)s %(U)s %(s)s %(L)s'
 capture_output = True
 forwarded_allow_ips = "127.0.0.1"
+control_socket_disable = True

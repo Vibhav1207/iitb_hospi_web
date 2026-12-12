@@ -2764,7 +2764,6 @@ _discovery_lock = threading.Lock()
 _last_discovery_ts = 0.0
 
 
-def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=30.0):
 def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0):
     """Discover newly added/populated hostel tabs without blocking callers unless force=True."""
     global _last_discovery_ts
