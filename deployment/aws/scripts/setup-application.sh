@@ -16,3 +16,7 @@ python3 -m venv /opt/hospitality/venv
 /opt/hospitality/venv/bin/pip install -r /opt/hospitality/app/requirements.txt
 # Record exact resolved versions outside source; review before staging promotion.
 /opt/hospitality/venv/bin/pip freeze > /opt/hospitality/requirements-resolved.txt
+chown -R root:hospi /opt/hospitality/venv
+chmod -R g+rX,o-rwx /opt/hospitality/venv
+chown root:hospi /opt/hospitality/requirements-resolved.txt
+chmod 0640 /opt/hospitality/requirements-resolved.txt

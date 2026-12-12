@@ -538,12 +538,12 @@ def _ses_client():
     from botocore.config import Config
 
     conn_t, read_t = _timeouts()
-    # max_attempts=1 disables botocore automatic retries so our 2-attempt ceiling is exact.
+    # total_max_attempts=1 disables botocore automatic retries so our 2-attempt ceiling is exact.
     cfg = Config(
         region_name=_region(),
         connect_timeout=conn_t,
         read_timeout=read_t,
-        retries={"max_attempts": 1, "mode": "standard"},
+        retries={"total_max_attempts": 1},
     )
     return boto3.client("sesv2", config=cfg)
 
