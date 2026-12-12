@@ -908,6 +908,11 @@ def start_embedded_worker():
             log.error("Allocation email worker startup failed error=%s", type(exc).__name__)
 
 
+def wake_worker(get_conn=None):
+    """Compatibility hook for web requests; no-op when EMAIL_WORKER=standalone."""
+    start_embedded_worker()
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     os.environ["EMAIL_WORKER"] = "standalone"

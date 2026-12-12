@@ -194,5 +194,191 @@ class AwsConfigurationTests(unittest.TestCase):
             self.assertIn("bulk_allot_jobs", str(exc.exception))
 
 
+class EmailQrLookupAndScanTests(unittest.TestCase):
+    """Isolated SQLite-backed tests for email QR scanning, duplicate rejection, and Payment ID fallback."""
+
+    def _make_db(self):
+        import sqlite3
+        raw = sqlite3.connect(":memory:")
+        raw.executescript("""
+            CREATE TABLE Registrations (
+                "Payment ID" TEXT PRIMARY KEY,
+                "Name" TEXT,
+                "Team Name" TEXT,
+                "Email" TEXT,
+                "Total Males" INTEGER,
+                "Total Females" INTEGER,
+                "Merged Into" TEXT
+            );
+            CREATE TABLE Rooms (
+                "Hostel Name" TEXT,
+                "Room Number" TEXT,
+                "Hostel Type" TEXT,
+                "Capacity" INTEGER,
+                "Bed" INTEGER,
+                "Cleaning" BOOLEAN,
+                "Lock Put" BOOLEAN,
+                "Password" TEXT,
+                edit_frozen BOOLEAN DEFAULT 0,
+                PRIMARY KEY ("Hostel Name", "Room Number")
+            );
+            CREATE TABLE Allocations (
+                "Hostel Name" TEXT,
+                "Room Number" TEXT,
+                "Mem 1" TEXT,
+                "Mem 2" TEXT,
+                "Mem 3" TEXT,
+                "Mem 4" TEXT,
+                "Mem 5" TEXT,
+                PRIMARY KEY ("Hostel Name", "Room Number")
+            );
+            CREATE TABLE allotment_logs (
+                payment_id TEXT PRIMARY KEY,
+                group_name TEXT,
+                leader_name TEXT,
+                email TEXT,
+                total_males INTEGER,
+                total_females INTEGER,
+                merged_members TEXT,
+                rooms_summary TEXT,
+                note TEXT,
+                updated_at TEXT
+            );
+            CREATE TABLE allotment_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payment_id TEXT,
+                action TEXT,
+                rooms_summary TEXT,
+                note TEXT,
+                created_at TEXT
+            );
+            CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE sync_state (key TEXT PRIMARY KEY, version INTEGER DEFAULT 0, updated_at TEXT);
+            INSERT INTO sync_state VALUES ('allotments', 1, CURRENT_TIMESTAMP);
+            INSERT INTO Registrations VALUES ('pay_alice', 'Alice', 'Team A', 'Alice@Example.COM', 1, 0, NULL);
+            INSERT INTO Registrations VALUES ('pay_bob', 'Bob', 'Team B', 'bob@example.com', 1, 0, NULL);
+            INSERT INTO Registrations VALUES ('pay_dup1', 'Dup 1', 'Team D', 'dup@example.com', 1, 0, NULL);
+            INSERT INTO Registrations VALUES ('pay_dup2', 'Dup 2', 'Team D', '  DUP@example.com ', 1, 0, NULL);
+            INSERT INTO Rooms VALUES ('Hostel 11C', '101', 'Boys', 3, 3, 1, 1, '0482', 0);
+        """)
+
+        class CompatCursor:
+            def __init__(self, c):
+                self._c = c
+                self._last = None
+            def execute(self, sql, params=()):
+                s = sql.replace("public.", "")
+                if "pg_advisory_xact_lock" in s:
+                    self._last = [(1,)]
+                    return self
+                if "NOW()" in s:
+                    s = s.replace("NOW()", "CURRENT_TIMESTAMP")
+                if "ANY(%s)" in s:
+                    # Expand = ANY(%s) to IN (...) for SQLite
+                    s = s.replace("= ANY(%s)", "IN ANY(%s)")
+                    idx = 0
+                    new_params = []
+                    parts = s.split("ANY(%s)")
+                    out_sql = [parts[0]]
+                    for part in parts[1:]:
+                        seq = list(params[idx])
+                        idx += 1
+                        if not seq:
+                            out_sql.append("(NULL)")
+                        else:
+                            out_sql.append("(" + ",".join("?" for _ in seq) + ")")
+                            new_params.extend(seq)
+                        out_sql.append(part)
+                    while idx < len(params):
+                        new_params.append(params[idx])
+                        idx += 1
+                    s = "".join(out_sql)
+                    params = tuple(new_params)
+                else:
+                    s = s.replace("%s", "?")
+                if "ON CONFLICT (payment_id) DO UPDATE" in s:
+                    s = s.replace("INSERT INTO allotment_logs", "INSERT OR REPLACE INTO allotment_logs").split("ON CONFLICT")[0]
+                if "ON CONFLICT (key) DO UPDATE" in s:
+                    s = s.replace("INSERT INTO sync_state", "INSERT OR REPLACE INTO sync_state").split("ON CONFLICT")[0]
+                if "RETURNING id" in s:
+                    s = s.replace("RETURNING id", "")
+                    self._c.execute(s, params)
+                    self._last = [(self._c.lastrowid,)]
+                    return self
+                self._c.execute(s, params)
+                self._last = None
+                return self
+            def fetchone(self):
+                if self._last is not None:
+                    return self._last[0] if self._last else None
+                return self._c.fetchone()
+            def fetchmany(self, n):
+                return self._c.fetchmany(n)
+            def fetchall(self):
+                return self._c.fetchall()
+
+        class CompatConn:
+            def __init__(self, r):
+                self._r = r
+            def cursor(self):
+                return CompatCursor(self._r.cursor())
+            def commit(self):
+                self._r.commit()
+            def rollback(self):
+                self._r.rollback()
+            def close(self):
+                pass
+
+        return raw, CompatConn(raw)
+
+    def test_email_qr_scan_duplicate_rejection_and_payment_id_fallback(self):
+        raw, conn = self._make_db()
+        try:
+            with patch.dict(os.environ, {"DISASTER_RECOVERY_ENABLED": "0", "EMAIL_ENABLED": "false"}), \
+                 patch.object(app, "get_conn", return_value=conn), \
+                 patch.object(app.sheets_sync, "validate_rooms_from_sheet", return_value={"ok": True}), \
+                 patch.object(app.sheets_sync, "is_configured", return_value=False):
+                client = app.app.test_client()
+                with client.session_transaction() as s:
+                    s.update(desk_auth=True, role="operator", username="op1")
+
+                # 1. Duplicate email must fail with 409 and allocate 0 rooms.
+                res_dup = client.post("/api/scan", json={"payment_id": "  dup@example.com  "})
+                self.assertEqual(res_dup.status_code, 409)
+                self.assertFalse(res_dup.get_json()["ok"])
+                self.assertIn("Multiple registrations", res_dup.get_json()["error"])
+                self.assertEqual(raw.execute("SELECT count(*) FROM Allocations").fetchone()[0], 0)
+
+                # 2. Email QR scan (case-insensitive + whitespace) resolves to pay_alice and allots.
+                res_email = client.post("/api/scan", json={"payment_id": "  alice@example.com  "})
+                self.assertEqual(res_email.status_code, 200)
+                body_email = res_email.get_json()
+                self.assertTrue(body_email["ok"])
+                self.assertEqual(body_email["booking"]["payment_id"], "pay_alice")
+                self.assertEqual(body_email["rooms"][0]["hostel"], "Hostel 11C")
+
+                # 3. Android /api/app/lookup supports email in both email and payment_id fields, and rejects duplicates.
+                res_lookup = client.post("/api/app/lookup", json={"payment_id": "  BOB@EXAMPLE.COM "})
+                self.assertEqual(res_lookup.status_code, 200)
+                self.assertEqual(res_lookup.get_json()["booking"]["payment_id"], "pay_bob")
+
+                res_lookup_dup = client.post("/api/app/lookup", json={"email": "dup@example.com"})
+                self.assertEqual(res_lookup_dup.status_code, 409)
+
+                # 4. Backward compatibility: Payment ID QR still works.
+                res_pid = client.post("/api/scan", json={"payment_id": "pay_bob"})
+                self.assertEqual(res_pid.status_code, 200)
+                self.assertTrue(res_pid.get_json()["ok"])
+                self.assertEqual(res_pid.get_json()["booking"]["payment_id"], "pay_bob")
+
+                # 5. Recovery & updated scanner UI placeholders remain intact in template.
+                html = (ROOT / "templates/index.html").read_text(encoding="utf-8")
+                self.assertIn("name@example.com or pay_live_0001", html)
+                self.assertIn("hospi.pendingAllocations.v2:", html)
+                self.assertIn("/api/allocation-requests/", html)
+        finally:
+            raw.close()
+
+
 if __name__ == "__main__":
     unittest.main()
