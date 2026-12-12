@@ -369,11 +369,14 @@ def protect_desk_routes():
     return None
 
 PAY_ID_RE = re.compile(r"pay_[A-Za-z0-9_.-]+", re.IGNORECASE)
+EMAIL_RE = re.compile(r"^[^@\s/]+@[^@\s/]+\.[^@\s/]+$")
 
 
 def normalize_pid(raw):
-    """The QR may hold the bare Payment ID, or a URL / JSON pass that contains it."""
+    """The QR may hold an email address, a bare Payment ID, or a URL / JSON pass containing Payment ID."""
     text = str(raw or "").strip()
+    if EMAIL_RE.fullmatch(text):
+        return text.lower()
     match = PAY_ID_RE.search(text)
     return match.group(0) if match else text
 
@@ -790,12 +793,26 @@ def find_booking(cur, pid):
     return _build_booking(cur, row) if row else None
 
 
+class DuplicateEmailError(ValueError):
+    pass
+
+
 def find_booking_by_email(cur, email):
+    cleaned = str(email or "").strip()
+    if not cleaned:
+        return None
     cur.execute(
         'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females", "Merged Into", "Phone" '
-        'FROM Registrations WHERE LOWER(BTRIM("Email")) = LOWER(%s)', (email.strip(),))
-    row = cur.fetchone()
-    return _build_booking(cur, row) if row else None
+        'FROM Registrations WHERE LOWER(TRIM("Email")) = LOWER(%s) '
+        'ORDER BY "Payment ID" LIMIT 2',
+        (cleaned,),
+    )
+    rows = cur.fetchmany(2)
+    if len(rows) > 1:
+        raise DuplicateEmailError(
+            f"Multiple registrations match email '{cleaned}'. Resolve duplicate emails or use Payment ID."
+        )
+    return _build_booking(cur, rows[0]) if rows else None
 
 
 def group_pids_of(cur, pid):
@@ -1060,7 +1077,11 @@ def _scan_existing_display(pid):
             # Do not authorize or change disaster-recovery allocation authority.
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
             allocation_recovery.fence(cur)
-            booking = find_booking(cur, pid)
+            try:
+                booking, _ = _resolve_booking_by_input(cur, pid)
+            except DuplicateEmailError as exc:
+                conn.rollback()
+                return jsonify(ok=False, error=str(exc)), 409
             result = _existing_display_details(cur, booking) if booking else None
             if not result:
                 conn.rollback()
@@ -1315,14 +1336,17 @@ def public_my_room():
 @app.post("/api/scan")
 @allocation_recovery.coordinated(
     lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
-    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
+    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data),
+    resolve_body=lambda cur, ep, body: _resolve_recovery_body(cur, ep, body))
 def scan():
     timer = _RequestTimer("scan")
-    pid = normalize_pid((request.get_json(silent=True) or {}).get("payment_id", ""))
-    if not pid:
-        return jsonify(ok=False, error="No Payment ID in QR."), 400
+    body = request.get_json(silent=True) or {}
+    raw_input = str(body.get("payment_id") or body.get("email") or body.get("query") or "").strip()
+    lookup_key = normalize_pid(raw_input)
+    if not lookup_key:
+        return jsonify(ok=False, error="No email or Payment ID in QR."), 400
 
-    existing_display = _scan_existing_display(pid)
+    existing_display = _scan_existing_display(body if (body.get("email") or body.get("query")) else lookup_key)
     if existing_display is not None:
         return existing_display
 
@@ -1343,15 +1367,22 @@ def scan():
             lock_for_allotment(cur)
             timer.mark("lock_wait")
 
+            try:
+                booking, ident_val = _resolve_booking_by_input(cur, body if (body.get("payment_id") or body.get("email") or body.get("query")) else raw_input)
+            except DuplicateEmailError as exc:
+                conn.rollback()
+                return jsonify(ok=False, error=str(exc)), 409
+            timer.mark("lookup")
+            if not booking:
+                conn.rollback()
+                if "@" in ident_val and (EMAIL_RE.fullmatch(ident_val) or not PAY_ID_RE.search(ident_val)):
+                    return jsonify(ok=False, error=f"Email '{ident_val}' not found in Registrations.")
+                return jsonify(ok=False, error=f"Payment ID '{ident_val}' not found in Registrations.")
+            pid = booking["payment_id"]
             receipt = _request_receipt(cur, pid)
             if receipt is not None:
                 conn.rollback()
                 return receipt
-            booking = find_booking(cur, pid)
-            timer.mark("lookup")
-            if not booking:
-                conn.rollback()
-                return jsonify(ok=False, error=f"Payment ID '{pid}' not found in Registrations.")
 
             if booking["locked"]:
                 leader = booking["merged_into"]
@@ -1436,7 +1467,7 @@ def scan():
                 except Exception:
                     pass
 
-    return run_endpoint_tx(_tx, f"scan({pid})")
+    return run_endpoint_tx(_tx, f"scan({lookup_key})")
 
 
 @app.get("/api/stats")
@@ -1679,11 +1710,11 @@ def app_merge():
     if request.method == "OPTIONS":
         return ("", 204)
     body = request.get_json(silent=True) or {}
-    leader_pid = normalize_pid(body.get("leader_payment_id", ""))
-    member_pid = normalize_pid(body.get("member_payment_id", ""))
-    if not leader_pid or not member_pid:
-        return jsonify(ok=False, error="Both leader_payment_id and member_payment_id are required."), 400
-    if leader_pid == member_pid:
+    leader_raw = normalize_pid(body.get("leader_payment_id") or body.get("leader_email") or "")
+    member_raw = normalize_pid(body.get("member_payment_id") or body.get("member_email") or "")
+    if not leader_raw or not member_raw:
+        return jsonify(ok=False, error="Both leader and member identifiers are required."), 400
+    if leader_raw == member_raw:
         return jsonify(ok=False, error="You cannot scan your own QR to merge."), 400
 
     def _tx():
@@ -1693,10 +1724,15 @@ def app_merge():
             cur = conn.cursor()
             lock_for_allotment(cur)
 
-            leader = find_booking(cur, leader_pid)
+            try:
+                leader, _ = _resolve_booking_by_input(cur, leader_raw)
+            except DuplicateEmailError as exc:
+                conn.rollback()
+                return jsonify(ok=False, error=str(exc)), 409
             if not leader:
                 conn.rollback()
-                return jsonify(ok=False, error=f"Your Payment ID '{leader_pid}' was not found."), 404
+                return jsonify(ok=False, error=f"Registration '{leader_raw}' was not found."), 404
+            leader_pid = leader["payment_id"]
             if leader["locked"]:
                 conn.rollback()
                 return jsonify(
@@ -1708,10 +1744,18 @@ def app_merge():
                 conn.rollback()
                 return jsonify(ok=False, error="Your group is already allotted rooms; cannot add more members."), 400
 
-            member = find_booking(cur, member_pid)
+            try:
+                member, _ = _resolve_booking_by_input(cur, member_raw)
+            except DuplicateEmailError as exc:
+                conn.rollback()
+                return jsonify(ok=False, error=str(exc)), 409
             if not member:
                 conn.rollback()
-                return jsonify(ok=False, error=f"Scanned QR '{member_pid}' not found in Registrations."), 404
+                return jsonify(ok=False, error=f"Scanned QR '{member_raw}' not found in Registrations."), 404
+            member_pid = member["payment_id"]
+            if leader_pid == member_pid:
+                conn.rollback()
+                return jsonify(ok=False, error="You cannot scan your own QR to merge."), 400
             if member["locked"]:
                 conn.rollback()
                 return jsonify(
@@ -1753,7 +1797,7 @@ def app_merge():
                 except Exception:
                     pass
 
-    return run_endpoint_tx(_tx, f"app_merge({leader_pid}<-{member_pid})")
+    return run_endpoint_tx(_tx, f"app_merge({leader_raw}<-{member_raw})")
 
 
 def _resolve_booking_by_input(cur, item):
@@ -1763,6 +1807,8 @@ def _resolve_booking_by_input(cur, item):
         raw_code = str(item.get("payment_id") or item.get("code") or "").strip()
         query = str(item.get("query") or "").strip()
         if raw_code:
+            if "@" in raw_code and (EMAIL_RE.fullmatch(raw_code) or not PAY_ID_RE.search(raw_code)):
+                return find_booking_by_email(cur, raw_code), raw_code
             pid = normalize_pid(raw_code)
             return find_booking(cur, pid), pid
         if email:
@@ -1771,7 +1817,7 @@ def _resolve_booking_by_input(cur, item):
     text = str(item or "").strip()
     if not text:
         return None, ""
-    if "@" in text and not PAY_ID_RE.search(text):
+    if "@" in text and (EMAIL_RE.fullmatch(text) or not PAY_ID_RE.search(text)):
         return find_booking_by_email(cur, text), text
     pid = normalize_pid(text)
     return find_booking(cur, pid), pid
@@ -1780,7 +1826,8 @@ def _resolve_booking_by_input(cur, item):
 @app.route("/api/app/lookup", methods=["POST", "OPTIONS"])
 @allocation_recovery.coordinated(
     lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
-    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
+    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data),
+    resolve_body=lambda cur, ep, body: _resolve_recovery_body(cur, ep, body))
 def app_lookup():
     if request.method == "OPTIONS":
         return ("", 204)
@@ -1798,7 +1845,12 @@ def app_lookup():
             cur.execute("SET LOCAL lock_timeout='500ms'")
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
             allocation_recovery.fence(cur)
-        booking, ident = _resolve_booking_by_input(cur, body)
+        try:
+            booking, ident = _resolve_booking_by_input(cur, body)
+        except DuplicateEmailError as exc:
+            conn.rollback()
+            timer.log(409)
+            return jsonify(ok=False, error=str(exc)), 409
         timer.mark("lookup")
         if not ident:
             timer.log(400)
@@ -1835,7 +1887,8 @@ def app_lookup():
 @app.route("/api/app/allot", methods=["POST", "OPTIONS"])
 @allocation_recovery.coordinated(
     lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
-    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
+    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data),
+    resolve_body=lambda cur, ep, body: _resolve_recovery_body(cur, ep, body))
 def app_allot():
     """Allot rooms for a leader (by QR/Payment ID or email) + optional extra groups to merge."""
     if request.method == "OPTIONS":
@@ -1875,7 +1928,11 @@ def app_allot():
             timer.mark("lock_wait")
 
             lookup_started = time.perf_counter()
-            leader, leader_ident = _resolve_booking_by_input(cur, leader_input)
+            try:
+                leader, leader_ident = _resolve_booking_by_input(cur, leader_input)
+            except DuplicateEmailError as exc:
+                conn.rollback()
+                return jsonify(ok=False, error=str(exc)), 409
             booking_lookup_ms = time.perf_counter() - lookup_started
             if not leader_ident:
                 conn.rollback()
@@ -1914,7 +1971,11 @@ def app_allot():
             seen_pids = {leader_pid}
             merge_started = time.perf_counter()
             for item in members_input:
-                member, m_ident = _resolve_booking_by_input(cur, item)
+                try:
+                    member, m_ident = _resolve_booking_by_input(cur, item)
+                except DuplicateEmailError as exc:
+                    conn.rollback()
+                    return jsonify(ok=False, error=str(exc)), 409
                 if not m_ident:
                     continue
                 if not member:
@@ -2116,6 +2177,41 @@ def _hydrate_allocation_receipt(cur, data):
     return result
 
 
+def _resolve_recovery_body(cur, endpoint, body):
+    """Resolve email QR/lookup inputs to their internal Payment ID before recovery fingerprinting."""
+    if not isinstance(body, dict):
+        return body
+    if endpoint == "scan":
+        raw_input = str(body.get("payment_id") or body.get("email") or body.get("query") or "").strip()
+        booking, _ = _resolve_booking_by_input(cur, body if (body.get("email") or body.get("query")) else raw_input)
+        return {"payment_id": booking["payment_id"]} if booking else {"payment_id": normalize_pid(raw_input)}
+    if endpoint == "app_lookup":
+        booking, _ = _resolve_booking_by_input(cur, body)
+        if not booking:
+            return body
+        cleaned = {k: v for k, v in body.items() if k not in ("payment_id", "code", "email", "query")}
+        cleaned["payment_id"] = booking["payment_id"]
+        return cleaned
+    if endpoint == "app_allot":
+        leader_input = body.get("leader") or {
+            "payment_id": body.get("leader_payment_id") or body.get("code") or "",
+            "email": body.get("leader_email") or "",
+            "query": body.get("query") or "",
+        }
+        leader, _ = _resolve_booking_by_input(cur, leader_input)
+        if not leader:
+            return body
+        cleaned = dict(body)
+        if "leader" in cleaned and isinstance(cleaned["leader"], dict):
+            cleaned["leader"] = {"payment_id": leader["payment_id"]}
+        else:
+            for k in ("leader_email", "query", "code"):
+                cleaned.pop(k, None)
+            cleaned["leader_payment_id"] = leader["payment_id"]
+        return cleaned
+    return body
+
+
 @app.get("/api/allocation-requests/<request_id>")
 def allocation_request_status(request_id):
     response = allocation_recovery.status(
@@ -2132,13 +2228,19 @@ def park_allocation_request(request_id):
     try:
         import uuid
         request_id = str(uuid.UUID(request_id))
-        fingerprint, payload = allocation_recovery.canonical("scan", body, normalize_pid)
+        allocation_recovery.canonical("scan", body, normalize_pid)
     except (ValueError, TypeError, AttributeError):
         return jsonify(error="Invalid request metadata"), 400
     conn = get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL lock_timeout='500ms'")
+            try:
+                resolved_body = _resolve_recovery_body(cur, "scan", body)
+                fingerprint, payload = allocation_recovery.canonical("scan", resolved_body, normalize_pid)
+            except DuplicateEmailError as exc:
+                conn.rollback()
+                return jsonify(error=str(exc)), 409
             cur.execute("SELECT owner,fingerprint FROM public.allocation_requests WHERE request_id=%s", (request_id,))
             row = cur.fetchone()
             if not row:

@@ -1,6 +1,7 @@
 """Validate and import registration CSVs without changing allotment state."""
 
 import csv
+import hashlib
 import io
 import re
 from datetime import datetime, timezone
@@ -15,11 +16,19 @@ HEADERS = (
     "Status", "Registered At",
 )
 SYSTEM_HEADERS = ("QR Generated", "Merged Into")
-REQUIRED_HEADERS = ("Payment ID", "Name", "Total Males", "Total Females")
+REQUIRED_HEADERS = ("Name", "Total Males", "Total Females")
+EMAIL_RE = re.compile(r"^[^@\s/]+@[^@\s/]+\.[^@\s/]+$")
 MAX_LENGTHS = {
     "Payment ID": 50, "Name": 100, "Email": 150, "Team Name": 100,
     "Phone": 15, "Ticket Type": 50, "Status": 30,
 }
+
+
+def derive_payment_id_from_email(email):
+    """Derive a stable, collision-resistant internal Payment ID from a normalized email."""
+    normalized = str(email or "").strip().lower()
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+    return f"email_{digest}"
 
 
 class CsvImportError(ValueError):
@@ -79,6 +88,8 @@ def parse_registration_csv(data):
         if len(headers) != len(set(headers)):
             raise CsvImportError("The CSV has duplicate column names.")
         missing = [name for name in REQUIRED_HEADERS if name not in headers]
+        if "Payment ID" not in headers and "Email" not in headers:
+            missing.append("Email")
         if missing:
             raise CsvImportError("Missing required columns: " + ", ".join(missing) + ".")
         unknown = [name for name in headers if name not in HEADERS + SYSTEM_HEADERS]
@@ -89,6 +100,8 @@ def parse_registration_csv(data):
         records = []
         errors = []
         seen_ids = set()
+        seen_emails = set()
+        has_pid_col = "Payment ID" in headers
         for row_number, raw in enumerate(reader, start=2):
             if row_number - 1 > MAX_CSV_ROWS:
                 raise CsvImportError("CSV may contain at most 10,000 bookings.")
@@ -98,12 +111,23 @@ def parse_registration_csv(data):
             values = {name: str(raw.get(name) or "").strip() for name in HEADERS}
             if not any(values.values()):
                 continue
-            pid, name = values["Payment ID"], values["Name"]
+            pid, name, email = values["Payment ID"], values["Name"], values["Email"]
+            if email:
+                norm_email = email.lower()
+                if not EMAIL_RE.fullmatch(email):
+                    errors.append(f"Row {row_number}: invalid Email '{email}'.")
+                elif norm_email in seen_emails:
+                    errors.append(f"Row {row_number}: duplicate Email {email} in this CSV.")
+                seen_emails.add(norm_email)
             if not pid:
-                errors.append(f"Row {row_number}: Payment ID is required.")
-            elif pid in seen_ids:
-                errors.append(f"Row {row_number}: duplicate Payment ID {pid} in this CSV.")
-            seen_ids.add(pid)
+                if not email:
+                    errors.append(f"Row {row_number}: {'Email' if not has_pid_col else 'Payment ID or Email'} is required.")
+                elif EMAIL_RE.fullmatch(email):
+                    pid = derive_payment_id_from_email(email)
+            if pid:
+                if pid in seen_ids:
+                    errors.append(f"Row {row_number}: duplicate Payment ID {pid} in this CSV.")
+                seen_ids.add(pid)
             if not name:
                 errors.append(f"Row {row_number}: Name is required.")
             for field, length in MAX_LENGTHS.items():

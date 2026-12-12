@@ -7,6 +7,7 @@ Required environment variables (sync is a no-op if not set):
                                (or set GOOGLE_SERVICE_ACCOUNT_FILE to a local .json path)
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -22,6 +23,17 @@ from google.oauth2.service_account import Credentials
 log = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+
+
+def _registration_pid(row):
+    """Return Payment ID if present, else a stable internal ID derived from normalized Email."""
+    pid = str(row.get("Payment ID", "")).strip()
+    if pid:
+        return pid
+    email = str(row.get("Email", "")).strip().lower()
+    if email and "@" in email:
+        return "email_" + hashlib.sha256(email.encode("utf-8")).hexdigest()[:24]
+    return ""
 
 REG_HEADERS = [
     "Payment ID", "Name", "Email", "Team Name", "Phone",
@@ -2891,7 +2903,7 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
             return {"kind": "ignored", "changed": 0, "reason": "Registrations are managed by CSV upload."}
         changed = 0
         for r in recs:
-            pid = str(r.get("Payment ID", "")).strip()
+            pid = _registration_pid(r)
             if not pid:
                 continue
             m_cnt = _to_int(r.get("Total Males"))
@@ -3161,7 +3173,7 @@ def sync_all_from_sheet(conn, include_allocations=True):
         merges = []
         skipped_invalid = 0
         for r in reg_records:
-            pid = str(r.get("Payment ID", "")).strip()
+            pid = _registration_pid(r)
             if not pid:
                 continue
             m_cnt = _to_int(r.get("Total Males"))

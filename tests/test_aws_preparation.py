@@ -194,5 +194,344 @@ class AwsConfigurationTests(unittest.TestCase):
             self.assertIn("bulk_allot_jobs", str(exc.exception))
 
 
+class EmailRegistrationAndQrTests(unittest.TestCase):
+    """Isolated tests for email-only CSV/Sheets import, email QR scan, duplicate rejection, merge, and recovery."""
+
+    def test_csv_and_sheets_import_without_payment_id(self):
+        import registrations_csv
+        csv_bytes = (
+            "Name,Email,Team Name,Phone,Total Males,Total Females\n"
+            "Alice,  Alice@Example.COM ,Team A,9999999999,2,1\n"
+            "Pay Pref,pay_user@example.com,Team P,,1,0\n"
+        ).encode("utf-8")
+        records = registrations_csv.parse_registration_csv(csv_bytes)
+        self.assertEqual(len(records), 2)
+        expected_alice_pid = registrations_csv.derive_payment_id_from_email("alice@example.com")
+        self.assertEqual(records[0]["payment_id"], expected_alice_pid)
+        self.assertTrue(expected_alice_pid.startswith("email_"))
+        self.assertEqual(records[0]["email"], "Alice@Example.COM")
+        self.assertEqual(records[0]["males"], 2)
+        self.assertEqual(records[0]["females"], 1)
+        self.assertEqual(
+            sheets_sync._registration_pid({"Email": "  ALICE@example.com  "}),
+            expected_alice_pid,
+        )
+        self.assertEqual(sheets_sync._registration_pid({"Payment ID": "pay_123", "Email": "a@b.com"}), "pay_123")
+
+        # Duplicate email in CSV (case-insensitive) must be rejected.
+        dup_csv = (
+            "Name,Email,Total Males,Total Females\n"
+            "A,dup@example.com,1,0\n"
+            "B,DUP@example.com,1,0\n"
+        ).encode("utf-8")
+        with self.assertRaises(registrations_csv.CsvImportError):
+            registrations_csv.parse_registration_csv(dup_csv)
+
+        # Missing email when Payment ID column is absent must be rejected.
+        missing_csv = b"Name,Email,Total Males,Total Females\nA,,1,0\n"
+        with self.assertRaises(registrations_csv.CsvImportError):
+            registrations_csv.parse_registration_csv(missing_csv)
+
+    def _make_db(self):
+        import sqlite3
+        raw = sqlite3.connect(":memory:")
+        raw.executescript("""
+            CREATE TABLE Registrations (
+                "Payment ID" TEXT PRIMARY KEY,
+                "Name" TEXT,
+                "Team Name" TEXT,
+                "Email" TEXT,
+                "Total Males" INTEGER,
+                "Total Females" INTEGER,
+                "Merged Into" TEXT,
+                "Phone" TEXT
+            );
+            CREATE TABLE Rooms (
+                "Hostel Name" TEXT,
+                "Room Number" TEXT,
+                "Hostel Type" TEXT,
+                "Capacity" INTEGER,
+                "Bed" INTEGER,
+                "Cleaning" BOOLEAN,
+                "Lock Put" BOOLEAN,
+                "Password" TEXT,
+                edit_frozen BOOLEAN DEFAULT 0,
+                PRIMARY KEY ("Hostel Name", "Room Number")
+            );
+            CREATE TABLE Allocations (
+                "Hostel Name" TEXT,
+                "Room Number" TEXT,
+                "Mem 1" TEXT,
+                "Mem 2" TEXT,
+                "Mem 3" TEXT,
+                "Mem 4" TEXT,
+                "Mem 5" TEXT,
+                PRIMARY KEY ("Hostel Name", "Room Number")
+            );
+            CREATE TABLE allotment_logs (
+                payment_id TEXT PRIMARY KEY,
+                group_name TEXT,
+                leader_name TEXT,
+                email TEXT,
+                total_males INTEGER,
+                total_females INTEGER,
+                merged_members TEXT,
+                rooms_summary TEXT,
+                note TEXT,
+                updated_at TEXT
+            );
+            CREATE TABLE allotment_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payment_id TEXT,
+                action TEXT,
+                rooms_summary TEXT,
+                note TEXT,
+                created_at TEXT
+            );
+            CREATE TABLE counter_displays (
+                counter_id INTEGER PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT 'WAITING',
+                payment_id TEXT,
+                payload_json TEXT,
+                version INTEGER DEFAULT 1,
+                updated_at TEXT
+            );
+            CREATE TABLE allocation_counter_intents (
+                counter_id INTEGER PRIMARY KEY,
+                request_id TEXT,
+                revision INTEGER DEFAULT 0,
+                published_version INTEGER DEFAULT 0
+            );
+            CREATE TABLE allocation_requests (
+                request_id TEXT PRIMARY KEY,
+                owner TEXT,
+                endpoint TEXT,
+                fingerprint TEXT,
+                state TEXT,
+                generation INTEGER DEFAULT 1,
+                payment_id TEXT,
+                counter_id INTEGER,
+                failure TEXT,
+                result TEXT,
+                updated_at TEXT
+            );
+            CREATE TABLE dr_requests (
+                endpoint TEXT,
+                request_id TEXT,
+                fingerprint TEXT,
+                payment_id TEXT,
+                status_code INTEGER,
+                response_json TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                PRIMARY KEY (endpoint, request_id)
+            );
+            CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE sync_state (key TEXT PRIMARY KEY, version INTEGER DEFAULT 0, updated_at TEXT);
+            INSERT INTO sync_state VALUES ('allotments', 1, CURRENT_TIMESTAMP);
+            INSERT INTO counter_displays (counter_id, state, version) VALUES (1, 'WAITING', 1);
+            INSERT INTO Registrations VALUES ('email_alice_derived', 'Alice', 'Team A', 'Alice@Example.COM', 1, 0, NULL, '9999999999');
+            INSERT INTO Registrations VALUES ('pay_bob', 'Bob', 'Team B', 'bob@example.com', 1, 0, NULL, '');
+            INSERT INTO Registrations VALUES ('pay_dup1', 'Dup 1', 'Team D', 'dup@example.com', 1, 0, NULL, '');
+            INSERT INTO Registrations VALUES ('pay_dup2', 'Dup 2', 'Team D', '  DUP@example.com ', 1, 0, NULL, '');
+            INSERT INTO Registrations VALUES ('pay_pref', 'Pay Email', 'Team P', 'pay_user@example.com', 1, 0, NULL, '');
+            INSERT INTO Registrations VALUES ('email_merge_member', 'Friend', 'Team M', 'friend@example.com', 1, 0, NULL, '');
+            INSERT INTO Rooms VALUES ('Hostel 11C', '101', 'Boys', 3, 3, 1, 1, '0482', 0);
+            INSERT INTO Rooms VALUES ('Hostel 11C', '102', 'Boys', 3, 3, 1, 1, '0911', 0);
+        """)
+
+        class CompatCursor:
+            def __init__(self, c):
+                self._c = c
+                self._last = None
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+            def execute(self, sql, params=()):
+                s = sql.replace("public.", "").replace("::jsonb", "")
+                if "to_regclass('public.allocation_requests')" in sql:
+                    self._last = [("allocation_requests", "allocation_counter_intents")]
+                    return self
+                if "pg_try_advisory_lock" in s or "pg_advisory_unlock" in s or "pg_advisory_xact_lock" in s or "SET LOCAL" in s or "SET statement_timeout" in s:
+                    self._last = [(1,)]
+                    return self
+                if "NOW()" in s:
+                    s = s.replace("NOW()", "CURRENT_TIMESTAMP")
+                s = s.replace(" FOR UPDATE", "")
+                if "ANY(%s)" in s:
+                    s = s.replace("= ANY(%s)", "IN ANY(%s)")
+                    idx = 0
+                    new_params = []
+                    parts = s.split("ANY(%s)")
+                    out_sql = [parts[0]]
+                    for part in parts[1:]:
+                        seq = list(params[idx])
+                        idx += 1
+                        if not seq:
+                            out_sql.append("(NULL)")
+                        else:
+                            out_sql.append("(" + ",".join("?" for _ in seq) + ")")
+                            new_params.extend(seq)
+                        out_sql.append(part)
+                    while idx < len(params):
+                        new_params.append(params[idx])
+                        idx += 1
+                    s = "".join(out_sql)
+                    params = tuple(new_params)
+                else:
+                    s = s.replace("%s", "?")
+                if "ON CONFLICT DO NOTHING RETURNING payment_id" in s:
+                    s = s.replace("INSERT INTO dr_requests", "INSERT OR IGNORE INTO dr_requests").split("ON CONFLICT")[0]
+                    self._c.execute(s, params)
+                    self._last = [(params[3],)] if self._c.rowcount else []
+                    return self
+                if "ON CONFLICT(counter_id) DO UPDATE" in s:
+                    self._c.execute("INSERT OR REPLACE INTO allocation_counter_intents (counter_id, request_id, revision, published_version) VALUES (?, ?, COALESCE((SELECT revision FROM allocation_counter_intents WHERE counter_id=?), 0) + 1, NULL)", (params[0], params[1], params[0]))
+                    self._last = None
+                    return self
+                if "ON CONFLICT (payment_id) DO UPDATE" in s:
+                    s = s.replace("INSERT INTO allotment_logs", "INSERT OR REPLACE INTO allotment_logs").split("ON CONFLICT")[0]
+                if "ON CONFLICT (key) DO UPDATE" in s:
+                    s = s.replace("INSERT INTO sync_state", "INSERT OR REPLACE INTO sync_state").split("ON CONFLICT")[0]
+                if "RETURNING version" in s:
+                    s = s.replace("RETURNING version", "")
+                    s = s.replace("version=counter_displays.version+1", "version=COALESCE(version,0)+1")
+                    self._c.execute(s, params)
+                    self._c.execute("SELECT version FROM counter_displays WHERE counter_id=?", (params[0],))
+                    self._last = [self._c.fetchone()]
+                    return self
+                if "RETURNING id" in s:
+                    s = s.replace("RETURNING id", "")
+                    self._c.execute(s, params)
+                    self._last = [(self._c.lastrowid,)]
+                    return self
+                if 'RETURNING "Payment ID"' in s:
+                    s = s.replace('RETURNING "Payment ID"', '')
+                    self._c.execute(s, params)
+                    self._last = self._c.execute('SELECT "Payment ID" FROM Registrations WHERE "Payment ID"=? OR "Merged Into"=?', (params[1], params[2])).fetchall()
+                    return self
+                self._c.execute(s, params)
+                self._last = None
+                return self
+            def fetchone(self):
+                if self._last is not None:
+                    return self._last[0] if self._last else None
+                row = self._c.fetchone()
+                if row and any(isinstance(v, str) and v.startswith('{"ok":') for v in row):
+                    import json as _json
+                    return tuple(_json.loads(v) if isinstance(v, str) and v.startswith('{"ok":') else v for v in row)
+                return row
+            def fetchmany(self, n):
+                return self._c.fetchmany(n)
+            def fetchall(self):
+                if self._last is not None:
+                    return self._last
+                return self._c.fetchall()
+            @property
+            def rowcount(self):
+                return self._c.rowcount
+
+        class CompatConn:
+            def __init__(self, r):
+                self._r = r
+                self.autocommit = False
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+            def transaction(self):
+                return self
+            def cursor(self):
+                return CompatCursor(self._r.cursor())
+            def commit(self):
+                self._r.commit()
+            def rollback(self):
+                self._r.rollback()
+            def close(self):
+                pass
+
+        return raw, CompatConn(raw)
+
+    def test_email_qr_scan_merge_recovery_and_counter_display(self):
+        import uuid
+        import allocation_recovery
+        raw, conn = self._make_db()
+        try:
+            # 1. Emails containing "pay_" must not be truncated as Payment IDs.
+            self.assertEqual(app.normalize_pid("  pay_user@Example.COM  "), "pay_user@example.com")
+            self.assertEqual(app.normalize_pid("https://techfest.org/pass?id=pay_live_0001"), "pay_live_0001")
+
+            req_id = str(uuid.uuid4())
+            dup_req_id = str(uuid.uuid4())
+            with patch.dict(os.environ, {"DISASTER_RECOVERY_ENABLED": "0", "EMAIL_ENABLED": "false"}), \
+                 patch.object(app, "get_conn", return_value=conn), \
+                 patch.object(app.psycopg, "connect", return_value=conn), \
+                 patch.object(app.sheets_sync, "validate_rooms_from_sheet", return_value={"ok": True}), \
+                 patch.object(app.sheets_sync, "is_configured", return_value=False):
+                client = app.app.test_client()
+                with client.session_transaction() as s:
+                    s.update(desk_auth=True, role="operator", counter_id=1, username="op1")
+
+                # 2. Duplicate email rejected with 409 BEFORE allocation_requests insert or room allotment.
+                res_dup = client.post("/api/scan", headers={"X-Request-ID": dup_req_id}, json={"payment_id": "  dup@example.com  "})
+                self.assertEqual(res_dup.status_code, 409)
+                self.assertEqual(raw.execute("SELECT count(*) FROM allocation_requests WHERE request_id=?", (dup_req_id,)).fetchone()[0], 0)
+                self.assertEqual(raw.execute("SELECT count(*) FROM Allocations").fetchone()[0], 0)
+
+                # 3. Android /api/app/merge works with email QRs.
+                res_merge = client.post("/api/app/merge", json={
+                    "leader_payment_id": "alice@example.com",
+                    "member_payment_id": "  FRIEND@example.com ",
+                })
+                self.assertEqual(res_merge.status_code, 200)
+                self.assertTrue(res_merge.get_json()["ok"])
+
+                # 4. Coordinated scan with email QR resolves to internal ID BEFORE recovery fingerprinting.
+                res = client.post("/api/scan", headers={"X-Request-ID": req_id}, json={"payment_id": "  pay_user@Example.COM  "})
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.get_json()["booking"]["payment_id"], "pay_pref")
+
+                row = raw.execute("SELECT state, payment_id, fingerprint FROM allocation_requests WHERE request_id=?", (req_id,)).fetchone()
+                self.assertEqual(row[0], "COMMITTED")
+                self.assertEqual(row[1], "pay_pref")
+                expected_fp, _ = allocation_recovery.canonical("scan", {"payment_id": "pay_pref"}, app.normalize_pid)
+                self.assertEqual(row[2], expected_fp)
+
+                # 5. Safe retry replays COMMITTED receipt without double-allotting.
+                res_replay = client.post("/api/scan", headers={"X-Request-ID": req_id}, json={"payment_id": "pay_pref"})
+                self.assertEqual(res_replay.status_code, 200)
+                self.assertTrue(res_replay.get_json()["recovered"])
+
+                # 6. Conflicting X-Request-ID rejected (409).
+                self.assertEqual(client.post("/api/scan", headers={"X-Request-ID": req_id}, json={"payment_id": "bob@example.com"}).status_code, 409)
+
+                # 7. Allot merged group (Alice + Friend = 2 beds) via email QR and verify counter 1 display.
+                res_alice = client.post("/api/scan", json={"payment_id": "alice@example.com"})
+                self.assertEqual(res_alice.status_code, 200)
+                self.assertEqual(res_alice.get_json()["booking"]["males"], 2)
+                self.assertEqual(res_alice.get_json()["live_counter_id"], 1)
+
+                # 8. Already-allotted email QR returns already=True.
+                res_already = client.post("/api/scan", json={"payment_id": "ALICE@example.com"})
+                self.assertEqual(res_already.status_code, 200)
+                self.assertTrue(res_already.get_json()["already"])
+
+                # 9. Android /api/app/lookup & Payment ID fallback still work.
+                res_lookup = client.post("/api/app/lookup", json={"payment_id": "  BOB@EXAMPLE.COM "})
+                self.assertEqual(res_lookup.status_code, 200)
+                self.assertEqual(res_lookup.get_json()["booking"]["payment_id"], "pay_bob")
+                res_pid = client.post("/api/scan", json={"payment_id": "pay_bob"})
+                self.assertEqual(res_pid.status_code, 200)
+                self.assertEqual(res_pid.get_json()["booking"]["payment_id"], "pay_bob")
+
+                # 10. Live counter display reflects latest allotted booking.
+                res_live = client.get("/api/live/1/state")
+                self.assertEqual(res_live.status_code, 200)
+                self.assertEqual(res_live.get_json()["allotment"]["leader_name"], "Bob")
+        finally:
+            raw.close()
+
+
 if __name__ == "__main__":
     unittest.main()

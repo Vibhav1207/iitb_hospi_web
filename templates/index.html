@@ -245,7 +245,7 @@
             <div class="tf-section-head">
               <div>
                 <h2 class="tf-heading">Desk QR Scanner</h2>
-                <div class="muted">Scan a leader QR or enter a Payment ID to allot rooms directly</div>
+                <div class="muted">Scan a leader QR or enter an email / Payment ID to allot rooms directly</div>
               </div>
             </div>
             <div class="tf-subpanel" id="scanCard">
@@ -257,9 +257,9 @@
                 <div id="reader"></div>
               </div>
               <p class="muted" style="text-align:center;margin-bottom:10px">Point camera at QR, or type / USB-scan
-                Payment ID:</p>
+                email or Payment ID:</p>
               <div class="row" style="max-width:520px;margin:0 auto">
-                <input id="pid" placeholder="pay_live_0001" autocomplete="off" />
+                <input id="pid" placeholder="name@example.com or pay_live_0001" autocomplete="off" />
                 <button type="button" onclick="submitId(document.getElementById('pid').value)">Allot</button>
               </div>
             </div>
@@ -415,14 +415,18 @@
         text => submitId(text), () => { }
       ).catch(() => {
         document.getElementById("reader").innerHTML =
-          '<p class="muted" style="text-align:center;padding:18px">Camera not available here – use the Payment ID box below.</p>';
+          '<p class="muted" style="text-align:center;padding:18px">Camera not available here – use the email / Payment ID box below.</p>';
       });
     }
 
     const pendingKey = "hospi.pendingAllocations.v2:" + {{ recovery_owner | tojson }};
     let pendingAllocation = null, recoveryChecking = false;
     const recoveryResults = new Map(); // Password-bearing results stay in memory only.
-    const normalizePayment = value => (String(value).match(/pay_[A-Za-z0-9_.-]+/i) || [String(value).trim()])[0];
+    const normalizePayment = value => {
+      const trimmed = String(value).trim();
+      if (/^[^@\s/]+@[^@\s/]+\.[^@\s/]+$/.test(trimmed)) return trimmed.toLowerCase();
+      return (trimmed.match(/pay_[A-Za-z0-9_.-]+/i) || [trimmed])[0];
+    };
     function operations() {
       const list = [];
       for (let n = 0; n < localStorage.length; n++) {
