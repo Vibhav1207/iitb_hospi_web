@@ -18,7 +18,7 @@ _worker_running = False
 
 # Hard upper bound: 1 initial attempt + at most 1 retry = 2 total attempts.
 HARD_MAX_ATTEMPTS = 2
-SUBJECT = "Accommodation Confirmed | Techfest IIT Bombay 2026"
+SUBJECT = "Accommodation Allotted | Techfest IIT Bombay 2026"
 CONTACT_EMAIL = "hospitality@techfest.org"
 
 _PERMANENT_SES_ERRORS = frozenset({
@@ -161,171 +161,83 @@ def build_snapshot(booking, rooms):
     }
 
 
-def render_email(snapshot, include_passwords=True, test_mode=False):
-    """Render (subject, text_body, html_body) from an authoritative snapshot."""
+def render_email(snapshot, include_passwords=True, test_mode=False, recipient=None):
+    """Render (subject, text_body, html_body) without network or database access."""
     include_pwd = include_passwords and _flag("EMAIL_INCLUDE_ROOM_PASSWORDS", True)
-    leader = _one_line(snapshot.get("name")) or "Participant"
-    if test_mode:
-        leader = "Test Participant"
-    booking_id = _one_line(snapshot.get("booking_id") or snapshot.get("payment_id")) or "N/A"
-    payment_id = _one_line(snapshot.get("payment_id")) or booking_id
+    leader = "Test Participant" if test_mode else (_one_line(snapshot.get("name")) or "Participant")
+    registered = "[REDACTED IN TEST MODE]" if test_mode else (_one_line(recipient or snapshot.get("email")) or "Not available")
     males = int(snapshot.get("males") or 0)
     females = int(snapshot.get("females") or 0)
     total = int(snapshot.get("total_members") or (males + females))
-    rooms = snapshot.get("rooms") or []
-
     subject = ("[TEST] " if test_mode else "") + SUBJECT
+    e = lambda value: html.escape(str(value if value is not None else ""))
+    groups = {"Male": [], "Female": [], "General": []}
+    for room in snapshot.get("rooms") or []:
+        gender = _gender_label(room.get("type"))
+        groups.get(gender, groups["General"]).append(room)
 
-    # Plain-text fallback
-    txt_lines = [
-        "TECHFEST IIT BOMBAY | 30th Edition (16-18 December 2026)",
-        "ACCOMMODATION CONFIRMED",
-        "",
-        f"Dear {leader},",
-        "",
-        "Your accommodation for Techfest IIT Bombay 2026 has been confirmed.",
-        "",
-        "BOOKING SUMMARY",
-        f"- Booking ID: {booking_id}",
-        f"- Payment ID: {payment_id}",
-        f"- Total Members: {total} ({males} Male, {females} Female)",
-        "",
-        "ALLOCATED ROOMS",
-    ]
-    for r in rooms:
-        beds = int(r.get("mine") or 0)
-        pwd_display = "[REDACTED IN TEST MODE]" if test_mode else (str(r.get("password") or "") if include_pwd else "Collect at hospitality desk")
-        txt_lines.append(
-            f"- {r.get('hostel')} | Room {r.get('room')} | {r.get('type')} | "
-            f"{beds} {'member' if beds == 1 else 'members'} | Room Password: {pwd_display}"
-        )
-    txt_lines += [
-        "",
-        "IMPORTANT: Keep your room lock passwords confidential and share them only with your registered group members.",
-        f"Need help? Contact {CONTACT_EMAIL}",
-        "",
-        "Warm regards,",
-        "Hospitality Team, Techfest IIT Bombay",
-    ]
-    text_body = "\n".join(txt_lines) + "\n"
+    def password(room):
+        if test_mode:
+            return "[REDACTED IN TEST MODE]"
+        if not include_pwd:
+            return "Collect at desk"
+        value = room.get("password")
+        return str(value) if value is not None and str(value) else "Collect at desk"
 
-    # Table-based, inline-CSS, Outlook/Gmail/mobile-compatible HTML
-    e = html.escape
-    room_cards_html = []
-    for r in rooms:
-        beds = int(r.get("mine") or 0)
-        beds_label = f"{beds} {'Member' if beds == 1 else 'Members'} Allocated"
-        pwd_raw = "[REDACTED IN TEST MODE]" if test_mode else (str(r.get("password") or "") if include_pwd else "Collect at desk")
-        room_cards_html.append(
-            "<tr><td style=\"padding:0 0 14px 0;\">"
-            "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
-            "style=\"border:1px solid #D6E0EE;border-radius:8px;background-color:#F8FAFD;border-collapse:separate;\">"
-            "<tr><td style=\"padding:16px 18px;\">"
-            "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\">"
-            "<tr>"
-            f"<td style=\"font-family:Arial,Helvetica,sans-serif;font-size:17px;font-weight:700;color:#0B1F3A;line-height:1.3;\">"
-            f"{e(str(r.get('hostel') or ''))} &mdash; Room {e(str(r.get('room') or ''))}</td>"
-            f"<td align=\"right\" style=\"font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:#1D3E73;"
-            f"text-transform:uppercase;letter-spacing:0.6px;\">{e(str(r.get('type') or ''))}</td>"
-            "</tr>"
-            "</table>"
-            "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"margin-top:10px;\">"
-            "<tr>"
-            "<td style=\"font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#334E68;padding:4px 0;\">"
-            f"Group Allocation: <strong style=\"color:#0B1F3A;\">{e(beds_label)}</strong></td>"
-            "</tr>"
-            "<tr>"
-            "<td style=\"padding-top:8px;\">"
-            "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" "
-            "style=\"background-color:#0B1F3A;border-radius:6px;\">"
-            "<tr><td style=\"padding:8px 14px;font-family:'Courier New',Courier,monospace;font-size:14px;color:#FFFFFF;\">"
-            f"<span style=\"font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#B8C9E2;text-transform:uppercase;letter-spacing:0.8px;\">"
-            f"Room Password:</span> &nbsp;<strong style=\"font-size:16px;letter-spacing:1px;\">{e(pwd_raw)}</strong>"
-            "</td></tr></table>"
-            "</td>"
-            "</tr>"
-            "</table>"
-            "</td></tr></table>"
-            "</td></tr>"
-        )
-
-    cards_block = "".join(room_cards_html) or (
-        "<tr><td style=\"font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#334E68;\">"
-        "No rooms attached to this snapshot.</td></tr>"
-    )
-
-    html_body = (
-        "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" "
-        "\"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">"
-        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head>"
-        "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\" />"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />"
-        f"<title>{e(subject)}</title>"
-        "</head>"
-        "<body style=\"margin:0;padding:0;background-color:#EEF2F7;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;\">"
-        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background-color:#EEF2F7;\">"
-        "<tr><td align=\"center\" style=\"padding:24px 12px;\">"
-        "<table role=\"presentation\" width=\"600\" cellpadding=\"0\" cellspacing=\"0\" "
-        "style=\"width:100%;max-width:600px;background-color:#FFFFFF;border-radius:10px;overflow:hidden;border:1px solid #D6E0EE;\">"
-        # Header
-        "<tr><td style=\"background-color:#0B1F3A;padding:28px 28px 24px 28px;\">"
-        "<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#9FB6D4;"
-        "letter-spacing:1.4px;text-transform:uppercase;\">Techfest IIT Bombay &bull; 30th Edition &bull; 16&ndash;18 December 2026</div>"
-        "<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:24px;font-weight:700;color:#FFFFFF;margin-top:8px;line-height:1.25;\">"
-        "Accommodation Confirmed</div>"
-        "</td></tr>"
-        # Greeting & Summary
-        "<tr><td style=\"padding:24px 28px 8px 28px;font-family:Arial,Helvetica,sans-serif;font-size:15px;color:#1F2D3D;line-height:1.6;\">"
-        f"Dear <strong>{e(leader)}</strong>,<br /><br />"
-        "Your accommodation for <strong>Techfest IIT Bombay 2026</strong> has been confirmed. "
-        "Please review your booking summary and room access details below."
-        "</td></tr>"
-        "<tr><td style=\"padding:12px 28px 18px 28px;\">"
-        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
-        "style=\"background-color:#F4F7FB;border:1px solid #D6E0EE;border-radius:8px;\">"
-        "<tr><td style=\"padding:16px 18px;\">"
-        "<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#1D3E73;"
-        "text-transform:uppercase;letter-spacing:1px;margin-bottom:10px;\">Booking Summary</div>"
-        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
-        "style=\"font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#1F2D3D;\">"
-        f"<tr><td style=\"padding:4px 0;color:#52657A;width:44%;\">Booking ID</td>"
-        f"<td style=\"padding:4px 0;font-weight:700;color:#0B1F3A;\">{e(booking_id)}</td></tr>"
-        f"<tr><td style=\"padding:4px 0;color:#52657A;\">Payment ID</td>"
-        f"<td style=\"padding:4px 0;font-weight:700;color:#0B1F3A;\">{e(payment_id)}</td></tr>"
-        f"<tr><td style=\"padding:4px 0;color:#52657A;\">Total Members</td>"
-        f"<td style=\"padding:4px 0;font-weight:700;color:#0B1F3A;\">{total} "
-        f"({males} Male, {females} Female)</td></tr>"
-        "</table>"
-        "</td></tr></table>"
-        "</td></tr>"
-        # Rooms
-        "<tr><td style=\"padding:4px 28px 10px 28px;\">"
-        "<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:#1D3E73;"
-        "text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;\">Allocated Rooms</div>"
-        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\">"
-        f"{cards_block}"
-        "</table>"
-        "</td></tr>"
-        # Confidentiality note
-        "<tr><td style=\"padding:6px 28px 24px 28px;\">"
-        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
-        "style=\"background-color:#FFF9EB;border-left:4px solid #C68A12;border-radius:4px;\">"
-        "<tr><td style=\"padding:12px 14px;font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#5C4308;line-height:1.5;\">"
-        "<strong>Security Notice:</strong> Please keep your room lock passwords confidential and share them only with your registered group members. "
-        "Carry a valid government/college photo ID for check-in."
-        "</td></tr></table>"
-        "</td></tr>"
-        # Footer
-        "<tr><td style=\"background-color:#F4F7FB;border-top:1px solid #D6E0EE;padding:18px 28px;"
-        "font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#52657A;line-height:1.6;\">"
-        f"Questions or check-in assistance? Email <a href=\"mailto:{e(CONTACT_EMAIL)}\" "
-        f"style=\"color:#1D3E73;font-weight:700;text-decoration:none;\">{e(CONTACT_EMAIL)}</a>.<br />"
-        "Techfest IIT Bombay &bull; Hospitality Desk"
-        "</td></tr>"
-        "</table>"
-        "</td></tr></table>"
-        "</body></html>"
-    )
+    txt = ["ACCOMMODATION ALLOTTED", "Techfest IIT Bombay 2026", "", f"Dear {leader},", "",
+           "Your accommodation for Techfest IIT Bombay 2026 has been successfully allotted.", "",
+           "BOOKING SUMMARY", f"Registered email: {registered}", f"Total members: {total}",
+           f"Boys: {males}", f"Girls: {females}", "", "YOUR ALLOTTED ROOMS"]
+    tables = []
+    for gender, label, dark, light, pale in (
+        ("Male", "Boys Accommodation", "#1d4ed8", "#dbeafe", "#eff6ff"),
+        ("Female", "Girls Accommodation", "#be185d", "#fce7f3", "#fdf2f8"),
+        ("General", "Other Accommodation", "#475569", "#e2e8f0", "#f8fafc"),
+    ):
+        rooms = groups[gender]
+        if not rooms:
+            continue
+        count = sum(int(r.get("mine") or 0) for r in rooms)
+        heading = f"{label} — {count} {'member' if count == 1 else 'members'}"
+        txt.extend(["", heading])
+        rows = []
+        for r in rooms:
+            beds = int(r.get("mine") or 0)
+            pwd = password(r)
+            txt.append(f"- {r.get('hostel') or ''} | Room {r.get('room') or ''} | {beds} members | Password: {pwd}")
+            cells = []
+            for i, value in enumerate((r.get("hostel"), r.get("room"), beds, pwd)):
+                style = f"border-top:1px solid {light};overflow-wrap:anywhere;"
+                if i == 0:
+                    style += f"background:{light};"
+                if i != 2:
+                    style += "font-weight:bold;"
+                cells.append(f'<td style="{style}">{e(value)}</td>')
+            rows.append(f'<tr style="background:{pale}">' + "".join(cells) + '</tr>')
+        tables.append(f'<table width="100%" cellpadding="9" cellspacing="0" style="font-size:13px;margin-bottom:20px;text-align:center;color:{dark};border:1px solid {light};border-collapse:collapse">'
+                      f'<tr><th colspan="4" style="background:{dark};color:white;text-align:left;font-size:15px">{e(heading)}</th></tr>'
+                      f'<tr style="background:{light}"><th>Hostel</th><th>Room No.</th><th>Members</th><th>Password</th></tr>'
+                      + "".join(rows) + '</table>')
+    if not tables:
+        txt.append("No rooms attached to this snapshot.")
+    instructions = "Keep your room passwords confidential and share them only with registered group members. Carry a valid government or college photo ID for check-in."
+    txt.extend(["", "IMPORTANT INSTRUCTIONS", instructions, "", "Hospitality Team · IIT Bombay", CONTACT_EMAIL, "AN AETHERIAL RENAISSANCE · 2026"])
+    text_body = "\n".join(txt) + "\n"
+    room_block = "".join(tables) or "<p>No rooms attached to this snapshot.</p>"
+    html_body = f'''<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(subject)}</title></head>
+<body style="margin:0;background:#eef2f7;font-family:Arial,Helvetica,sans-serif;color:#172033">
+<table cellpadding="0" cellspacing="0" role="presentation" width="100%"><tr><td align="center" style="padding:16px 8px">
+<table cellpadding="0" cellspacing="0" role="presentation" style="width:100%;max-width:600px;background:white" width="600">
+<tr><td style="padding:24px;font-size:15px;line-height:1.5">
+<h1 style="font-size:24px;margin:0 0 18px;color:#172033">Accommodation Allotted</h1>
+<p>Dear {e(leader)},</p><p>Your accommodation for Techfest IIT Bombay 2026 has been successfully allotted. Please find your room allocation and access details below.</p>
+<table role="presentation" width="100%" cellpadding="16" cellspacing="0" style="background:#f1f5f9"><tr><td>
+<small>BOOKING SUMMARY</small><p>Registered email<br><b style="overflow-wrap:anywhere">{e(registered)}</b></p>
+<table role="presentation" width="100%"><tr><td>Total members<br><b>{total}</b></td><td style="color:#1d4ed8">Boys<br><b>{males}</b></td><td style="color:#be185d">Girls<br><b>{females}</b></td></tr></table>
+</td></tr></table><h2 style="font-size:20px">Your allotted rooms</h2>{room_block}
+<table role="presentation" width="100%" cellpadding="14" cellspacing="0" style="background:#fff8e8;color:#854d0e;font-size:13px;line-height:1.5"><tr><td><b>Important instructions</b><br>{e(instructions)}</td></tr></table>
+</td></tr><tr><td style="background:#21191f;color:#e4d5ba;text-align:center;padding:22px"><p>Hospitality Team · IIT Bombay</p><a href="mailto:{e(CONTACT_EMAIL)}" style="color:white">{e(CONTACT_EMAIL)}</a><p style="font-size:11px">AN AETHERIAL RENAISSANCE · 2026</p></td></tr>
+</table></td></tr></table></body></html>'''
     return subject, text_body, html_body
 
 
@@ -561,7 +473,7 @@ def _send_via_ses(recipient, snapshot, event_key, check_current=None):
     elif not valid_recipient(target_recipient):
         raise PermanentSendError("invalid_email_syntax")
 
-    subject, text_body, html_body = render_email(snapshot, include_passwords=True, test_mode=test_mode)
+    subject, text_body, html_body = render_email(snapshot, include_passwords=True, test_mode=test_mode, recipient=recipient)
     from_addr = formataddr((_sender_name(), _sender()))
 
     if check_current:
