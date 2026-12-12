@@ -193,6 +193,20 @@
               <button class="secondary sm" id="registrationsNext" type="button"
                 onclick="changeRegistrationsPage(1)">Next</button>
             </div>
+            {% if is_admin %}
+            <details class="tf-subpanel" id="sesEmailPanel" style="margin-top:16px" ontoggle="if(this.open) loadSesEmailStatus()">
+              <summary>AWS SES Email Delivery Dashboard</summary>
+              <div class="row" style="justify-content:space-between;align-items:center;margin:10px 0;gap:8px;flex-wrap:wrap">
+                <span id="sesEmailMeta" class="muted">Open to load AWS SES outbox metrics.</span>
+                <div class="row" style="gap:8px">
+                  <button class="secondary sm" type="button" onclick="loadSesEmailStatus()">Refresh</button>
+                  <button class="secondary sm" id="sesPauseBtn" type="button" onclick="toggleSesEmailPause()">Pause Delivery</button>
+                </div>
+              </div>
+              <div id="sesEmailCounts" class="muted" style="margin-bottom:10px"></div>
+              <div id="sesEmailJobs" class="muted"></div>
+            </details>
+            {% endif %}
           </div>
 
           <!-- 3. HOSTEL ROOMS LEFT -->
@@ -908,7 +922,7 @@
           `${d.total_bookings} bookings · ${d.total_males + d.total_females} people (${d.total_males} boys, ${d.total_females} girls)`;
         const emailNotice = document.getElementById("registrationsEmailNotice");
         const missingNotices = [];
-        if (!d.email_configured) missingNotices.push("Allocation emails are not configured yet (add SMTP settings and run migrate_allocation_emails.sql).");
+        if (!d.email_configured) missingNotices.push("Allocation emails are not configured yet (configure AWS SES settings and run migrate_allocation_emails_ses.sql).");
         if (!d.whatsapp_configured) missingNotices.push("WhatsApp notices are not configured yet (add Meta Cloud API settings and run migrate_allocation_whatsapp.sql).");
         emailNotice.style.display = missingNotices.length ? "block" : "none";
         if (missingNotices.length) emailNotice.textContent = missingNotices.join(" ");
@@ -937,8 +951,13 @@
                       : val === "failed" ? "Failed"
                         : emptyLabel;
           const emailStatus = !r.allotted ? "—" : !d.email_configured ? "Not configured"
-            : r.email_notice === "sent" ? "Accepted by SMTP server"
-              : formatNotice(r.email_notice, d.email_configured, !r.email ? "No lead email" : "Not queued");
+            : r.email_notice === "sent" ? "Accepted by AWS SES"
+              : r.email_notice === "delivered" ? "Delivered"
+                : r.email_notice === "bounced" ? "Bounced"
+                  : r.email_notice === "uncertain" ? "Uncertain (check SES)"
+                    : r.email_notice === "skipped_missing_email" ? "Skipped (missing email)"
+                      : r.email_notice === "skipped_invalid_email" ? "Skipped (invalid email)"
+                        : formatNotice(r.email_notice, d.email_configured, !r.email ? "No lead email" : "Not queued");
           const waStatus = formatNotice(r.whatsapp_notice, d.whatsapp_configured, !r.phone ? "No lead phone" : "Not queued");
           html += `<tr>
             <td class="mono">${esc(r.payment_id)}</td>
@@ -954,6 +973,74 @@
         box.innerHTML = html + '</tbody></table></div>';
       } catch (e) {
         box.innerHTML = `<div class="banner err">${esc(e.message || e)}</div>`;
+      }
+    }
+
+    let sesEmailPaused = false;
+    async function loadSesEmailStatus() {
+      const meta = document.getElementById("sesEmailMeta");
+      const countsBox = document.getElementById("sesEmailCounts");
+      const jobsBox = document.getElementById("sesEmailJobs");
+      const btn = document.getElementById("sesPauseBtn");
+      if (!meta || !countsBox || !jobsBox) return;
+      try {
+        const d = await fetchJson("/api/admin/email/status");
+        if (!d.ok) throw new Error(d.error || "Failed to load email status.");
+        sesEmailPaused = !!d.paused;
+        if (btn) btn.textContent = sesEmailPaused ? "Resume Delivery" : "Pause Delivery";
+        meta.textContent = `Provider: ${(d.provider || "ses").toUpperCase()} (${d.region || "unset"}) · ${d.enabled ? (d.configured ? "Enabled" : "Incomplete config") : "Disabled"} · ${sesEmailPaused ? "PAUSED" : "Active"} · Max attempts: ${d.max_attempts}${d.test_mode ? " · TEST MODE" : ""}`;
+        const c = d.counts || {};
+        countsBox.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:10px;font-size:12px">
+          <span><b>Total:</b> ${c.total || 0}</span>
+          <span><b>Pending:</b> ${c.pending || 0}</span>
+          <span><b>Sending:</b> ${c.sending || 0}</span>
+          <span><b>SES Accepted:</b> ${c.sent || 0}</span>
+          <span><b>Delivered:</b> ${c.delivered || 0}</span>
+          <span><b>Skipped (Missing):</b> ${c.skipped_missing_email || 0}</span>
+          <span><b>Skipped (Invalid):</b> ${c.skipped_invalid_email || 0}</span>
+          <span><b>Failed:</b> ${c.failed || 0}</span>
+          <span><b>Uncertain:</b> ${c.uncertain || 0}</span>
+          <span><b>Bounced:</b> ${c.bounced || 0}</span>
+          <span><b>Superseded:</b> ${c.superseded || 0}</span>
+        </div>`;
+        const jobs = d.jobs || [];
+        if (!jobs.length) {
+          jobsBox.innerHTML = '<div class="muted">No email notification jobs recorded.</div>';
+          return;
+        }
+        let html = `<div class="table-scroll"><table><thead><tr>
+          <th>Booking / Event</th><th>Recipient</th><th>Provider</th><th>Status</th>
+          <th>Attempts</th><th>Last / Next Attempt</th><th>SES Message ID</th><th>Error</th>
+        </tr></thead><tbody>`;
+        for (const j of jobs) {
+          html += `<tr>
+            <td class="mono">${esc(j.payment_id)}<div class="muted">${esc(j.event_key)}</div></td>
+            <td class="mono">${esc(j.recipient_masked || "—")}</td>
+            <td>${esc(j.provider || "smtp")}</td>
+            <td>${esc(j.status)}</td>
+            <td>${j.attempts}</td>
+            <td class="mono" style="font-size:11px">${esc(j.last_attempt_at || "—")}<br/>${esc(j.next_attempt_at || "—")}</td>
+            <td class="mono" style="font-size:11px">${esc(j.ses_message_id || "—")}</td>
+            <td class="mono" style="font-size:11px">${esc(j.last_error || "—")}</td>
+          </tr>`;
+        }
+        jobsBox.innerHTML = html + '</tbody></table></div>';
+      } catch (e) {
+        meta.textContent = e.message || String(e);
+      }
+    }
+
+    async function toggleSesEmailPause() {
+      try {
+        const d = await fetchJson("/api/admin/email/pause", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paused: !sesEmailPaused })
+        });
+        if (!d.ok) throw new Error(d.error || "Failed to update pause state.");
+        await loadSesEmailStatus();
+      } catch (e) {
+        alert(e.message || String(e));
       }
     }
 

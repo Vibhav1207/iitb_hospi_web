@@ -4,3 +4,4 @@ psycopg-pool
 gunicorn
 gspread
 google-auth
+boto3

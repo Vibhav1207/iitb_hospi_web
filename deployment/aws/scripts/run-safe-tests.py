@@ -13,7 +13,7 @@ if baseline:
     patterns = ["test_hospitality_suite.py"]
 env = {k: v for k, v in os.environ.items() if k.upper() in
        ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
-env.update(DISASTER_RECOVERY_ENABLED="0", BULK_ALLOT_ENABLED="false", SMTP_ENABLED="false",
+env.update(DISASTER_RECOVERY_ENABLED="0", BULK_ALLOT_ENABLED="false", EMAIL_ENABLED="false",
            WHATSAPP_ENABLED="false", LOAD_TEST_MODE="false", SECRET_KEY="isolated-test-only-key",
            DESK_PASSWORD="isolated-password", HOSPITALITY_DEPLOYMENT="test")
 failed = False

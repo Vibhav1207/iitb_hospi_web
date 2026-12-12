@@ -44,7 +44,7 @@ Copy env/hospitality.env.example privately to /etc/hospitality/hospitality.env. 
 
 Preserve the previous effective SECRET_KEY. Transfer explicit old key securely. If absent, compute SHA256 of the EXACT old normalized DATABASE_URL in a private utility and store that digest as new explicit SECRET_KEY; never print/log either value. If unavailable, schedule reauthentication. Signing salts/cookie names are unchanged. Preserve public hostname for cookies and pending localStorage operations.
 
-Restore with the database runbooks. Staging must use synthetic data and an isolated workbook/service account: SMTP_ENABLED=false, WHATSAPP_ENABLED=false, LOAD_TEST_MODE=true. Never start restored data with production Sheets credentials during staging.
+Restore with the database runbooks. Staging must use synthetic data and an isolated workbook/service account: EMAIL_ENABLED=false, WHATSAPP_ENABLED=false, LOAD_TEST_MODE=true. Never start restored data with production Sheets credentials during staging.
 
 ```bash
 sudo bash /opt/hospitality/app/deployment/aws/scripts/deploy.sh --apply
@@ -101,4 +101,4 @@ sudo journalctl -u SERVICE -f
 
 Enable notifications only after credentials and pending/sending queue review. Standalone notification units never import app.py. Readiness precheck validates local DB/config/tables and NORMAL authority; systemd retries failed startup. TimeoutStopSec=135 allows 120s Gunicorn graceful shutdown; daemon jobs can still be interrupted. Drain allocation/bulk/outbox activity before deliberate stop/start. No rolling or HUP reload overlap of embedded dispatchers.
 
-Confirm outbound Google/Meta HTTPS and SMTP connectivity if SMTP is enabled. No external JSON email API exists in the repository; await its actual contract instead of inventing a second transport.
+Confirm outbound Google/Meta/AWS SES HTTPS connectivity and IAM role or SDK credentials if EMAIL_ENABLED=true. Use `EMAIL_TEST_MODE=true` with `EMAIL_TEST_INBOX` before enabling real participant delivery.

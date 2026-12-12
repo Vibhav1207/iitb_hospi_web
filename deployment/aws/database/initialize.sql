@@ -8,6 +8,7 @@
 \ir ../../../migrate_allocation_transfer.sql
 \ir ../../../migrate_counter_displays.sql
 \ir ../../../migrate_allocation_emails.sql
+\ir ../../../migrate_allocation_emails_ses.sql
 \ir ../../../migrate_allocation_whatsapp.sql
 \ir bulk-portable.sql
 \ir ../../../migrate_disaster_recovery.sql

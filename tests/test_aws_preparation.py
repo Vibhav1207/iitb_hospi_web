@@ -22,7 +22,7 @@ def valid_env():
                 DESK_PASSWORD="test-confirmation", ADMIN_PASSWORD_HASH="test-hash",
                 OPERATOR_1_PASSWORD_HASH="test-hash", OPERATOR_2_PASSWORD_HASH="test-hash",
                 OPERATOR_3_PASSWORD_HASH="test-hash", DATABASE_URL="postgresql://hospi_app:test@127.0.0.1/hospi",
-                ALLOCATION_EMAIL_WORKER="standalone", WHATSAPP_WORKER="standalone", SHEETS_SERIALIZE_HTTP="1")
+                ALLOCATION_EMAIL_WORKER_UNUSED="", EMAIL_WORKER="standalone", WHATSAPP_WORKER="standalone", SHEETS_SERIALIZE_HTTP="1")
 
 
 class AwsConfigurationTests(unittest.TestCase):
@@ -35,7 +35,7 @@ class AwsConfigurationTests(unittest.TestCase):
                           {"DATABASE_URL": "postgresql://postgres:private@127.0.0.1/hospi"},
                           {"DATABASE_URL": "postgresql://user:private@remote.example/hospi"},
                           {"RECOVERY_DATABASE_URL": "postgresql://other:private@127.0.0.1/other"},
-                          {"ALLOCATION_EMAIL_WORKER": "embedded"}):
+                          {"EMAIL_WORKER": "embedded"}):
             with self.subTest(overrides=list(overrides)), patch.dict(os.environ, {**valid_env(), **overrides}, clear=True):
                 with self.assertRaises(RuntimeError) as exc:
                     validate_environment()

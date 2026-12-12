@@ -44,7 +44,7 @@ def main():
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")}
     env.update(DATABASE_URL=url, SECRET_KEY="synthetic-isolated-secret-key-1234567890",
                DESK_PASSWORD="synthetic-login", DISASTER_RECOVERY_ENABLED="0", HOSPITALITY_DEPLOYMENT="test",
-               SMTP_ENABLED="false", WHATSAPP_ENABLED="false", BULK_ALLOT_ENABLED="false",
+               EMAIL_ENABLED="false", WHATSAPP_ENABLED="false", BULK_ALLOT_ENABLED="false",
                LOAD_TEST_MODE="true", DB_POOL_MIN="1", DB_POOL_MAX="12", GUNICORN_WORKERS="1", GUNICORN_THREADS="4")
     port = 18080
     with socket.socket() as probe:

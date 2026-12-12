@@ -2350,6 +2350,7 @@ def _bulk_allocate_one(get_conn, payment_id, mode, notifications="deferred"):
         history_id = upsert_allotment_log(cur, booking, rooms)
         # Notification enqueue is independent and remains non-blocking.
         if notifications == "immediate":
+            allocation_emails.enqueue_safely(cur, booking, rooms, history_id)
             allocation_whatsapp.enqueue_safely(cur, booking, rooms, history_id)
         bump_allotments_version(cur)
         if sheets_sync.is_configured():
@@ -2373,7 +2374,7 @@ def admin_test_email():
     if not ident or ident.get("role") != "admin":
         return jsonify(ok=False, error="Administrator access required."), 403
     if not allocation_emails.configured():
-        return jsonify(ok=False, error="SMTP delivery is disabled or incomplete."), 409
+        return jsonify(ok=False, error="AWS SES email delivery is disabled or incomplete."), 409
     body = request.get_json(silent=True) or {}
     recipient = str(body.get("recipient") or "").strip()
     key = str(body.get("idempotency_key") or "").strip()
@@ -2383,20 +2384,71 @@ def admin_test_email():
     try:
         conn = get_conn()
         with conn.cursor() as cur:
-            subject, text = allocation_emails._message(
-                dict(name="Test Participant", team="SMTP configuration test", payment_id="TEST-ONLY"),
-                [dict(hostel="Sample Hostel", room=101, mine=1)])
-            cur.execute("INSERT INTO public.allocation_email_outbox "
-                        "(event_key,payment_id,recipient,subject,body) VALUES (%s,%s,%s,%s,%s) "
-                        "ON CONFLICT (event_key) DO NOTHING",
-                        ("test:" + key, "TEST-ONLY", recipient, "[ADMIN TEST] " + subject, text))
+            snapshot = allocation_emails.build_snapshot(
+                dict(name="Test Participant", team="AWS SES configuration test", payment_id="TEST-ONLY", booking_id="TEST-ONLY", males=1, females=0),
+                [dict(hostel="Sample Hostel", room=101, type="Male", mine=1, password="REDACTED")],
+            )
+            cur.execute(
+                "INSERT INTO public.allocation_email_outbox "
+                "(event_key, payment_id, recipient, subject, body, status, provider, payload_json) "
+                "VALUES (%s, %s, %s, %s, %s, 'pending', 'ses', %s::jsonb) "
+                "ON CONFLICT (event_key) DO NOTHING",
+                ("test:" + key, "TEST-ONLY", recipient, "[ADMIN TEST] " + allocation_emails.SUBJECT, "", json.dumps(snapshot)),
+            )
         conn.commit()
         return jsonify(ok=True, event_key="test:" + key, status="queued"), 202
     except Exception:
         if conn is not None:
             conn.rollback()
-        app.logger.error("Could not queue SMTP test email")
+        app.logger.error("Could not queue AWS SES test email")
         return jsonify(ok=False, error="Could not queue test email."), 503
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.get("/api/admin/email/status")
+def admin_email_status():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if not ident or ident.get("role") != "admin":
+        return jsonify(ok=False, error="Administrator access required."), 403
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            summary = allocation_emails.dashboard_summary(cur)
+        return jsonify(ok=True, **summary)
+    except Exception:
+        app.logger.error("Could not load AWS SES email dashboard")
+        return jsonify(ok=False, error="Could not load email status."), 503
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.post("/api/admin/email/pause")
+def admin_email_pause():
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if not ident or ident.get("role") != "admin":
+        return jsonify(ok=False, error="Administrator access required."), 403
+    body = request.get_json(silent=True) or {}
+    paused = bool(body.get("paused"))
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.app_settings (key, value) VALUES ('email_delivery_paused', %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                ("true" if paused else "false",),
+            )
+        conn.commit()
+        return jsonify(ok=True, paused=paused)
+    except Exception:
+        if conn is not None:
+            conn.rollback()
+        app.logger.error("Could not update email pause state")
+        return jsonify(ok=False, error="Could not update email pause state."), 503
     finally:
         if conn is not None:
             conn.close()

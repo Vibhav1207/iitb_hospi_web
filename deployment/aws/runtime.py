@@ -30,7 +30,7 @@ def validate_environment():
             errors.append(name + " must use a local PostgreSQL URI and non-superuser role")
     if os.environ.get("RECOVERY_DATABASE_URL") and os.environ["RECOVERY_DATABASE_URL"] != os.environ.get("DATABASE_URL"):
         errors.append("AWS RECOVERY_DATABASE_URL must be empty or identical to DATABASE_URL")
-    for name in ("ALLOCATION_EMAIL_WORKER", "WHATSAPP_WORKER"):
+    for name in ("EMAIL_WORKER", "WHATSAPP_WORKER"):
         if os.environ.get(name) != "standalone":
             errors.append(name + " must be standalone")
     if os.environ.get("SHEETS_SERIALIZE_HTTP") != "1":

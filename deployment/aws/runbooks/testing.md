@@ -2,7 +2,7 @@
 
 ## Executed local checks
 
-Run `python deployment/aws/scripts/run-safe-tests.py`. It allows only OS environment essentials, removes integration credentials, disables startup integrations, blocks socket connections, and runs modules separately because the SQLite shim conflicts with real-driver imports. SMTP functions are tested with mocks, never actual delivery. Test-local LOAD_TEST_MODE overrides exercise both guards and mocked send paths.
+Run `python deployment/aws/scripts/run-safe-tests.py`. It allows only OS environment essentials, removes integration credentials, disables startup integrations, blocks socket connections, and runs modules separately because the SQLite shim conflicts with real-driver imports. SES functions are tested with mocks, never actual delivery. Test-local LOAD_TEST_MODE overrides exercise both guards and mocked send paths.
 
 Latest local run: 101 test entries, 50 passed, 31 skipped, 19 failures and one import error. Six new AWS tests pass. Full results and limitations are in ../REPORT.md. Earlier email errors were caused by clear=True test environments removing Windows SystemRoot; test fixture now preserves OS directory variables only. Verified real SSL contexts still require hostname/certificate validation.
 
@@ -46,7 +46,7 @@ On an isolated workbook with synthetic credentials/data, verify:
 | Records | CSV validate/download/upload, source switch, manual correction, merge/subgroups, transfer atomicity, history/dashboard/availability/ETag |
 | Bulk | Two simultaneous start/control/status calls, one dispatcher, one history per assignment, exact progress, pause/resume/cancel, restart between commit and progress update |
 | Sheets | Signed edit/change webhook, replay nonce, old timestamp, freeze/unfreeze, new hostel discovery, allocation-time freshness, manual transfer, outbox stale claims, missed webhook, 429/timeouts, restart retry |
-| Notifications | Mock SMTP/Meta only; unique event key, shared rate/lease, retry/stale assignment, load-test guard, pending/sending restart recovery; external JSON API deferred |
+| Notifications | Mock SES/Meta only; unique event key, shared rate/lease, max 2 attempts, uncertain timeout, load-test guard, pending/sending restart recovery |
 | Process/DB | Stop/start with parked request, terminate worker before/after commit, restart PostgreSQL, verify pool reconnection/session-lock release, verify queued bulk/outbox resume |
 | DR off | No panel/poller/RPC credentials; endpoints fail before external/DB actions; restored NORMAL triggers allow CRUD/transfer/Sheet writes; non-NORMAL startup refuses |
 

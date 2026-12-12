@@ -1,213 +1,505 @@
-"""Durable, asynchronous SMTP notices for newly allotted bookings."""
+"""Durable, independent AWS SES v2 allocation confirmation email worker."""
 
+from contextlib import contextmanager
+from email.utils import formataddr
 import html
+import json
 import logging
 import math
 import os
 import re
-import smtplib
-import ssl
 import threading
 import time
-from contextlib import contextmanager
-from email.message import EmailMessage
-from email.utils import formataddr
 
 
 log = logging.getLogger(__name__)
 _worker_lock = threading.Lock()
 _worker_running = False
-MAX_ATTEMPTS = 8
+
+# Hard upper bound: 1 initial attempt + at most 1 retry = 2 total attempts.
+HARD_MAX_ATTEMPTS = 2
+SUBJECT = "Accommodation Confirmed | Techfest IIT Bombay 2026"
+CONTACT_EMAIL = "hospitality@techfest.org"
+
+_PERMANENT_SES_ERRORS = frozenset({
+    "MessageRejected",
+    "MailFromDomainNotVerifiedException",
+    "InvalidParameterValue",
+    "BadRequestException",
+    "NotFoundException",
+    "SendingPausedException",
+})
 
 
-def _flag(name):
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+def _flag(name, default=False):
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def enabled():
+    """Return True when allocation email queueing/delivery is enabled and not in load-test mode."""
+    return _flag("EMAIL_ENABLED", False) and not _flag("LOAD_TEST_MODE", False)
+
+
+def _provider():
+    return os.environ.get("EMAIL_PROVIDER", "ses").strip().lower() or "ses"
+
+
+def _region():
+    return os.environ.get("AWS_SES_REGION", os.environ.get("AWS_REGION", "")).strip()
 
 
 def _sender():
-    return os.environ.get("SMTP_FROM_EMAIL", os.environ.get("ALLOCATION_EMAIL_FROM", "")).strip()
+    return os.environ.get("AWS_SES_FROM_EMAIL", "").strip()
+
+
+def _sender_name():
+    return os.environ.get("AWS_SES_FROM_NAME", "Techfest Hospitality").strip() or "Techfest Hospitality"
 
 
 def configured():
-    return _flag("SMTP_ENABLED") and not _flag("LOAD_TEST_MODE") and bool(
-        os.environ.get("SMTP_HOST") and _sender())
+    """Return True when SES configuration is complete and email delivery is enabled."""
+    return (
+        enabled()
+        and _provider() == "ses"
+        and bool(_region() and valid_recipient(_sender()))
+    )
+
+
+def max_attempts():
+    raw = os.environ.get("EMAIL_MAX_ATTEMPTS", str(HARD_MAX_ATTEMPTS)).strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = HARD_MAX_ATTEMPTS
+    return max(1, min(HARD_MAX_ATTEMPTS, val))
+
+
+def retry_delay_seconds():
+    raw = os.environ.get("EMAIL_RETRY_DELAY_SECONDS", "30").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 30
+    return max(5, min(300, val))
+
+
+def _timeouts():
+    try:
+        conn_t = max(1.0, float(os.environ.get("EMAIL_CONNECT_TIMEOUT_SECONDS", "3")))
+    except ValueError:
+        conn_t = 3.0
+    try:
+        read_t = max(1.0, float(os.environ.get("EMAIL_READ_TIMEOUT_SECONDS", "5")))
+    except ValueError:
+        read_t = 5.0
+    return conn_t, read_t
+
+
+def _rate():
+    raw = os.environ.get("EMAIL_MAX_PER_SECOND", "5").strip()
+    rate = float(raw)
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError("Invalid EMAIL_MAX_PER_SECOND")
+    return rate
 
 
 def valid_recipient(value):
-    return bool(re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+", str(value or "")))
+    s = str(value or "").strip()
+    if not s or len(s) > 254:
+        return False
+    return bool(re.fullmatch(r"[^@\s,;<>\"'\\]+@[^@\s,;<>\"'\\]+\.[^@\s,;<>\"'\\]{2,}", s))
 
 
-def _html(body):
-    # Escape every participant-controlled value; no remote assets or tracking.
-    paragraphs = "".join("<p style='margin:0 0 16px;white-space:pre-wrap'>" +
-                         html.escape(part) + "</p>" for part in body.split("\n\n"))
-    return ("<!doctype html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'>"
-            "</head><body style='margin:0;background:#edf2f7;font-family:Arial,sans-serif;color:#17243b'>"
-            "<main style='max-width:600px;margin:24px auto;background:white;border-radius:12px;overflow:hidden'>"
-            "<header style='background:#102b55;color:white;padding:24px'><strong style='font-size:26px'>"
-            "TECHFEST</strong><br>IIT Bombay | Hospitality</header>"
-            "<section style='padding:24px;line-height:1.6;overflow-wrap:anywhere'>" + paragraphs +
-            "</section></main></body></html>")
+def mask_email(value):
+    s = str(value or "").strip()
+    if "@" not in s:
+        return "***" if s else ""
+    local, domain = s.split("@", 1)
+    prefix = local[:2] if len(local) > 2 else local[:1]
+    return f"{prefix}***@{domain}"
 
 
 def _one_line(value):
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
-def _message(booking, rooms):
-    leader = _one_line(booking.get("name")) or "Team lead"
-    group = _one_line(booking.get("team")) or leader
-    lines = [
-        f"Hello {leader},", "", "Your Techfest hospitality rooms have been allotted.", "",
-        f"Booking: {group}", f"Payment ID: {booking['payment_id']}",
-        f"Group: {int(booking.get('males') or 0)} boys, {int(booking.get('females') or 0)} girls",
-        "", "Rooms:",
+def _gender_label(raw):
+    val = str(raw or "").strip().lower()
+    if val in ("boys", "male", "m"):
+        return "Male"
+    if val in ("girls", "female", "f"):
+        return "Female"
+    return _one_line(raw) or "General"
+
+
+def build_snapshot(booking, rooms):
+    """Build a JSON-serializable, authoritative notification snapshot at commit time."""
+    room_items = []
+    for r in rooms or []:
+        pwd = "" if r.get("password") is None else str(r.get("password"))
+        room_items.append({
+            "hostel": _one_line(r.get("hostel")),
+            "room": "" if r.get("room") is None else str(r.get("room")).strip(),
+            "type": _gender_label(r.get("type")),
+            "mine": int(r.get("mine") or 0),
+            "password": pwd,
+        })
+    males = int(booking.get("males") or 0)
+    females = int(booking.get("females") or 0)
+    return {
+        "payment_id": str(booking.get("payment_id") or "").strip(),
+        "booking_id": str(booking.get("booking_id") or booking.get("payment_id") or "").strip(),
+        "name": _one_line(booking.get("name")) or "Participant",
+        "team": _one_line(booking.get("team")),
+        "males": males,
+        "females": females,
+        "total_members": males + females,
+        "rooms": room_items,
+    }
+
+
+def render_email(snapshot, include_passwords=True, test_mode=False):
+    """Render (subject, text_body, html_body) from an authoritative snapshot."""
+    include_pwd = include_passwords and _flag("EMAIL_INCLUDE_ROOM_PASSWORDS", True)
+    leader = _one_line(snapshot.get("name")) or "Participant"
+    if test_mode:
+        leader = "Test Participant"
+    booking_id = _one_line(snapshot.get("booking_id") or snapshot.get("payment_id")) or "N/A"
+    payment_id = _one_line(snapshot.get("payment_id")) or booking_id
+    males = int(snapshot.get("males") or 0)
+    females = int(snapshot.get("females") or 0)
+    total = int(snapshot.get("total_members") or (males + females))
+    rooms = snapshot.get("rooms") or []
+
+    subject = ("[TEST] " if test_mode else "") + SUBJECT
+
+    # Plain-text fallback
+    txt_lines = [
+        "TECHFEST IIT BOMBAY | 30th Edition (16-18 December 2026)",
+        "ACCOMMODATION CONFIRMED",
+        "",
+        f"Dear {leader},",
+        "",
+        "Your accommodation for Techfest IIT Bombay 2026 has been confirmed.",
+        "",
+        "BOOKING SUMMARY",
+        f"- Booking ID: {booking_id}",
+        f"- Payment ID: {payment_id}",
+        f"- Total Members: {total} ({males} Male, {females} Female)",
+        "",
+        "ALLOCATED ROOMS",
     ]
-    for room in rooms:
-        beds = int(room.get("mine") or 0)
-        lines.append(f"- {_one_line(room['hostel'])}, room {room['room']} ({beds} {'bed' if beds == 1 else 'beds'})")
-    lines += ["", "Room access: present your Payment ID and photo ID at the hospitality desk. "
-              "Collect room access instructions from the desk before proceeding to your hostel.",
-              "Please keep this email for check-in. Do not share room access credentials.", "",
-              "Hospitality contact: " + _one_line(os.environ.get(
-                  "HOSPITALITY_CONTACT", "Techfest Hospitality desk, IIT Bombay")),
-              "", "Techfest Hospitality | IIT Bombay"]
-    return f"Techfest hospitality room allotment — {group}", "\n".join(lines) + "\n"
+    for r in rooms:
+        beds = int(r.get("mine") or 0)
+        pwd_display = "[REDACTED IN TEST MODE]" if test_mode else (str(r.get("password") or "") if include_pwd else "Collect at hospitality desk")
+        txt_lines.append(
+            f"- {r.get('hostel')} | Room {r.get('room')} | {r.get('type')} | "
+            f"{beds} {'member' if beds == 1 else 'members'} | Room Password: {pwd_display}"
+        )
+    txt_lines += [
+        "",
+        "IMPORTANT: Keep your room lock passwords confidential and share them only with your registered group members.",
+        f"Need help? Contact {CONTACT_EMAIL}",
+        "",
+        "Warm regards,",
+        "Hospitality Team, Techfest IIT Bombay",
+    ]
+    text_body = "\n".join(txt_lines) + "\n"
 
+    # Table-based, inline-CSS, Outlook/Gmail/mobile-compatible HTML
+    e = html.escape
+    room_cards_html = []
+    for r in rooms:
+        beds = int(r.get("mine") or 0)
+        beds_label = f"{beds} {'Member' if beds == 1 else 'Members'} Allocated"
+        pwd_raw = "[REDACTED IN TEST MODE]" if test_mode else (str(r.get("password") or "") if include_pwd else "Collect at desk")
+        room_cards_html.append(
+            "<tr><td style=\"padding:0 0 14px 0;\">"
+            "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
+            "style=\"border:1px solid #D6E0EE;border-radius:8px;background-color:#F8FAFD;border-collapse:separate;\">"
+            "<tr><td style=\"padding:16px 18px;\">"
+            "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\">"
+            "<tr>"
+            f"<td style=\"font-family:Arial,Helvetica,sans-serif;font-size:17px;font-weight:700;color:#0B1F3A;line-height:1.3;\">"
+            f"{e(str(r.get('hostel') or ''))} &mdash; Room {e(str(r.get('room') or ''))}</td>"
+            f"<td align=\"right\" style=\"font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:#1D3E73;"
+            f"text-transform:uppercase;letter-spacing:0.6px;\">{e(str(r.get('type') or ''))}</td>"
+            "</tr>"
+            "</table>"
+            "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"margin-top:10px;\">"
+            "<tr>"
+            "<td style=\"font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#334E68;padding:4px 0;\">"
+            f"Group Allocation: <strong style=\"color:#0B1F3A;\">{e(beds_label)}</strong></td>"
+            "</tr>"
+            "<tr>"
+            "<td style=\"padding-top:8px;\">"
+            "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" "
+            "style=\"background-color:#0B1F3A;border-radius:6px;\">"
+            "<tr><td style=\"padding:8px 14px;font-family:'Courier New',Courier,monospace;font-size:14px;color:#FFFFFF;\">"
+            f"<span style=\"font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#B8C9E2;text-transform:uppercase;letter-spacing:0.8px;\">"
+            f"Room Password:</span> &nbsp;<strong style=\"font-size:16px;letter-spacing:1px;\">{e(pwd_raw)}</strong>"
+            "</td></tr></table>"
+            "</td>"
+            "</tr>"
+            "</table>"
+            "</td></tr></table>"
+            "</td></tr>"
+        )
 
-def eligible(booking):
-    recipient = str(booking.get("email") or "").strip()
-    return configured() and valid_recipient(recipient)
+    cards_block = "".join(room_cards_html) or (
+        "<tr><td style=\"font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#334E68;\">"
+        "No rooms attached to this snapshot.</td></tr>"
+    )
+
+    html_body = (
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" "
+        "\"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">"
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head>"
+        "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\" />"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />"
+        f"<title>{e(subject)}</title>"
+        "</head>"
+        "<body style=\"margin:0;padding:0;background-color:#EEF2F7;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;\">"
+        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background-color:#EEF2F7;\">"
+        "<tr><td align=\"center\" style=\"padding:24px 12px;\">"
+        "<table role=\"presentation\" width=\"600\" cellpadding=\"0\" cellspacing=\"0\" "
+        "style=\"width:100%;max-width:600px;background-color:#FFFFFF;border-radius:10px;overflow:hidden;border:1px solid #D6E0EE;\">"
+        # Header
+        "<tr><td style=\"background-color:#0B1F3A;padding:28px 28px 24px 28px;\">"
+        "<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#9FB6D4;"
+        "letter-spacing:1.4px;text-transform:uppercase;\">Techfest IIT Bombay &bull; 30th Edition &bull; 16&ndash;18 December 2026</div>"
+        "<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:24px;font-weight:700;color:#FFFFFF;margin-top:8px;line-height:1.25;\">"
+        "Accommodation Confirmed</div>"
+        "</td></tr>"
+        # Greeting & Summary
+        "<tr><td style=\"padding:24px 28px 8px 28px;font-family:Arial,Helvetica,sans-serif;font-size:15px;color:#1F2D3D;line-height:1.6;\">"
+        f"Dear <strong>{e(leader)}</strong>,<br /><br />"
+        "Your accommodation for <strong>Techfest IIT Bombay 2026</strong> has been confirmed. "
+        "Please review your booking summary and room access details below."
+        "</td></tr>"
+        "<tr><td style=\"padding:12px 28px 18px 28px;\">"
+        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
+        "style=\"background-color:#F4F7FB;border:1px solid #D6E0EE;border-radius:8px;\">"
+        "<tr><td style=\"padding:16px 18px;\">"
+        "<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:11px;font-weight:700;color:#1D3E73;"
+        "text-transform:uppercase;letter-spacing:1px;margin-bottom:10px;\">Booking Summary</div>"
+        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
+        "style=\"font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#1F2D3D;\">"
+        f"<tr><td style=\"padding:4px 0;color:#52657A;width:44%;\">Booking ID</td>"
+        f"<td style=\"padding:4px 0;font-weight:700;color:#0B1F3A;\">{e(booking_id)}</td></tr>"
+        f"<tr><td style=\"padding:4px 0;color:#52657A;\">Payment ID</td>"
+        f"<td style=\"padding:4px 0;font-weight:700;color:#0B1F3A;\">{e(payment_id)}</td></tr>"
+        f"<tr><td style=\"padding:4px 0;color:#52657A;\">Total Members</td>"
+        f"<td style=\"padding:4px 0;font-weight:700;color:#0B1F3A;\">{total} "
+        f"({males} Male, {females} Female)</td></tr>"
+        "</table>"
+        "</td></tr></table>"
+        "</td></tr>"
+        # Rooms
+        "<tr><td style=\"padding:4px 28px 10px 28px;\">"
+        "<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:12px;font-weight:700;color:#1D3E73;"
+        "text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;\">Allocated Rooms</div>"
+        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\">"
+        f"{cards_block}"
+        "</table>"
+        "</td></tr>"
+        # Confidentiality note
+        "<tr><td style=\"padding:6px 28px 24px 28px;\">"
+        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
+        "style=\"background-color:#FFF9EB;border-left:4px solid #C68A12;border-radius:4px;\">"
+        "<tr><td style=\"padding:12px 14px;font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#5C4308;line-height:1.5;\">"
+        "<strong>Security Notice:</strong> Please keep your room lock passwords confidential and share them only with your registered group members. "
+        "Carry a valid government/college photo ID for check-in."
+        "</td></tr></table>"
+        "</td></tr>"
+        # Footer
+        "<tr><td style=\"background-color:#F4F7FB;border-top:1px solid #D6E0EE;padding:18px 28px;"
+        "font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#52657A;line-height:1.6;\">"
+        f"Questions or check-in assistance? Email <a href=\"mailto:{e(CONTACT_EMAIL)}\" "
+        f"style=\"color:#1D3E73;font-weight:700;text-decoration:none;\">{e(CONTACT_EMAIL)}</a>.<br />"
+        "Techfest IIT Bombay &bull; Hospitality Desk"
+        "</td></tr>"
+        "</table>"
+        "</td></tr></table>"
+        "</body></html>"
+    )
+    return subject, text_body, html_body
 
 
 @contextmanager
 def _bounded_savepoint(cur):
-    # psycopg creates a savepoint inside the already active allotment transaction.
-    # SET LOCAL rolls back on failure. Restore the caller's timeouts on success.
     with cur.connection.transaction():
         cur.execute("SELECT current_setting('statement_timeout'), current_setting('lock_timeout')")
         statement, lock = cur.fetchone()
         cur.execute("SET LOCAL statement_timeout = '250ms'")
         cur.execute("SET LOCAL lock_timeout = '50ms'")
         yield
-        cur.execute("SELECT set_config('statement_timeout', %s, true), "
-                    "set_config('lock_timeout', %s, true)", (statement, lock))
+        cur.execute(
+            "SELECT set_config('statement_timeout', %s, true), "
+            "set_config('lock_timeout', %s, true)",
+            (statement, lock),
+        )
 
 
 def enqueue_safely(cur, booking, rooms, history_id):
-    if not configured():
-        return
-    if not eligible(booking):
-        log.warning("Allocation email skipped event=%s invalid recipient", history_id)
+    """Persist durable email intent inside the allocation transaction without blocking or network I/O."""
+    if not enabled():
         return
     try:
         with _bounded_savepoint(cur):
             enqueue(cur, booking, rooms, history_id)
     except Exception as exc:
-        # Only failures need a marker. Keep operational state out of the audit
-        # trail and do not depend on the failed outbox for recovery.
         try:
             with _bounded_savepoint(cur):
-                cur.execute("INSERT INTO public.app_settings (key,value) VALUES (%s,%s) "
-                            "ON CONFLICT (key) DO NOTHING",
-                            (f"allocation_email_due:{history_id}", booking["payment_id"]))
+                cur.execute(
+                    "INSERT INTO public.app_settings (key, value) VALUES (%s, %s) "
+                    "ON CONFLICT (key) DO NOTHING",
+                    (f"allocation_email_due:{history_id}", booking["payment_id"]),
+                )
         except Exception as marker_error:
-            log.critical("Allocation email intent unavailable event=%s queue_error=%s marker_error=%s",
-                         history_id, type(exc).__name__, type(marker_error).__name__)
+            log.critical(
+                "Allocation email intent unavailable event=%s queue_error=%s marker_error=%s",
+                history_id, type(exc).__name__, type(marker_error).__name__,
+            )
         else:
-            log.error("Allocation email enqueue recovery pending event=%s error=%s",
-                      history_id, type(exc).__name__)
+            log.error(
+                "Allocation email enqueue recovery pending event=%s error=%s",
+                history_id, type(exc).__name__,
+            )
 
 
 def enqueue(cur, booking, rooms, history_id):
-    if not eligible(booking):
+    """Insert an email notification job into allocation_email_outbox without rendering HTML."""
+    if not enabled():
         return False
-    recipient = booking["email"].strip()
-    subject, body = _message(booking, rooms)
+    raw_email = str(booking.get("email") or "").strip()
+    snapshot = build_snapshot(booking, rooms)
+    if not raw_email:
+        status = "skipped_missing_email"
+        last_error = "missing_email"
+    elif not valid_recipient(raw_email):
+        status = "skipped_invalid_email"
+        last_error = "invalid_email_syntax"
+    else:
+        status = "pending"
+        last_error = None
+
     cur.execute(
         "INSERT INTO public.allocation_email_outbox "
-        "(event_key, payment_id, recipient, subject, body) VALUES (%s, %s, %s, %s, %s) "
+        "(event_key, payment_id, recipient, subject, body, status, last_error, provider, payload_json) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, 'ses', %s::jsonb) "
         "ON CONFLICT (event_key) DO NOTHING",
-        (f"allocation:{history_id}", booking["payment_id"], recipient, subject, body),
+        (
+            f"allocation:{history_id}",
+            snapshot["payment_id"],
+            raw_email,
+            SUBJECT,
+            "",
+            status,
+            last_error,
+            json.dumps(snapshot),
+        ),
     )
-    return True
+    return status == "pending"
 
 
 def statuses(cur, roots):
     result = {}
     try:
         with _bounded_savepoint(cur):
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT DISTINCT ON (h.payment_id) h.payment_id, h.id, m.key IS NOT NULL
-                FROM public.allotment_history h LEFT JOIN public.app_settings m
-                  ON m.key='allocation_email_due:' || h.id AND m.value=h.payment_id
-                WHERE h.payment_id = ANY(%s) ORDER BY h.payment_id, h.id DESC
-            """, (roots,))
+                FROM public.allotment_history h
+                LEFT JOIN public.app_settings m
+                  ON m.key = 'allocation_email_due:' || h.id AND m.value = h.payment_id
+                WHERE h.payment_id = ANY(%s)
+                ORDER BY h.payment_id, h.id DESC
+                """,
+                (roots,),
+            )
             latest = {}
             for pid, i, due in cur.fetchall():
                 latest[f"allocation:{i}"] = pid
                 if due:
                     result[pid] = "recovery"
-        with _bounded_savepoint(cur):
-            cur.execute("SELECT event_key, status, last_error='superseded' "
-                        "FROM public.allocation_email_outbox WHERE event_key = ANY(%s)",
-                        (list(latest),))
-            for key, status, stale in cur.fetchall():
-                result[latest[key]] = "superseded" if stale else status
+        if latest:
+            with _bounded_savepoint(cur):
+                cur.execute(
+                    "SELECT event_key, status, last_error = 'superseded' "
+                    "FROM public.allocation_email_outbox WHERE event_key = ANY(%s)",
+                    (list(latest),),
+                )
+                for key, status, stale in cur.fetchall():
+                    result[latest[key]] = "superseded" if stale else status
     except Exception as exc:
         log.error("Allocation email status unavailable error=%s", type(exc).__name__)
     return result
 
 
 def _recovery_snapshot(cur, pid):
-    # One committed snapshot of the final lead, merged registrations and their
-    # occupied beds. Never import the Flask app or initialize a Sheets client.
-    cur.execute("""
+    cur.execute(
+        """
         WITH members AS (
             SELECT "Payment ID" AS pid, "Name", "Team Name", "Email",
                    "Total Males", "Total Females"
             FROM public.registrations
-            WHERE ("Payment ID"=%s AND "Merged Into" IS NULL) OR "Merged Into"=%s
+            WHERE ("Payment ID" = %s AND "Merged Into" IS NULL) OR "Merged Into" = %s
         ), occupied AS (
             SELECT a."Hostel Name", a."Room Number", count(*) AS beds
             FROM public.allocations a
             CROSS JOIN LATERAL unnest(ARRAY[a."Mem 1", a."Mem 2", a."Mem 3",
                                             a."Mem 4", a."Mem 5"]) AS bed(pid)
-            JOIN members m ON m.pid=bed.pid
-            GROUP BY 1,2
+            JOIN members m ON m.pid = bed.pid
+            GROUP BY 1, 2
         )
         SELECT lead."Name", lead."Team Name", lead."Email",
                (SELECT sum("Total Males") FROM members),
                (SELECT sum("Total Females") FROM members),
-               o."Hostel Name", o."Room Number", o.beds
-        FROM members lead CROSS JOIN occupied o
-        WHERE lead.pid=%s ORDER BY 6,7
-    """, (pid, pid, pid))
+               o."Hostel Name", o."Room Number", o.beds,
+               r."Hostel Type", r."Password"
+        FROM members lead
+        CROSS JOIN occupied o
+        JOIN public.rooms r
+          ON r."Hostel Name" = o."Hostel Name" AND r."Room Number" = o."Room Number"
+        WHERE lead.pid = %s
+        ORDER BY 6, 7
+        """,
+        (pid, pid, pid),
+    )
     rows = cur.fetchall()
     if not rows:
         return None, []
     name, team, email, males, females = rows[0][:5]
-    return (dict(payment_id=pid, name=name, team=team, email=email, males=males, females=females),
-            [dict(hostel=r[5], room=r[6], mine=r[7]) for r in rows])
+    return (
+        dict(payment_id=pid, name=name, team=team, email=email, males=males, females=females),
+        [dict(hostel=r[5], room=r[6], mine=r[7], type=r[8], password=r[9]) for r in rows],
+    )
 
 
 def recover(get_conn, after_id=0):
-    """Claim only explicit missed inserts. Never modify or backfill audit history."""
-    if not configured():
+    """Claim only explicit missed inserts. Never modify or backfill historical audit rows."""
+    if not enabled():
         return 0
     recovered = []
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(
+            """
             SELECT h.id, h.payment_id, m.key, l.payment_id IS NOT NULL
             FROM public.app_settings m
             JOIN public.allotment_history h
-              ON m.key='allocation_email_due:' || h.id AND m.value=h.payment_id
-            LEFT JOIN public.allotment_logs l ON l.payment_id=h.payment_id
+              ON m.key = 'allocation_email_due:' || h.id AND m.value = h.payment_id
+            LEFT JOIN public.allotment_logs l ON l.payment_id = h.payment_id
               AND NOT EXISTS (SELECT 1 FROM public.allotment_history newer
-                              WHERE newer.payment_id=h.payment_id AND newer.id>h.id)
-            WHERE starts_with(m.key,'allocation_email_due:') AND h.id > %s
+                              WHERE newer.payment_id = h.payment_id AND newer.id > h.id)
+            WHERE starts_with(m.key, 'allocation_email_due:') AND h.id > %s
             ORDER BY h.id LIMIT 50 FOR UPDATE OF m SKIP LOCKED
-        """, (after_id,))
+            """,
+            (after_id,),
+        )
         batch = cur.fetchall()
         for i, pid, key, current in batch:
             try:
@@ -215,11 +507,9 @@ def recover(get_conn, after_id=0):
                     if current:
                         booking, rooms = _recovery_snapshot(cur, pid)
                         if booking and rooms:
-                            if not enqueue(cur, booking, rooms, i):
-                                log.warning("Allocation email recovery invalid recipient event=%s", i)
-                                continue
+                            enqueue(cur, booking, rooms, i)
                             recovered.append(i)
-                    cur.execute("DELETE FROM public.app_settings WHERE key=%s", (key,))
+                    cur.execute("DELETE FROM public.app_settings WHERE key = %s", (key,))
             except Exception as exc:
                 log.error("Allocation email recovery failed event=%s error=%s", i, type(exc).__name__)
     for event in recovered:
@@ -231,158 +521,333 @@ class Superseded(Exception):
     pass
 
 
-def _send(recipient, subject, body, event_key, check_current=None):
+class AmbiguousSendError(Exception):
+    pass
+
+
+class PermanentSendError(Exception):
+    pass
+
+
+class TemporarySendError(Exception):
+    pass
+
+
+def _ses_client():
+    import boto3
+    from botocore.config import Config
+
+    conn_t, read_t = _timeouts()
+    # max_attempts=1 disables botocore automatic retries so our 2-attempt ceiling is exact.
+    cfg = Config(
+        region_name=_region(),
+        connect_timeout=conn_t,
+        read_timeout=read_t,
+        retries={"max_attempts": 1, "mode": "standard"},
+    )
+    return boto3.client("sesv2", config=cfg)
+
+
+def _send_via_ses(recipient, snapshot, event_key, check_current=None):
     if not configured():
-        raise RuntimeError("SMTP delivery disabled")
-    if _flag("SMTP_TEST_MODE"):
-        recipient = os.environ.get("SMTP_TEST_INBOX", "").strip()
-        if not valid_recipient(recipient):
-            raise ValueError("SMTP_TEST_INBOX must be a single valid address")
-        subject = "[TEST] " + subject
-    sender = _sender()
-    host = os.environ["SMTP_HOST"]
-    msg = EmailMessage()
-    msg["From"] = formataddr((os.environ.get("SMTP_FROM_NAME", os.environ.get("ALLOCATION_EMAIL_FROM_NAME", "Techfest Hospitality")), sender))
-    msg["To"] = recipient
-    msg["Subject"] = subject
-    msg["Message-ID"] = f"<hospi-{event_key.replace(':', '-')}@{sender.split('@')[-1]}>"
-    if host.lower() == "smtp.resend.com":
-        msg["Resend-Idempotency-Key"] = event_key
-    msg.set_content(body)
-    msg.add_alternative(_html(body), subtype="html")
+        raise PermanentSendError("ses_not_configured")
 
-    security = os.environ.get("SMTP_SECURITY", "starttls").lower()
-    if security not in ("starttls", "ssl"):
-        raise ValueError("SMTP_SECURITY must be 'starttls' or 'ssl'.")
-    if host.lower() == "smtp.gmail.com":
-        security = "starttls"
-        if not os.environ.get("SMTP_USERNAME") or not os.environ.get("SMTP_PASSWORD"):
-            raise ValueError("Gmail SMTP requires username and App Password")
-    port = 587 if host.lower() == "smtp.gmail.com" else int(os.environ.get("SMTP_PORT", "465" if security == "ssl" else "587"))
-    client_class = smtplib.SMTP_SSL if security == "ssl" else smtplib.SMTP
-    context = ssl.create_default_context()
-    options = {"context": context} if security == "ssl" else {}
-    with client_class(host, port, timeout=15, **options) as client:
-        if security == "starttls":
-            client.starttls(context=context)
-        username = os.environ.get("SMTP_USERNAME", "")
-        if username:
-            client.login(username, os.environ.get("SMTP_PASSWORD", ""))
-        if check_current:
-            check_current()  # Recheck after slow connect/auth, immediately before DATA.
-        client.send_message(msg)
+    test_mode = _flag("EMAIL_TEST_MODE", True)
+    target_recipient = recipient
+    if test_mode:
+        target_recipient = os.environ.get("EMAIL_TEST_INBOX", "").strip()
+        if not valid_recipient(target_recipient):
+            raise PermanentSendError("invalid_test_inbox")
+    elif not valid_recipient(target_recipient):
+        raise PermanentSendError("invalid_email_syntax")
+
+    subject, text_body, html_body = render_email(snapshot, include_passwords=True, test_mode=test_mode)
+    from_addr = formataddr((_sender_name(), _sender()))
+
+    if check_current:
+        check_current()
+
+    client = _ses_client()
+    safe_tag = re.sub(r"[^A-Za-z0-9_-]", "_", str(event_key))[:64] or "allotment"
+
+    from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError, EndpointConnectionError
+
+    try:
+        resp = client.send_email(
+            FromEmailAddress=from_addr,
+            Destination={"ToAddresses": [target_recipient]},
+            Content={
+                "Simple": {
+                    "Subject": {"Data": subject, "Charset": "UTF-8"},
+                    "Body": {
+                        "Html": {"Data": html_body, "Charset": "UTF-8"},
+                        "Text": {"Data": text_body, "Charset": "UTF-8"},
+                    },
+                }
+            },
+            EmailTags=[
+                {"Name": "app", "Value": "techfest_hospitality"},
+                {"Name": "event_key", "Value": safe_tag},
+            ],
+        )
+        return str(resp.get("MessageId") or "")
+    except ClientError as exc:
+        err = exc.response.get("Error", {})
+        code = str(err.get("Code") or "ClientError")
+        http_status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0)
+        if code in _PERMANENT_SES_ERRORS or (400 <= http_status < 500 and http_status != 429):
+            raise PermanentSendError(f"ses_{code}") from exc
+        raise TemporarySendError(f"ses_{code}") from exc
+    except (ConnectTimeoutError, EndpointConnectionError) as exc:
+        raise TemporarySendError(f"ses_{type(exc).__name__}") from exc
+    except ReadTimeoutError as exc:
+        # Request was transmitted; SES may have already accepted the email.
+        raise AmbiguousSendError(f"ses_{type(exc).__name__}") from exc
+    except Exception as exc:
+        raise AmbiguousSendError(f"ses_{type(exc).__name__}") from exc
 
 
-def _rate():
-    rate = float(os.environ.get("SMTP_MAX_PER_SECOND", "1"))
-    if not math.isfinite(rate) or rate <= 0:
-        raise ValueError("Invalid SMTP_MAX_PER_SECOND")
-    return rate
+def is_paused(cur):
+    cur.execute("SELECT value FROM public.app_settings WHERE key = 'email_delivery_paused'")
+    row = cur.fetchone()
+    return bool(row and str(row[0]).strip().lower() in ("1", "true", "yes"))
 
 
 def _claim(get_conn):
-    # The shared gate uses the existing settings table, independent of web
-    # connections. Reserve only when a job is due. Never sleep under a lock.
-    interval = 1 / _rate()
+    """Claim one due SES job using FOR UPDATE SKIP LOCKED. Never claims legacy provider='smtp' rows."""
+    interval = 1.0 / _rate()
+    cap = max_attempts()
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("UPDATE public.allocation_email_outbox SET status='failed', "
-                    "last_error='retry_exhausted', locked_at=NULL, updated_at=NOW() "
-                    "WHERE attempts >= %s AND (status='pending' OR "
-                    "(status='sending' AND locked_at < NOW() - INTERVAL '2 minutes'))", (MAX_ATTEMPTS,))
-        cur.execute("""
-            SELECT id, event_key, recipient, subject, body, attempts, payment_id
+        if is_paused(cur):
+            return None, 5
+        cur.execute(
+            "UPDATE public.allocation_email_outbox "
+            "SET status = 'failed', last_error = COALESCE(last_error, 'retry_exhausted'), "
+            "    locked_at = NULL, updated_at = NOW() "
+            "WHERE provider = 'ses' AND attempts >= %s "
+            "  AND (status = 'pending' OR (status = 'sending' AND locked_at < NOW() - INTERVAL '2 minutes'))",
+            (cap,),
+        )
+        # Reclaim stale 'sending' leases conservatively: if an attempt crashed after
+        # incrementing attempts, mark uncertain if it already reached cap, else allow retry.
+        cur.execute(
+            """
+            SELECT id, event_key, recipient, subject, body, attempts, payment_id, payload_json
             FROM public.allocation_email_outbox
-            WHERE (status='pending' AND next_attempt_at <= NOW())
-               OR (status='sending' AND locked_at < NOW() - INTERVAL '2 minutes')
-            ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
-        """)
+            WHERE provider = 'ses'
+              AND (
+                    (status = 'pending' AND next_attempt_at <= NOW())
+                 OR (status = 'sending' AND locked_at < NOW() - INTERVAL '2 minutes')
+              )
+            ORDER BY id
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+            """
+        )
         job = cur.fetchone()
         if not job:
             return None, 1
-        cur.execute("""
+        cur.execute(
+            """
             INSERT INTO public.app_settings AS gate (key, value)
             VALUES ('allocation_email_next_send', (extract(epoch FROM clock_timestamp()) + %s)::text)
             ON CONFLICT (key) DO UPDATE SET
-                value=(extract(epoch FROM clock_timestamp()) + %s)::text
+                value = (extract(epoch FROM clock_timestamp()) + %s)::text
             WHERE gate.value::double precision <= extract(epoch FROM clock_timestamp())
             RETURNING key
-        """, (interval, interval))
+            """,
+            (interval, interval),
+        )
         if not cur.fetchone():
-            cur.execute("SELECT value::double precision - extract(epoch FROM clock_timestamp()) "
-                        "FROM public.app_settings WHERE key='allocation_email_next_send'")
-            return None, max(0.01, min(1, cur.fetchone()[0]))
-        cur.execute("SELECT 1 FROM public.allocation_email_outbox WHERE status='sending' "
-                    "AND locked_at >= NOW() - INTERVAL '2 minutes' LIMIT 1")
-        if cur.fetchone():
-            return None, 1
-        daily_limit = int(os.environ.get("SMTP_MAX_PER_DAY", "400"))
-        if daily_limit <= 0:
-            raise ValueError("SMTP_MAX_PER_DAY must be positive")
-        cur.execute("SELECT COALESCE(sum(attempts),0) FROM public.allocation_email_outbox "
-                    "WHERE sent_at > NOW() - INTERVAL '24 hours' "
-                    "OR (attempts > 0 AND updated_at > NOW() - INTERVAL '24 hours')")
-        if cur.fetchone()[0] >= daily_limit:
-            return None, 60
-        cur.execute("UPDATE public.allocation_email_outbox SET status='sending', "
-                    "locked_at=NOW(), attempts=attempts+1, updated_at=NOW() WHERE id=%s", (job[0],))
+            cur.execute(
+                "SELECT value::double precision - extract(epoch FROM clock_timestamp()) "
+                "FROM public.app_settings WHERE key = 'allocation_email_next_send'"
+            )
+            row = cur.fetchone()
+            wait_sec = row[0] if row and row[0] is not None else 0.2
+            return None, max(0.01, min(1.0, float(wait_sec)))
+        cur.execute(
+            "UPDATE public.allocation_email_outbox "
+            "SET status = 'sending', locked_at = NOW(), last_attempt_at = NOW(), "
+            "    attempts = attempts + 1, updated_at = NOW() "
+            "WHERE id = %s",
+            (job[0],),
+        )
+        conn.commit()
         return job, 0
 
 
 def _current(cur, event_key, pid, attempt):
     if event_key.startswith("test:"):
-        cur.execute("SELECT 1 FROM public.allocation_email_outbox WHERE event_key=%s "
-                    "AND status='sending' AND attempts=%s", (event_key, attempt))
+        cur.execute(
+            "SELECT 1 FROM public.allocation_email_outbox "
+            "WHERE event_key = %s AND status = 'sending' AND attempts = %s",
+            (event_key, attempt),
+        )
         if not cur.fetchone():
             raise Superseded()
         return
-    # Reset removes the live log. Both transfer paths write newer history.
-    # Match the claim generation too, so a reclaimed worker cannot finish it.
-    cur.execute("""
+    cur.execute(
+        """
         SELECT 1 FROM public.allocation_email_outbox q
-        JOIN public.allotment_logs l ON l.payment_id=q.payment_id
-        WHERE q.event_key=%s AND q.payment_id=%s AND q.status='sending' AND q.attempts=%s
+        JOIN public.allotment_logs l ON l.payment_id = q.payment_id
+        WHERE q.event_key = %s AND q.payment_id = %s AND q.status = 'sending' AND q.attempts = %s
           AND q.event_key = 'allocation:' || (
-              SELECT max(id) FROM public.allotment_history WHERE payment_id=q.payment_id
+              SELECT max(id) FROM public.allotment_history WHERE payment_id = q.payment_id
           )::text
-    """, (event_key, pid, attempt))
+        """,
+        (event_key, pid, attempt),
+    )
     if not cur.fetchone():
         raise Superseded()
 
 
 def _deliver(get_conn, job):
-    job_id, key, recipient, subject, body, previous, pid = job
+    job_id, key, recipient, subject, body, previous, pid, payload_json = job
     attempt = previous + 1
+    cap = max_attempts()
 
     def check_current():
         with get_conn() as conn, conn.cursor() as cur:
             _current(cur, key, pid, attempt)
 
+    snapshot = payload_json if isinstance(payload_json, dict) else (json.loads(payload_json) if payload_json else None)
     delay = 0
+    message_id = None
+
     try:
-        check_current()
-        _send(recipient, subject, body, key, check_current)
+        if not str(recipient or "").strip():
+            status, error = "skipped_missing_email", "missing_email"
+        elif not valid_recipient(recipient):
+            status, error = "skipped_invalid_email", "invalid_email_syntax"
+        else:
+            check_current()
+            if not snapshot:
+                with get_conn() as conn, conn.cursor() as cur:
+                    booking, rooms = _recovery_snapshot(cur, pid)
+                    if not booking or not rooms:
+                        raise Superseded()
+                    snapshot = build_snapshot(booking, rooms)
+            message_id = _send_via_ses(recipient, snapshot, key, check_current)
+            status, error = "sent", None
+            log.info(
+                "Allocation email accepted by AWS SES event=%s attempt=%d to=%s message_id=%s",
+                key, attempt, mask_email(recipient), message_id,
+            )
     except Superseded:
-        status, error = "failed", "superseded"
+        status, error = "superseded", "superseded"
         log.info("Allocation email superseded event=%s", key)
+    except AmbiguousSendError as exc:
+        status, error = "uncertain", str(exc)[:120]
+        log.warning("Allocation email uncertain outcome event=%s attempt=%d error=%s", key, attempt, error)
+    except PermanentSendError as exc:
+        status, error = "failed", str(exc)[:120]
+        log.warning("Allocation email permanent failure event=%s attempt=%d error=%s", key, attempt, error)
+    except TemporarySendError as exc:
+        error = str(exc)[:120]
+        if attempt >= cap:
+            status = "failed"
+            delay = 0
+        else:
+            status = "pending"
+            delay = retry_delay_seconds()
+        log.warning(
+            "Allocation email temporary failure event=%s attempt=%d status=%s retry_seconds=%d error=%s",
+            key, attempt, status, delay, error,
+        )
     except Exception as exc:
-        # SMTP exceptions can contain recipient addresses and provider text.
-        code = getattr(exc, "smtp_code", None)
-        error = type(exc).__name__ + (f" {code}" if isinstance(code, int) else "")
-        status = "failed" if attempt >= MAX_ATTEMPTS else "pending"
-        delay = min(15 * 2 ** min(previous, 7), 1800) if status == "pending" else 0
-        log.warning("Allocation email event=%s attempt=%d status=%s retry_seconds=%d error=%s",
-                    key, attempt, status, delay, error)
-    else:
-        status, error = "sent", None
-        log.info("Allocation email accepted by SMTP server event=%s attempt=%d", key, attempt)
+        error = f"unexpected_{type(exc).__name__}"
+        status = "uncertain"
+        log.warning("Allocation email unexpected outcome event=%s attempt=%d error=%s", key, attempt, error)
+
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE public.allocation_email_outbox
-            SET status=%s, locked_at=NULL, updated_at=NOW(), last_error=%s,
-                sent_at=CASE WHEN %s THEN NOW() ELSE NULL END,
-                next_attempt_at=NOW() + %s * INTERVAL '1 second'
-            WHERE id=%s AND status='sending' AND attempts=%s
-        """, (status, error, status == "sent", delay, job_id, attempt))
+            SET status = %s,
+                locked_at = NULL,
+                updated_at = NOW(),
+                last_error = %s,
+                ses_message_id = COALESCE(%s, ses_message_id),
+                sent_at = CASE WHEN %s THEN NOW() ELSE sent_at END,
+                next_attempt_at = NOW() + (%s * INTERVAL '1 second')
+            WHERE id = %s AND status = 'sending' AND attempts = %s
+            """,
+            (status, error, message_id, status == "sent", delay, job_id, attempt),
+        )
+        conn.commit()
+
+
+def dashboard_summary(cur, limit=50):
+    """Return sanitized SES outbox metrics and recent rows for the Admin Email Dashboard."""
+    cur.execute(
+        """
+        SELECT
+            count(*),
+            count(*) FILTER (WHERE status = 'pending'),
+            count(*) FILTER (WHERE status = 'sending'),
+            count(*) FILTER (WHERE status = 'sent'),
+            count(*) FILTER (WHERE status = 'delivered'),
+            count(*) FILTER (WHERE status = 'skipped_missing_email'),
+            count(*) FILTER (WHERE status = 'skipped_invalid_email'),
+            count(*) FILTER (WHERE status = 'failed'),
+            count(*) FILTER (WHERE status = 'uncertain'),
+            count(*) FILTER (WHERE status = 'bounced'),
+            count(*) FILTER (WHERE status = 'superseded' OR last_error = 'superseded')
+        FROM public.allocation_email_outbox
+        """
+    )
+    row = cur.fetchone()
+    counts = {
+        "total": row[0],
+        "pending": row[1],
+        "sending": row[2],
+        "sent": row[3],
+        "delivered": row[4],
+        "skipped_missing_email": row[5],
+        "skipped_invalid_email": row[6],
+        "failed": row[7],
+        "uncertain": row[8],
+        "bounced": row[9],
+        "superseded": row[10],
+    }
+    cur.execute(
+        """
+        SELECT id, event_key, payment_id, recipient, status, attempts,
+               last_attempt_at, next_attempt_at, ses_message_id, last_error, provider, updated_at
+        FROM public.allocation_email_outbox
+        ORDER BY id DESC
+        LIMIT %s
+        """,
+        (limit,),
+    )
+    jobs = []
+    for r in cur.fetchall():
+        jobs.append({
+            "id": r[0],
+            "event_key": r[1],
+            "payment_id": r[2],
+            "recipient_masked": mask_email(r[3]),
+            "status": r[4],
+            "attempts": r[5],
+            "last_attempt_at": r[6].isoformat() if r[6] else None,
+            "next_attempt_at": r[7].isoformat() if r[7] else None,
+            "ses_message_id": r[8],
+            "last_error": r[9],
+            "provider": r[10],
+            "updated_at": r[11].isoformat() if r[11] else None,
+        })
+    return {
+        "enabled": enabled(),
+        "configured": configured(),
+        "provider": _provider(),
+        "region": _region(),
+        "paused": is_paused(cur),
+        "max_attempts": max_attempts(),
+        "test_mode": _flag("EMAIL_TEST_MODE", True),
+        "counts": counts,
+        "jobs": jobs,
+    }
 
 
 def send_pending_once(get_conn):
@@ -401,7 +866,10 @@ def _connect():
 
 def run_forever(get_conn=_connect):
     if not configured() or (get_conn is _connect and not os.environ.get("DATABASE_URL")):
-        raise RuntimeError("Configure SMTP_ENABLED, SMTP_HOST, SMTP_FROM_EMAIL and DATABASE_URL")
+        raise RuntimeError(
+            "Configure EMAIL_ENABLED=true, EMAIL_PROVIDER=ses, AWS_SES_REGION, "
+            "AWS_SES_FROM_EMAIL and DATABASE_URL"
+        )
     next_recovery = 0
     after_id = 0
     while True:
@@ -423,9 +891,10 @@ def run_forever(get_conn=_connect):
 
 
 def start_embedded_worker():
-    """Start once at web process initialization. Requests never start or wake it."""
+    """Start only if EMAIL_WORKER=embedded; standalone systemd service is used in AWS."""
     global _worker_running
-    if not configured() or os.environ.get("ALLOCATION_EMAIL_WORKER", "embedded") != "embedded":
+    worker_mode = os.environ.get("EMAIL_WORKER", "standalone").strip().lower()
+    if not configured() or worker_mode != "embedded":
         return
     with _worker_lock:
         if _worker_running:
@@ -441,5 +910,5 @@ def start_embedded_worker():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    os.environ["ALLOCATION_EMAIL_WORKER"] = "standalone"
+    os.environ["EMAIL_WORKER"] = "standalone"
     run_forever()
