@@ -369,17 +369,16 @@ def protect_desk_routes():
     return None
 
 PAY_ID_RE = re.compile(r"pay_[A-Za-z0-9_.-]+", re.IGNORECASE)
+EMAIL_RE = re.compile(r"^[^@\s/]+@[^@\s/]+\.[^@\s/]+$")
 
 
 def normalize_pid(raw):
     """The QR may hold the bare Payment ID, an email address, or a URL / JSON pass containing Payment ID."""
     text = str(raw or "").strip()
-    match = PAY_ID_RE.search(text)
-    if match:
-        return match.group(0)
-    if "@" in text:
+    if EMAIL_RE.fullmatch(text):
         return text.lower()
-    return text
+    match = PAY_ID_RE.search(text)
+    return match.group(0) if match else text
 
 
 @app.errorhandler(Exception)
@@ -1337,7 +1336,8 @@ def public_my_room():
 @app.post("/api/scan")
 @allocation_recovery.coordinated(
     lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
-    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
+    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data),
+    resolve_body=lambda cur, ep, body: _resolve_recovery_body(cur, ep, body))
 def scan():
     timer = _RequestTimer("scan")
     body = request.get_json(silent=True) or {}
@@ -1794,7 +1794,7 @@ def _resolve_booking_by_input(cur, item):
         raw_code = str(item.get("payment_id") or item.get("code") or "").strip()
         query = str(item.get("query") or "").strip()
         if raw_code:
-            if "@" in raw_code and not PAY_ID_RE.search(raw_code):
+            if "@" in raw_code and (EMAIL_RE.fullmatch(raw_code) or not PAY_ID_RE.search(raw_code)):
                 return find_booking_by_email(cur, raw_code), raw_code
             pid = normalize_pid(raw_code)
             return find_booking(cur, pid), pid
@@ -1804,7 +1804,7 @@ def _resolve_booking_by_input(cur, item):
     text = str(item or "").strip()
     if not text:
         return None, ""
-    if "@" in text and not PAY_ID_RE.search(text):
+    if "@" in text and (EMAIL_RE.fullmatch(text) or not PAY_ID_RE.search(text)):
         return find_booking_by_email(cur, text), text
     pid = normalize_pid(text)
     return find_booking(cur, pid), pid
@@ -1813,7 +1813,8 @@ def _resolve_booking_by_input(cur, item):
 @app.route("/api/app/lookup", methods=["POST", "OPTIONS"])
 @allocation_recovery.coordinated(
     lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
-    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
+    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data),
+    resolve_body=lambda cur, ep, body: _resolve_recovery_body(cur, ep, body))
 def app_lookup():
     if request.method == "OPTIONS":
         return ("", 204)
@@ -1873,7 +1874,8 @@ def app_lookup():
 @app.route("/api/app/allot", methods=["POST", "OPTIONS"])
 @allocation_recovery.coordinated(
     lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
-    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
+    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data),
+    resolve_body=lambda cur, ep, body: _resolve_recovery_body(cur, ep, body))
 def app_allot():
     """Allot rooms for a leader (by QR/Payment ID or email) + optional extra groups to merge."""
     if request.method == "OPTIONS":
@@ -2162,6 +2164,41 @@ def _hydrate_allocation_receipt(cur, data):
     return result
 
 
+def _resolve_recovery_body(cur, endpoint, body):
+    """Resolve email QR/lookup inputs to their internal Payment ID before recovery fingerprinting."""
+    if not isinstance(body, dict):
+        return body
+    if endpoint == "scan":
+        raw_input = str(body.get("payment_id") or body.get("email") or body.get("query") or "").strip()
+        booking, _ = _resolve_booking_by_input(cur, body if (body.get("email") or body.get("query")) else raw_input)
+        return {"payment_id": booking["payment_id"]} if booking else {"payment_id": normalize_pid(raw_input)}
+    if endpoint == "app_lookup":
+        booking, _ = _resolve_booking_by_input(cur, body)
+        if not booking:
+            return body
+        cleaned = {k: v for k, v in body.items() if k not in ("payment_id", "code", "email", "query")}
+        cleaned["payment_id"] = booking["payment_id"]
+        return cleaned
+    if endpoint == "app_allot":
+        leader_input = body.get("leader") or {
+            "payment_id": body.get("leader_payment_id") or body.get("code") or "",
+            "email": body.get("leader_email") or "",
+            "query": body.get("query") or "",
+        }
+        leader, _ = _resolve_booking_by_input(cur, leader_input)
+        if not leader:
+            return body
+        cleaned = dict(body)
+        if "leader" in cleaned and isinstance(cleaned["leader"], dict):
+            cleaned["leader"] = {"payment_id": leader["payment_id"]}
+        else:
+            for k in ("leader_email", "query", "code"):
+                cleaned.pop(k, None)
+            cleaned["leader_payment_id"] = leader["payment_id"]
+        return cleaned
+    return body
+
+
 @app.get("/api/allocation-requests/<request_id>")
 def allocation_request_status(request_id):
     response = allocation_recovery.status(
@@ -2178,13 +2215,19 @@ def park_allocation_request(request_id):
     try:
         import uuid
         request_id = str(uuid.UUID(request_id))
-        fingerprint, payload = allocation_recovery.canonical("scan", body, normalize_pid)
+        allocation_recovery.canonical("scan", body, normalize_pid)
     except (ValueError, TypeError, AttributeError):
         return jsonify(error="Invalid request metadata"), 400
     conn = get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL lock_timeout='500ms'")
+            try:
+                resolved_body = _resolve_recovery_body(cur, "scan", body)
+                fingerprint, payload = allocation_recovery.canonical("scan", resolved_body, normalize_pid)
+            except DuplicateEmailError as exc:
+                conn.rollback()
+                return jsonify(error=str(exc)), 409
             cur.execute("SELECT owner,fingerprint FROM public.allocation_requests WHERE request_id=%s", (request_id,))
             row = cur.fetchone()
             if not row:

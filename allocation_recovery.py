@@ -21,7 +21,11 @@ def canonical(endpoint, body, normalize):
         raise ValueError("A JSON object is required")
     # Desk QR wrappers canonicalize to the same Payment ID. Android's full
     # allocation document is bound conservatively; list order remains meaningful.
-    value = {"payment_id": normalize(body.get("payment_id", ""))} if endpoint == "scan" else body
+    if endpoint == "scan":
+        raw_ident = body.get("payment_id") or body.get("email") or body.get("query") or ""
+        value = {"payment_id": normalize(raw_ident)}
+    else:
+        value = body
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), value
 
 
@@ -68,7 +72,7 @@ def commit_result(cur, result, payment_id):
         raise RuntimeError("Allocation receipt fence lost")
 
 
-def coordinated(connect, identity, normalize, hydrate):
+def coordinated(connect, identity, normalize, hydrate, resolve_body=None):
     def decorate(fn):
         @wraps(fn)
         def wrapped(*args, **kwargs):
@@ -107,6 +111,12 @@ def coordinated(connect, identity, normalize, hydrate):
                         return jsonify(ok=False, retryable=False,
                                        error="Network recovery is not configured. Apply the recovery database migration before using request recovery."), 503
                     recovery_stages["schema_check_ms"] = round((time.perf_counter() - schema_started) * 1000, 2)
+                    if resolve_body is not None:
+                        try:
+                            resolved_body = resolve_body(cur, request.endpoint, request.get_json(silent=True))
+                            fingerprint, payload = canonical(request.endpoint, resolved_body, normalize)
+                        except ValueError as exc:
+                            return jsonify(ok=False, error=str(exc)), 409
                     cur.execute("SET statement_timeout='5s'")
                     lock_started = time.perf_counter()
                     if not lock(cur, key):

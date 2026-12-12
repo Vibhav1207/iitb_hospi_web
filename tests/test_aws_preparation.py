@@ -275,6 +275,8 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
                 state TEXT,
                 generation INTEGER DEFAULT 1,
                 payment_id TEXT,
+                counter_id INTEGER,
+                failure TEXT,
                 result TEXT,
                 updated_at TEXT
             );
@@ -297,6 +299,7 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
             INSERT INTO Registrations VALUES ('pay_bob', 'Bob', 'Team B', 'bob@example.com', 1, 0, NULL, '');
             INSERT INTO Registrations VALUES ('pay_dup1', 'Dup 1', 'Team D', 'dup@example.com', 1, 0, NULL, '');
             INSERT INTO Registrations VALUES ('pay_dup2', 'Dup 2', 'Team D', '  DUP@example.com ', 1, 0, NULL, '');
+            INSERT INTO Registrations VALUES ('pay_pref', 'Pay Email', 'Team P', 'pay_user@example.com', 1, 0, NULL, '');
             INSERT INTO Rooms VALUES ('Hostel 11C', '101', 'Boys', 3, 3, 1, 1, '0482', 0);
         """)
 
@@ -304,9 +307,16 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
             def __init__(self, c):
                 self._c = c
                 self._last = None
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
             def execute(self, sql, params=()):
-                s = sql.replace("public.", "")
-                if "pg_advisory_xact_lock" in s or "SET LOCAL" in s:
+                s = sql.replace("public.", "").replace("::jsonb", "")
+                if "to_regclass('public.allocation_requests')" in sql:
+                    self._last = [("allocation_requests", "allocation_counter_intents")]
+                    return self
+                if "pg_try_advisory_lock" in s or "pg_advisory_unlock" in s or "pg_advisory_xact_lock" in s or "SET LOCAL" in s or "SET statement_timeout" in s:
                     self._last = [(1,)]
                     return self
                 if "NOW()" in s:
@@ -334,6 +344,13 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
                     params = tuple(new_params)
                 else:
                     s = s.replace("%s", "?")
+                if "ON CONFLICT(counter_id) DO UPDATE" in s:
+                    s = s.replace("INSERT INTO allocation_counter_intents", "INSERT OR REPLACE INTO allocation_counter_intents").split("ON CONFLICT")[0]
+                    s = s.replace(")", ", revision, published_version)")
+                    # Simpler: handle allocation_counter_intents upsert directly
+                    self._c.execute("INSERT OR REPLACE INTO allocation_counter_intents (counter_id, request_id, revision, published_version) VALUES (?, ?, COALESCE((SELECT revision FROM allocation_counter_intents WHERE counter_id=?), 0) + 1, NULL)", (params[0], params[1], params[0]))
+                    self._last = None
+                    return self
                 if "ON CONFLICT (payment_id) DO UPDATE" in s:
                     s = s.replace("INSERT INTO allotment_logs", "INSERT OR REPLACE INTO allotment_logs").split("ON CONFLICT")[0]
                 if "ON CONFLICT (key) DO UPDATE" in s:
@@ -370,8 +387,18 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
         class CompatConn:
             def __init__(self, r):
                 self._r = r
+                self.autocommit = False
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+            def transaction(self):
+                return self
             def cursor(self):
                 return CompatCursor(self._r.cursor())
+            @property
+            def rowcount(self):
+                return self._r.total_changes
             def commit(self):
                 self._r.commit()
             def rollback(self):
@@ -441,6 +468,62 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
                 self.assertIn("name@example.com or pay_live_0001", html)
                 self.assertIn("hospi.pendingAllocations.v2:", html)
                 self.assertIn("/api/allocation-requests/", html)
+        finally:
+            raw.close()
+
+    def test_coordinated_recovery_with_email_and_pay_prefix_email(self):
+        import json, uuid
+        import allocation_recovery
+        raw, conn = self._make_db()
+        try:
+            # 1. Emails containing "pay_" must not be truncated as Payment IDs.
+            self.assertEqual(app.normalize_pid("  pay_user@Example.COM  "), "pay_user@example.com")
+            self.assertEqual(app.normalize_pid("https://techfest.org/pass?id=pay_live_0001"), "pay_live_0001")
+
+            req_id = str(uuid.uuid4())
+            dup_req_id = str(uuid.uuid4())
+            with patch.dict(os.environ, {"DISASTER_RECOVERY_ENABLED": "0", "EMAIL_ENABLED": "false"}), \
+                 patch.object(app, "get_conn", return_value=conn), \
+                 patch.object(app.psycopg, "connect", return_value=conn), \
+                 patch.object(app.sheets_sync, "validate_rooms_from_sheet", return_value={"ok": True}), \
+                 patch.object(app.sheets_sync, "is_configured", return_value=False):
+                client = app.app.test_client()
+                with client.session_transaction() as s:
+                    s.update(desk_auth=True, role="operator", counter_id=1, username="op1")
+
+                # 2. Duplicate email rejected BEFORE creating allocation_requests row or allocating rooms.
+                res_dup = client.post("/api/scan", headers={"X-Request-ID": dup_req_id}, json={"payment_id": "dup@example.com"})
+                self.assertEqual(res_dup.status_code, 409)
+                self.assertEqual(raw.execute("SELECT count(*) FROM allocation_requests WHERE request_id=?", (dup_req_id,)).fetchone()[0], 0)
+                self.assertEqual(raw.execute("SELECT count(*) FROM Allocations").fetchone()[0], 0)
+
+                # 3. Coordinated scan with pay_user@example.com resolves to pay_pref BEFORE recovery fingerprinting.
+                res = client.post("/api/scan", headers={"X-Request-ID": req_id}, json={"payment_id": "  pay_user@Example.COM  "})
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.get_json()["booking"]["payment_id"], "pay_pref")
+
+                row = raw.execute("SELECT state, payment_id, fingerprint FROM allocation_requests WHERE request_id=?", (req_id,)).fetchone()
+                self.assertEqual(row[0], "COMMITTED")
+                self.assertEqual(row[1], "pay_pref")
+                expected_fp, _ = allocation_recovery.canonical("scan", {"payment_id": "pay_pref"}, app.normalize_pid)
+                self.assertEqual(row[2], expected_fp)
+
+                # 4. Safe retry with the same X-Request-ID using Payment ID replays the COMMITTED receipt.
+                res_replay = client.post("/api/scan", headers={"X-Request-ID": req_id}, json={"payment_id": "pay_pref"})
+                self.assertEqual(res_replay.status_code, 200)
+                replay_body = res_replay.get_json()
+                self.assertTrue(replay_body["ok"])
+                self.assertTrue(replay_body["recovered"])
+                self.assertEqual(replay_body["booking"]["payment_id"], "pay_pref")
+
+                # 5. Reusing X-Request-ID for a different booking conflicts (409).
+                res_conflict = client.post("/api/scan", headers={"X-Request-ID": req_id}, json={"payment_id": "bob@example.com"})
+                self.assertEqual(res_conflict.status_code, 409)
+
+                # 6. Parking with email matches the resolved pay_pref fingerprint cleanly.
+                res_park = client.post(f"/api/allocation-requests/{req_id}/park", json={"payment_id": "pay_user@example.com"})
+                self.assertEqual(res_park.status_code, 200)
+                self.assertTrue(res_park.get_json()["ok"])
         finally:
             raw.close()
 
