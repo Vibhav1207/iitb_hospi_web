@@ -378,11 +378,18 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
             def fetchone(self):
                 if self._last is not None:
                     return self._last[0] if self._last else None
-                return self._c.fetchone()
+                row = self._c.fetchone()
+                if row and any(isinstance(v, str) and v.startswith('{"ok":') for v in row):
+                    import json as _json
+                    return tuple(_json.loads(v) if isinstance(v, str) and v.startswith('{"ok":') else v for v in row)
+                return row
             def fetchmany(self, n):
                 return self._c.fetchmany(n)
             def fetchall(self):
                 return self._c.fetchall()
+            @property
+            def rowcount(self):
+                return self._c.rowcount
 
         class CompatConn:
             def __init__(self, r):
