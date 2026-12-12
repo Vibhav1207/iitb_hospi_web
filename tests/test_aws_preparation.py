@@ -195,7 +195,7 @@ class AwsConfigurationTests(unittest.TestCase):
 
 
 class EmailQrLookupAndScanTests(unittest.TestCase):
-    """Isolated SQLite-backed tests for email QR scanning, duplicate rejection, and Payment ID fallback."""
+    """Isolated SQLite-backed tests for email QR scanning, duplicate rejection, counter display, and Payment ID fallback."""
 
     def _make_db(self):
         import sqlite3
@@ -208,7 +208,8 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
                 "Email" TEXT,
                 "Total Males" INTEGER,
                 "Total Females" INTEGER,
-                "Merged Into" TEXT
+                "Merged Into" TEXT,
+                "Phone" TEXT
             );
             CREATE TABLE Rooms (
                 "Hostel Name" TEXT,
@@ -252,13 +253,50 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
                 note TEXT,
                 created_at TEXT
             );
+            CREATE TABLE counter_displays (
+                counter_id INTEGER PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT 'WAITING',
+                payment_id TEXT,
+                payload_json TEXT,
+                version INTEGER DEFAULT 1,
+                updated_at TEXT
+            );
+            CREATE TABLE allocation_counter_intents (
+                counter_id INTEGER PRIMARY KEY,
+                request_id TEXT,
+                revision INTEGER DEFAULT 0,
+                published_version INTEGER DEFAULT 0
+            );
+            CREATE TABLE allocation_requests (
+                request_id TEXT PRIMARY KEY,
+                owner TEXT,
+                endpoint TEXT,
+                fingerprint TEXT,
+                state TEXT,
+                generation INTEGER DEFAULT 1,
+                payment_id TEXT,
+                result TEXT,
+                updated_at TEXT
+            );
+            CREATE TABLE dr_requests (
+                endpoint TEXT,
+                request_id TEXT,
+                fingerprint TEXT,
+                payment_id TEXT,
+                status_code INTEGER,
+                response_json TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                PRIMARY KEY (endpoint, request_id)
+            );
             CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE sync_state (key TEXT PRIMARY KEY, version INTEGER DEFAULT 0, updated_at TEXT);
             INSERT INTO sync_state VALUES ('allotments', 1, CURRENT_TIMESTAMP);
-            INSERT INTO Registrations VALUES ('pay_alice', 'Alice', 'Team A', 'Alice@Example.COM', 1, 0, NULL);
-            INSERT INTO Registrations VALUES ('pay_bob', 'Bob', 'Team B', 'bob@example.com', 1, 0, NULL);
-            INSERT INTO Registrations VALUES ('pay_dup1', 'Dup 1', 'Team D', 'dup@example.com', 1, 0, NULL);
-            INSERT INTO Registrations VALUES ('pay_dup2', 'Dup 2', 'Team D', '  DUP@example.com ', 1, 0, NULL);
+            INSERT INTO counter_displays (counter_id, state, version) VALUES (1, 'WAITING', 1);
+            INSERT INTO Registrations VALUES ('pay_alice', 'Alice', 'Team A', 'Alice@Example.COM', 1, 0, NULL, '');
+            INSERT INTO Registrations VALUES ('pay_bob', 'Bob', 'Team B', 'bob@example.com', 1, 0, NULL, '');
+            INSERT INTO Registrations VALUES ('pay_dup1', 'Dup 1', 'Team D', 'dup@example.com', 1, 0, NULL, '');
+            INSERT INTO Registrations VALUES ('pay_dup2', 'Dup 2', 'Team D', '  DUP@example.com ', 1, 0, NULL, '');
             INSERT INTO Rooms VALUES ('Hostel 11C', '101', 'Boys', 3, 3, 1, 1, '0482', 0);
         """)
 
@@ -268,13 +306,13 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
                 self._last = None
             def execute(self, sql, params=()):
                 s = sql.replace("public.", "")
-                if "pg_advisory_xact_lock" in s:
+                if "pg_advisory_xact_lock" in s or "SET LOCAL" in s:
                     self._last = [(1,)]
                     return self
                 if "NOW()" in s:
                     s = s.replace("NOW()", "CURRENT_TIMESTAMP")
+                s = s.replace(" FOR UPDATE", "")
                 if "ANY(%s)" in s:
-                    # Expand = ANY(%s) to IN (...) for SQLite
                     s = s.replace("= ANY(%s)", "IN ANY(%s)")
                     idx = 0
                     new_params = []
@@ -300,6 +338,18 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
                     s = s.replace("INSERT INTO allotment_logs", "INSERT OR REPLACE INTO allotment_logs").split("ON CONFLICT")[0]
                 if "ON CONFLICT (key) DO UPDATE" in s:
                     s = s.replace("INSERT INTO sync_state", "INSERT OR REPLACE INTO sync_state").split("ON CONFLICT")[0]
+                if "ON CONFLICT DO NOTHING RETURNING payment_id" in s:
+                    s = s.replace("INSERT INTO dr_requests", "INSERT OR IGNORE INTO dr_requests").split("ON CONFLICT")[0]
+                    self._c.execute(s, params)
+                    self._last = [(params[3],)] if self._c.rowcount else []
+                    return self
+                if "RETURNING version" in s:
+                    s = s.replace("RETURNING version", "")
+                    s = s.replace("version=counter_displays.version+1", "version=COALESCE(version,0)+1")
+                    self._c.execute(s, params)
+                    self._c.execute("SELECT version FROM counter_displays WHERE counter_id=?", (params[0],))
+                    self._last = [self._c.fetchone()]
+                    return self
                 if "RETURNING id" in s:
                     s = s.replace("RETURNING id", "")
                     self._c.execute(s, params)
@@ -332,15 +382,21 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
         return raw, CompatConn(raw)
 
     def test_email_qr_scan_duplicate_rejection_and_payment_id_fallback(self):
+        import allocation_recovery
         raw, conn = self._make_db()
         try:
+            # 0. Recovery canonical fingerprint matches regardless of email case/whitespace.
+            fp1, _ = allocation_recovery.canonical("scan", {"payment_id": "  Alice@Example.COM  "}, app.normalize_pid)
+            fp2, _ = allocation_recovery.canonical("scan", {"payment_id": "alice@example.com"}, app.normalize_pid)
+            self.assertEqual(fp1, fp2)
+
             with patch.dict(os.environ, {"DISASTER_RECOVERY_ENABLED": "0", "EMAIL_ENABLED": "false"}), \
                  patch.object(app, "get_conn", return_value=conn), \
                  patch.object(app.sheets_sync, "validate_rooms_from_sheet", return_value={"ok": True}), \
                  patch.object(app.sheets_sync, "is_configured", return_value=False):
                 client = app.app.test_client()
                 with client.session_transaction() as s:
-                    s.update(desk_auth=True, role="operator", username="op1")
+                    s.update(desk_auth=True, role="operator", counter_id=1, username="op1")
 
                 # 1. Duplicate email must fail with 409 and allocate 0 rooms.
                 res_dup = client.post("/api/scan", json={"payment_id": "  dup@example.com  "})
@@ -349,30 +405,39 @@ class EmailQrLookupAndScanTests(unittest.TestCase):
                 self.assertIn("Multiple registrations", res_dup.get_json()["error"])
                 self.assertEqual(raw.execute("SELECT count(*) FROM Allocations").fetchone()[0], 0)
 
-                # 2. Email QR scan (case-insensitive + whitespace) resolves to pay_alice and allots.
+                # 2. Email QR scan resolves to pay_alice, allots, and updates counter 1 display.
                 res_email = client.post("/api/scan", json={"payment_id": "  alice@example.com  "})
                 self.assertEqual(res_email.status_code, 200)
                 body_email = res_email.get_json()
                 self.assertTrue(body_email["ok"])
                 self.assertEqual(body_email["booking"]["payment_id"], "pay_alice")
                 self.assertEqual(body_email["rooms"][0]["hostel"], "Hostel 11C")
+                self.assertEqual(body_email["live_counter_id"], 1)
 
-                # 3. Android /api/app/lookup supports email in both email and payment_id fields, and rejects duplicates.
+                # 3. Already-allotted email QR returns already=True without double-allotting.
+                res_already = client.post("/api/scan", json={"payment_id": "ALICE@example.com"})
+                self.assertEqual(res_already.status_code, 200)
+                self.assertTrue(res_already.get_json()["already"])
+
+                # 4. Android /api/app/lookup supports email in both email and payment_id fields, and rejects duplicates.
                 res_lookup = client.post("/api/app/lookup", json={"payment_id": "  BOB@EXAMPLE.COM "})
                 self.assertEqual(res_lookup.status_code, 200)
                 self.assertEqual(res_lookup.get_json()["booking"]["payment_id"], "pay_bob")
+                self.assertEqual(client.post("/api/app/lookup", json={"email": "dup@example.com"}).status_code, 409)
 
-                res_lookup_dup = client.post("/api/app/lookup", json={"email": "dup@example.com"})
-                self.assertEqual(res_lookup_dup.status_code, 409)
-
-                # 4. Backward compatibility: Payment ID QR still works.
+                # 5. Backward compatibility: Payment ID QR still works.
                 res_pid = client.post("/api/scan", json={"payment_id": "pay_bob"})
                 self.assertEqual(res_pid.status_code, 200)
                 self.assertTrue(res_pid.get_json()["ok"])
                 self.assertEqual(res_pid.get_json()["booking"]["payment_id"], "pay_bob")
 
-                # 5. Recovery & updated scanner UI placeholders remain intact in template.
-                html = (ROOT / "templates/index.html").read_text(encoding="utf-8")
+                # 6. Counter display API reflects latest allotted booking.
+                res_live = client.get("/api/live/1/state")
+                self.assertEqual(res_live.status_code, 200)
+                self.assertEqual(res_live.get_json()["allotment"]["leader_name"], "Bob")
+
+                # 7. Recovery & updated scanner UI placeholders remain intact.
+                html = client.get("/desk").get_data(as_text=True)
                 self.assertIn("name@example.com or pay_live_0001", html)
                 self.assertIn("hospi.pendingAllocations.v2:", html)
                 self.assertIn("/api/allocation-requests/", html)
