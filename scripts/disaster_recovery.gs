@@ -254,7 +254,6 @@ function drReference(name,headers,data) {
 function drValidate(gen,rows) {
   var book = SpreadsheetApp.getActive();
   var rooms = new Map(), leaders = new Map(), limits = new Map(), used = new Map(), seen = new Set();
-  var ready = PropertiesService.getDocumentProperties().getProperty('dr_only_ready') !== 'false';
   drRows(book.getSheetByName('DR Rooms '+gen)).forEach(function(r) {rooms.set(JSON.stringify([r[0],Number(r[1])]),r);});
   drRows(book.getSheetByName('DR Groups '+gen)).forEach(function(r) {
     var root = r[3] || r[0], counts = limits.get(root) || [0,0];
@@ -267,7 +266,8 @@ function drValidate(gen,rows) {
     var members = r.slice(2,7).filter(String);
     if (!room || seen.has(key)) throw Error('Unknown or duplicate room '+key);
     seen.add(key);
-    if (members.length > Number(room[3]) || (members.length && ready && String(room[4]).toLowerCase()!=='true'))
+    var beds = Number(room[3]);
+    if (members.length && (!Number.isInteger(beds) || beds <= 0 || members.length > beds || String(room[4]).toLowerCase()!=='true'))
       throw Error('Ineligible or overbooked room '+key);
     if (r[7] && (String(r[7]).trim().toUpperCase()!=='DELETE' || members.length))
       throw Error('DELETE requires an empty room row');

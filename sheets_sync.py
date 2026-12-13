@@ -1260,15 +1260,6 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
         except (TypeError, ValueError):
             pass
 
-    only_ready = True
-    try:
-        cur.execute("SELECT value FROM public.app_settings WHERE key = 'only_ready_rooms'")
-        row = cur.fetchone()
-        if row is not None:
-            only_ready = str(row[0]).strip().lower() in ("1", "true", "yes")
-    except Exception:
-        pass
-
     # Room inventory and current committed allocations (authoritative base).
     cur.execute(
         'SELECT "Hostel Name", "Room Number", "Hostel Type", "Capacity", "Bed", '
@@ -1278,7 +1269,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
     for row in cur.fetchall():
         key = (str(row[0]).strip(), _to_int(row[1], default=-1))
         cap_raw = _to_int(row[3], default=0)
-        bed_raw = _to_int(row[4], default=cap_raw) if row[4] is not None else cap_raw
+        bed_raw = max(0, _to_int(row[4], default=0))
         rooms[key] = {
             "type": str(row[2] or "").strip(),
             "capacity": cap_raw,
@@ -1350,10 +1341,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
             errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is not in the validated hostel inventory"})
             continue
         meta = rooms[key]
-        if only_ready and (
-            not meta["cleaning"] or not meta["lock_put"]
-            or meta["bed"] <= 0
-        ):
+        if mems and (not meta["cleaning"] or not meta["lock_put"] or meta["bed"] <= 0):
             errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is not eligible (Cleaning / Lock Put / Bed count)"})
             continue
         for pid in mems:
@@ -1541,7 +1529,7 @@ def _compute_full_rooms(cur):
         if not hostel or room_no < 0:
             continue
         cap_raw = _to_int(row[2], default=0)
-        bed_val = _to_int(row[3], default=cap_raw) if row[3] is not None else cap_raw
+        bed_val = max(0, _to_int(row[3], default=0))
         eff_cap = max(0, min(cap_raw, bed_val, 5))
         used = sum(1 for m in row[4:9] if m)
         if eff_cap > 0 and used >= eff_cap:
@@ -2520,7 +2508,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         existing[key] = {
             "type": row[2],
             "cap": int(row[3]),
-            "bed": int(row[4]),
+            "bed": _to_int(row[4], default=0),
             "lock_put": bool(row[5]),
             "pwd": row[6],
             "cleaning": bool(row[7]),
@@ -2553,6 +2541,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         edited_dt = datetime.fromtimestamp(float(edited_at_ms) / 1000.0, tz=timezone.utc).replace(tzinfo=None)
 
     changed_params = []
+    zero_bed_rooms = []
     skipped_older = 0
     statuses = []
     errors = []
@@ -2579,7 +2568,10 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
         cap_parsed = _to_int(cap_raw, default=-1)
         bed_raw = rm.get("Bed")
-        bed_parsed = _to_int(bed_raw, default=cap_parsed) if str(bed_raw if bed_raw is not None else "").strip() != "" else cap_parsed
+        bed_parsed = max(0, _to_int(bed_raw, default=0))
+        if prev and bed_parsed == 0 and prev["bed"] != 0:
+            zero_bed_rooms.append((edited_dt, hostel, room_no))
+            prev["bed"] = 0
 
         raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
         type_err = None
@@ -2612,7 +2604,8 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
             err_msg = f"Room has {used_beds} allotted bed(s); cannot change Hostel Type"
         else:
             eff_cap = min(cap_parsed, bed_parsed, 5)
-            if used_beds > eff_cap:
+            # Bed=0 disables new allotments; it must not evict existing occupants.
+            if used_beds > min(cap_parsed, 5) or (bed_parsed > 0 and used_beds > eff_cap):
                 err_msg = f"{used_beds} beds already allotted (min effective capacity {used_beds})"
 
         if err_msg:
@@ -2624,7 +2617,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         cap = cap_parsed
         bed = bed_parsed
         pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
-        cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
+        cleaning = _to_bool(rm.get("Cleaning"))
         lock_put = _to_bool(rm.get("Lock Put"))
 
         unchanged = bool(
@@ -2642,6 +2635,13 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
             continue
         changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, edited_dt))
 
+    if zero_bed_rooms:
+        cur.executemany(
+            'UPDATE Rooms SET "Bed" = 0, "config_version" = COALESCE("config_version", 1) + 1, '
+            '"sheet_updated_at" = COALESCE(%s, "sheet_updated_at") '
+            'WHERE "Hostel Name" = %s AND "Room Number" = %s',
+            zero_bed_rooms,
+        )
     if changed_params:
         discovered_pairs = {(p[0], p[2]) for p in changed_params if p[0] and p[2] in ("Boys", "Girls")}
         append_new_hostels_to_fill_order(cur, discovered_pairs)
@@ -2671,7 +2671,8 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
                 [p[:-1] for p in changed_params],
             )
 
-    total_changed = len(changed_params)
+    total_changed = len({(row[0], row[1]) for row in changed_params}
+                        | {(row[1], row[2]) for row in zero_bed_rooms})
     t_end = time.perf_counter()
     log.info(
         "TIMING_SYNC op=upsert_rooms rows=%d changed=%d rooms_ms=%.2f allocs_ms=%.2f write_ms=%.2f",
@@ -3439,8 +3440,12 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
         if include_allocations and not dr.enabled() and not pending_alloc_outbox and not outbox_changed_mid_pull:
             cur.execute('SELECT "Email" FROM Registrations WHERE "Email" IS NOT NULL')
             valid_pids = {r[0] for r in cur.fetchall()}
-            cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
-            valid_rooms = {(str(h).strip(), int(rn)) for h, rn in cur.fetchall()}
+            cur.execute('SELECT "Hostel Name", "Room Number", "Capacity", "Bed", "Cleaning", "Lock Put" FROM Rooms')
+            room_limits = {(str(h).strip(), int(rn)): max(0, min(cap, bed or 0, 5))
+                           if clean and locked else 0
+                           for h, rn, cap, bed, clean, locked in cur.fetchall()}
+            valid_rooms = set(room_limits)
+            blocked_allocation_import = False
 
             alloc_deletes = []
             alloc_upserts = []
@@ -3454,11 +3459,19 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
                     alloc_deletes.append((hostel, room_no))
                 elif (hostel, room_no) not in valid_rooms:
                     log.warning("Skipping sheet allocation for unknown room %s %s", hostel, room_no)
+                elif sum(bool(m) for m in mems) > room_limits[(hostel, room_no)]:
+                    blocked_allocation_import = True
+                    log.warning("Skipping sheet allocation for ineligible/over-capacity room %s %s", hostel, room_no)
                 elif any(m and m not in valid_pids for m in mems):
                     log.warning("Skipping sheet allocation for %s %s due to unknown registered email", hostel, room_no)
                 else:
                     alloc_upserts.append((hostel, room_no, *mems))
 
+            if blocked_allocation_import:
+                # An invalid destination must not erase a participant's original room.
+                # Keep the entire allocation snapshot unchanged; room metadata still syncs.
+                alloc_deletes.clear()
+                alloc_upserts.clear()
             if alloc_deletes:
                 cur.executemany(
                     'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
@@ -3508,7 +3521,8 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
             email_ids = dict(cur.fetchall())
             stale_allocs = [
                 (row[0], row[1]) for row in cur_rows
-                if (str(row[0]).strip(), int(row[1])) not in sheet_alloc_keys
+                if not blocked_allocation_import
+                and (str(row[0]).strip(), int(row[1])) not in sheet_alloc_keys
                 and not any(m and email_ids.get(str(m).strip()) in recent_pids for m in row[2:])
             ]
             if stale_allocs:
