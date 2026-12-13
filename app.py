@@ -1,5 +1,5 @@
 """
-Techfest hospi desk - scan a QR (Payment ID) and allot hostel rooms.
+Techfest hospi desk - scan a QR (registered email) and allot hostel rooms.
 
 Run locally:   DATABASE_URL=postgresql://... python app.py
 Run on Render: gunicorn app:app
@@ -368,14 +368,10 @@ def protect_desk_routes():
     g.auth_identity = ident
     return None
 
-PAY_ID_RE = re.compile(r"pay_[A-Za-z0-9_.-]+", re.IGNORECASE)
-
-
-def normalize_pid(raw):
-    """The QR may hold the bare Payment ID, or a URL / JSON pass that contains it."""
-    text = str(raw or "").strip()
-    match = PAY_ID_RE.search(text)
-    return match.group(0) if match else text
+def normalize_email(raw):
+    """Registered email is the sole booking identifier (including QR contents)."""
+    text = str(raw or "").strip().lower()
+    return text if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", text) and len(text) <= 150 else ""
 
 
 @app.errorhandler(Exception)
@@ -679,7 +675,7 @@ def get_app_settings(cur):
 
 
 def upsert_allotment_log(cur, booking, rooms, note=None):
-    """Insert or update the allotment log entry for a leader Payment ID."""
+    """Insert or update the log using the preserved internal leader key."""
     ensure_allotment_logs_table(cur)
     group_name = booking.get("team") or booking.get("name") or booking["payment_id"]
     rooms_summary = ", ".join(
@@ -736,18 +732,19 @@ def _build_booking(cur, row):
     merged_into = None
     if merged_into_pid:
         cur.execute(
-            'SELECT "Payment ID", "Name", "Team Name" FROM Registrations WHERE "Payment ID" = %s',
+            'SELECT "Payment ID", "Name", "Team Name", "Email" FROM Registrations WHERE "Payment ID" = %s',
             (merged_into_pid,),
         )
         lrow = cur.fetchone()
         merged_into = {
             "payment_id": merged_into_pid,
+            "email": normalize_email(lrow[3]) if lrow else "",
             "name": lrow[1] if lrow else "",
             "team": lrow[2] if lrow else None,
         }
 
     cur.execute(
-        'SELECT "Payment ID", "Name", "Team Name", "Total Males", "Total Females" '
+        'SELECT "Payment ID", "Name", "Team Name", "Total Males", "Total Females", "Email" '
         'FROM Registrations WHERE "Merged Into" = %s ORDER BY "Payment ID"',
         (pid,),
     )
@@ -760,6 +757,7 @@ def _build_booking(cur, row):
         extra_f += mf
         merged_members.append({
             "payment_id": mrow[0],
+            "email": normalize_email(mrow[5]),
             "name": mrow[1],
             "team": mrow[2],
             "males": mm,
@@ -770,7 +768,7 @@ def _build_booking(cur, row):
         "payment_id": pid,
         "name": row[1],
         "team": row[2],
-        "email": row[3],
+        "email": normalize_email(row[3]),
         "phone": row[7] if len(row) > 7 else None,
         "own_males": own_m,
         "own_females": own_f,
@@ -793,20 +791,27 @@ def find_booking(cur, pid):
 def find_booking_by_email(cur, email):
     cur.execute(
         'SELECT "Payment ID", "Name", "Team Name", "Email", "Total Males", "Total Females", "Merged Into", "Phone" '
-        'FROM Registrations WHERE LOWER(BTRIM("Email")) = LOWER(%s)', (email.strip(),))
+        'FROM Registrations WHERE "Email" = %s', (normalize_email(email),))
     row = cur.fetchone()
     return _build_booking(cur, row) if row else None
 
 
 def group_pids_of(cur, pid):
-    """Return [pid, ...merged_member_pids] for a leader Payment ID."""
+    """Return internal registration keys for a leader and its merged members."""
     cur.execute('SELECT "Payment ID" FROM Registrations WHERE "Merged Into" = %s ORDER BY "Payment ID"', (pid,))
     return [pid] + [r[0] for r in cur.fetchall()]
 
 
+def group_emails_of(cur, pid):
+    """Resolve internal group relationships to allocation-cell emails."""
+    cur.execute('SELECT lower(btrim("Email")) FROM Registrations '
+                'WHERE "Payment ID" = %s OR "Merged Into" = %s', (pid, pid))
+    return [row[0] for row in cur.fetchall() if row[0]]
+
+
 def rooms_of(cur, pid):
-    """Rooms where this Payment ID (or any merged member under it) already has beds."""
-    pids = group_pids_of(cur, pid)
+    """Find email-based beds for an internal leader key and its merged members."""
+    pids = group_emails_of(cur, pid)
     cond = " OR ".join(f'a."{c}" = ANY(%s)' for c in MEM_COLS)
     cur.execute(
         'SELECT a."Hostel Name", a."Room Number", r."Hostel Type", r."Capacity", r."Password", '
@@ -826,15 +831,18 @@ def rooms_of(cur, pid):
 
 
 def write_group_plan(cur, plan, booking, gender):
-    """Distribute planned beds across the leader and each merged group using each group's own Payment ID."""
+    """Distribute planned beds across the leader and each merged group using each group's own registered email."""
     key = "males" if gender == "Boys" else "females"
     own_key = "own_males" if gender == "Boys" else "own_females"
     shares = []
     if booking.get(own_key, 0) > 0:
-        shares.append([booking["payment_id"], booking[own_key]])
+        shares.append([booking["email"], booking[own_key]])
     for m in booking.get("merged_members") or []:
         if m.get(key, 0) > 0:
-            shares.append([m["payment_id"], m[key]])
+            shares.append([m["email"], m[key]])
+
+    if any(not normalize_email(email) for email, _ in shares):
+        raise ValueError("Every allocated group member requires a valid registered email")
 
     share_idx = 0
     for room, count in plan:
@@ -848,7 +856,7 @@ def write_group_plan(cur, plan, booking, gender):
             if shares[share_idx][1] == 0:
                 share_idx += 1
         if remaining > 0:
-            write_room(cur, room, booking["payment_id"], remaining)
+            write_room(cur, room, booking["email"], remaining)
 
 
 def load_rooms(cur, gender):
@@ -896,7 +904,11 @@ def load_rooms(cur, gender):
 
 
 def write_room(cur, room, pid, count):
-    """Put `count` beds for pid into the first empty Mem slots of the room."""
+    """Put beds for a registered email into the first empty member slots."""
+    email = normalize_email(pid)
+    if not email:
+        raise ValueError("Allocation cells require a valid registered email")
+    pid = email
     orig_count = count
     members = list(room["members"])
     for i in range(len(members)):
@@ -920,20 +932,20 @@ def write_room(cur, room, pid, count):
 
 
 def occupant_details(cur, room_list):
-    """Add leader name / team for every Payment ID living in these rooms."""
+    """Add leader name / team for every registered email living in these rooms."""
     ids = sorted({m for r in room_list for m in r["members"] if m})
     info = {}
     if ids:
         cur.execute(
-            'SELECT "Payment ID", "Name", "Team Name" FROM Registrations WHERE "Payment ID" = ANY(%s)',
+            'SELECT "Email", "Name", "Team Name", "Payment ID" FROM Registrations WHERE "Email" = ANY(%s)',
             (ids,))
-        info = {r[0]: {"name": r[1], "team": r[2]} for r in cur.fetchall()}
+        info = {r[0]: {"name": r[1], "team": r[2], "payment_id": r[3]} for r in cur.fetchall()}
     for r in room_list:
         counts = {}
         for m in r["members"]:
             if m:
                 counts[m] = counts.get(m, 0) + 1
-        r["occupants"] = [{"payment_id": m, "beds": c, **info.get(m, {})}
+        r["occupants"] = [{"email": m, "beds": c, **info.get(m, {})}
                           for m, c in counts.items()]
     return room_list
 
@@ -1004,11 +1016,12 @@ def _publish_counter_display(cur, counter_id, payment_id, booking, given):
         cur.execute("UPDATE public.allocation_counter_intents SET request_id=NULL, revision=revision+1, published_version=NULL WHERE counter_id=%s", (counter_id,))
     payload = _build_live_display_payload(booking, given)
     cur.execute(
-        "UPDATE public.counter_displays "
-        "SET state = 'ALLOTTED', payment_id = %s, payload_json = %s, "
-        "version = COALESCE(version, 1) + 1, updated_at = NOW() "
-        "WHERE counter_id = %s RETURNING version",
-        (payment_id, json.dumps(payload), int(counter_id)),
+        "INSERT INTO public.counter_displays(counter_id,state,payment_id,payload_json,version,updated_at) "
+        "VALUES (%s,'ALLOTTED',%s,%s,1,NOW()) "
+        "ON CONFLICT(counter_id) DO UPDATE SET state='ALLOTTED', "
+        "payment_id=EXCLUDED.payment_id, payload_json=EXCLUDED.payload_json, "
+        "version=COALESCE(counter_displays.version,1)+1, updated_at=NOW() RETURNING version",
+        (int(counter_id), payment_id, json.dumps(payload)),
     )
     row = cur.fetchone()
     version = int(row[0]) if row else None
@@ -1060,7 +1073,7 @@ def _scan_existing_display(pid):
             # Do not authorize or change disaster-recovery allocation authority.
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
             allocation_recovery.fence(cur)
-            booking = find_booking(cur, pid)
+            booking = find_booking_by_email(cur, pid)
             result = _existing_display_details(cur, booking) if booking else None
             if not result:
                 conn.rollback()
@@ -1260,24 +1273,21 @@ def desk_logout():
 
 @app.post("/api/public/my-room")
 def public_my_room():
-    """Public lookup by Email or Payment ID: returns ONLY that user's hostel, room, and password."""
+    """Public lookup by registered email: returns ONLY that user's hostel, room, and password."""
     if _is_rate_limited("public_lookup", max_hits=20, window_sec=60, record_hit=True):
         return jsonify(ok=False, error="Too many lookup requests. Please wait a minute."), 429
     body = request.get_json(silent=True) or {}
-    query = str(body.get("query", "")).strip()
+    query = normalize_email(body.get("email") or body.get("query", ""))
     if not query:
-        return jsonify(ok=False, error="Please enter your registered Email or Payment ID."), 400
+        return jsonify(ok=False, error="Please enter your registered email."), 400
 
     conn = None
     try:
         conn = get_conn()
         cur = conn.cursor()
-        if "@" in query:
-            booking = find_booking_by_email(cur, query)
-        else:
-            booking = find_booking(cur, normalize_pid(query))
+        booking = find_booking_by_email(cur, query)
         if not booking:
-            return jsonify(ok=False, error="No registration found for that Email / Payment ID."), 404
+            return jsonify(ok=False, error="No registration found for that registered email."), 404
 
         check_pid = booking["merged_into"]["payment_id"] if booking["locked"] else booking["payment_id"]
         given = rooms_of(cur, check_pid)
@@ -1292,6 +1302,7 @@ def public_my_room():
             allotted=allotted,
             booking={
                 "payment_id": booking["payment_id"],
+                "email": booking["email"],
                 "name": booking["name"],
                 "team": booking["team"],
                 "males": booking["males"],
@@ -1315,14 +1326,14 @@ def public_my_room():
 @app.post("/api/scan")
 @allocation_recovery.coordinated(
     lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
-    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
+    normalize_email, lambda cur, data: _hydrate_allocation_receipt(cur, data))
 def scan():
     timer = _RequestTimer("scan")
-    pid = normalize_pid((request.get_json(silent=True) or {}).get("payment_id", ""))
-    if not pid:
-        return jsonify(ok=False, error="No Payment ID in QR."), 400
+    email = normalize_email((request.get_json(silent=True) or {}).get("email", ""))
+    if not email:
+        return jsonify(ok=False, error="No registered email in QR."), 400
 
-    existing_display = _scan_existing_display(pid)
+    existing_display = _scan_existing_display(email)
     if existing_display is not None:
         return existing_display
 
@@ -1343,15 +1354,17 @@ def scan():
             lock_for_allotment(cur)
             timer.mark("lock_wait")
 
+            booking = find_booking_by_email(cur, email)
+            timer.mark("lookup")
+            if not booking:
+                conn.rollback()
+                return jsonify(ok=False, error=f"registered email '{email}' not found in Registrations.")
+
+            pid = booking["payment_id"]
             receipt = _request_receipt(cur, pid)
             if receipt is not None:
                 conn.rollback()
                 return receipt
-            booking = find_booking(cur, pid)
-            timer.mark("lookup")
-            if not booking:
-                conn.rollback()
-                return jsonify(ok=False, error=f"Payment ID '{pid}' not found in Registrations.")
 
             if booking["locked"]:
                 leader = booking["merged_into"]
@@ -1359,7 +1372,7 @@ def scan():
                 return jsonify(
                     ok=False, locked=True, booking=booking,
                     error=f"This QR is LOCKED (merged into {leader['payment_id']} - {leader['name']}). "
-                          f"Scan {leader['payment_id']} instead.",
+                          f"Scan {leader['email']} instead.",
                 )
 
             # Already allotted? -> error + room details + who is in them
@@ -1436,7 +1449,7 @@ def scan():
                 except Exception:
                     pass
 
-    return run_endpoint_tx(_tx, f"scan({pid})")
+    return run_endpoint_tx(_tx, f"scan({email})")
 
 
 @app.get("/api/stats")
@@ -1649,9 +1662,9 @@ def app_login():
 def app_status(raw_pid):
     if request.method == "OPTIONS":
         return ("", 204)
-    pid = normalize_pid(raw_pid)
+    pid = normalize_email(raw_pid)
     if not pid:
-        return jsonify(ok=False, error="Payment ID is required."), 400
+        return jsonify(ok=False, error="registered email is required."), 400
 
     conn = None
     try:
@@ -1659,9 +1672,9 @@ def app_status(raw_pid):
         sheets_sync.discover_new_hostels_from_sheet(get_conn, force=False)
         conn = get_conn()
         cur = conn.cursor()
-        booking = find_booking(cur, pid)
+        booking = find_booking_by_email(cur, pid)
         if not booking:
-            return jsonify(ok=False, error=f"Payment ID '{pid}' not found."), 404
+            return jsonify(ok=False, error=f"registered email '{pid}' not found."), 404
         return _app_booking_payload(cur, booking)
     except Exception as e:
         app.logger.exception("app_status failed for %s", pid)
@@ -1679,11 +1692,11 @@ def app_merge():
     if request.method == "OPTIONS":
         return ("", 204)
     body = request.get_json(silent=True) or {}
-    leader_pid = normalize_pid(body.get("leader_payment_id", ""))
-    member_pid = normalize_pid(body.get("member_payment_id", ""))
-    if not leader_pid or not member_pid:
-        return jsonify(ok=False, error="Both leader_payment_id and member_payment_id are required."), 400
-    if leader_pid == member_pid:
+    leader_email = normalize_email(body.get("leader_email", ""))
+    member_email = normalize_email(body.get("member_email", ""))
+    if not leader_email or not member_email:
+        return jsonify(ok=False, error="Both leader_email and member_email are required."), 400
+    if leader_email == member_email:
         return jsonify(ok=False, error="You cannot scan your own QR to merge."), 400
 
     def _tx():
@@ -1693,10 +1706,11 @@ def app_merge():
             cur = conn.cursor()
             lock_for_allotment(cur)
 
-            leader = find_booking(cur, leader_pid)
+            leader = find_booking_by_email(cur, leader_email)
             if not leader:
                 conn.rollback()
-                return jsonify(ok=False, error=f"Your Payment ID '{leader_pid}' was not found."), 404
+                return jsonify(ok=False, error=f"Your registered email '{leader_email}' was not found."), 404
+            leader_pid = leader["payment_id"]
             if leader["locked"]:
                 conn.rollback()
                 return jsonify(
@@ -1708,10 +1722,11 @@ def app_merge():
                 conn.rollback()
                 return jsonify(ok=False, error="Your group is already allotted rooms; cannot add more members."), 400
 
-            member = find_booking(cur, member_pid)
+            member = find_booking_by_email(cur, member_email)
             if not member:
                 conn.rollback()
-                return jsonify(ok=False, error=f"Scanned QR '{member_pid}' not found in Registrations."), 404
+                return jsonify(ok=False, error=f"Scanned QR '{member_email}' not found in Registrations."), 404
+            member_pid = member["payment_id"]
             if member["locked"]:
                 conn.rollback()
                 return jsonify(
@@ -1736,7 +1751,7 @@ def app_merge():
             conn.commit()
             sheets_sync.wake_outbox_worker(get_conn)
 
-            updated_leader = find_booking(cur, leader_pid)
+            updated_leader = find_booking_by_email(cur, leader_email)
             return jsonify(ok=True, booking=updated_leader,
                            message=f"{member['name']} ({member_pid}) joined your group.")
         except Exception:
@@ -1753,34 +1768,21 @@ def app_merge():
                 except Exception:
                     pass
 
-    return run_endpoint_tx(_tx, f"app_merge({leader_pid}<-{member_pid})")
+    return run_endpoint_tx(_tx, f"app_merge({leader_email}<-{member_email})")
 
 
 def _resolve_booking_by_input(cur, item):
-    """Find a booking from a QR payload, payment_id, email, or {payment_id/code/email/query}."""
+    """Resolve only registered emails, including the existing email QR contents."""
     if isinstance(item, dict):
-        email = str(item.get("email") or "").strip()
-        raw_code = str(item.get("payment_id") or item.get("code") or "").strip()
-        query = str(item.get("query") or "").strip()
-        if raw_code:
-            pid = normalize_pid(raw_code)
-            return find_booking(cur, pid), pid
-        if email:
-            return find_booking_by_email(cur, email), email
-        item = query
-    text = str(item or "").strip()
-    if not text:
-        return None, ""
-    if "@" in text and not PAY_ID_RE.search(text):
-        return find_booking_by_email(cur, text), text
-    pid = normalize_pid(text)
-    return find_booking(cur, pid), pid
+        item = item.get("email") or item.get("code") or item.get("query") or ""
+    email = normalize_email(item)
+    return (find_booking_by_email(cur, email), email) if email else (None, "")
 
 
 @app.route("/api/app/lookup", methods=["POST", "OPTIONS"])
 @allocation_recovery.coordinated(
     lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
-    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
+    normalize_email, lambda cur, data: _hydrate_allocation_receipt(cur, data))
 def app_lookup():
     if request.method == "OPTIONS":
         return ("", 204)
@@ -1802,7 +1804,7 @@ def app_lookup():
         timer.mark("lookup")
         if not ident:
             timer.log(400)
-            return jsonify(ok=False, error="Provide a QR / Payment ID or email."), 400
+            return jsonify(ok=False, error="Provide a QR containing a registered email."), 400
         if not booking:
             timer.log(404)
             return jsonify(ok=False, error=f"No registration found for '{ident}'."), 404
@@ -1835,16 +1837,16 @@ def app_lookup():
 @app.route("/api/app/allot", methods=["POST", "OPTIONS"])
 @allocation_recovery.coordinated(
     lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5), get_auth_identity,
-    normalize_pid, lambda cur, data: _hydrate_allocation_receipt(cur, data))
+    normalize_email, lambda cur, data: _hydrate_allocation_receipt(cur, data))
 def app_allot():
-    """Allot rooms for a leader (by QR/Payment ID or email) + optional extra groups to merge."""
+    """Allot rooms for a leader (by registered email QR) + optional extra groups to merge."""
     if request.method == "OPTIONS":
         return ("", 204)
     timer = _RequestTimer("app_allot")
     g.req_timer = timer
     body = request.get_json(silent=True) or {}
     leader_input = body.get("leader") or {
-        "payment_id": body.get("leader_payment_id") or body.get("code") or "",
+        "code": body.get("code") or "",
         "email": body.get("leader_email") or "",
         "query": body.get("query") or "",
     }
@@ -1879,7 +1881,7 @@ def app_allot():
             booking_lookup_ms = time.perf_counter() - lookup_started
             if not leader_ident:
                 conn.rollback()
-                return jsonify(ok=False, error="Leader QR / Payment ID or email is required."), 400
+                return jsonify(ok=False, error="Leader QR containing a registered email is required."), 400
             if not leader:
                 conn.rollback()
                 return jsonify(ok=False, error=f"Leader '{leader_ident}' not found in Registrations."), 404
@@ -2063,7 +2065,7 @@ def _request_receipt(cur, payment_id):
         return None
     if len(key) > 200:
         return jsonify(ok=False,error="Request ID too long."),400
-    fingerprint = hashlib.sha256(json.dumps(request.get_json(),sort_keys=True).encode()).hexdigest()
+    fingerprint, _ = allocation_recovery.canonical(request.endpoint, request.get_json(), normalize_email)
     cur.execute("INSERT INTO public.dr_requests(endpoint,request_id,fingerprint,payment_id) "
                 "VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING payment_id",
                 (request.endpoint,key,fingerprint,payment_id))
@@ -2120,7 +2122,7 @@ def _hydrate_allocation_receipt(cur, data):
 def allocation_request_status(request_id):
     response = allocation_recovery.status(
         lambda: psycopg.connect(os.environ.get("RECOVERY_DATABASE_URL") or DATABASE_URL, connect_timeout=5),
-        g.auth_identity, request_id, _hydrate_allocation_receipt)
+        g.auth_identity, request_id, _hydrate_allocation_receipt, normalize_email)
     return _no_store_response(make_response(response))
 
 
@@ -2132,7 +2134,7 @@ def park_allocation_request(request_id):
     try:
         import uuid
         request_id = str(uuid.UUID(request_id))
-        fingerprint, payload = allocation_recovery.canonical("scan", body, normalize_pid)
+        fingerprint, payload = allocation_recovery.canonical("scan", body, normalize_email)
     except (ValueError, TypeError, AttributeError):
         return jsonify(error="Invalid request metadata"), 400
     conn = get_conn()
@@ -2146,7 +2148,7 @@ def park_allocation_request(request_id):
                             "(request_id,owner,endpoint,fingerprint,payment_id,counter_id,state,generation) "
                             "VALUES (%s,%s,'scan',%s,%s,%s,'UNKNOWN',0) ON CONFLICT DO NOTHING",
                             (request_id, allocation_recovery.owner(g.auth_identity), fingerprint,
-                             payload["payment_id"], g.auth_identity.get("counter_id")))
+                             allocation_recovery.registration_id(cur, payload["email"]), g.auth_identity.get("counter_id")))
                 cur.execute("SELECT owner,fingerprint FROM public.allocation_requests WHERE request_id=%s", (request_id,))
                 row = cur.fetchone()
             if row != (allocation_recovery.owner(g.auth_identity), fingerprint):
@@ -2213,9 +2215,9 @@ def list_registrations():
         )
         rows = cur.fetchall()
         cur.execute(
-            'SELECT DISTINCT member.payment_id FROM public.allocations a '
+            'SELECT DISTINCT r."Payment ID" FROM public.allocations a '
             'CROSS JOIN LATERAL unnest(ARRAY[a."Mem 1", a."Mem 2", a."Mem 3", a."Mem 4", a."Mem 5"]) '
-            'AS member(payment_id) WHERE member.payment_id IS NOT NULL'
+            'AS member(email) JOIN public.registrations r ON r."Email"=member.email'
         )
         occupied = {row[0] for row in cur.fetchall()}
         cur.execute('SELECT "Payment ID", "Merged Into" FROM public.registrations WHERE "Merged Into" IS NOT NULL')
@@ -2442,15 +2444,15 @@ def start_bulk_allot():
 
 
 def _manual_bulk_snapshot(cur):
-    manual_ids = sheets_sync.read_manual_payment_ids()
+    manual_ids = sheets_sync.read_manual_emails()
     payment_ids, seen = [], set()
     already, males, females = 0, 0, 0
     invalid = 0
     for raw_pid in manual_ids:
-        pid = normalize_pid(raw_pid)
+        pid = normalize_email(raw_pid)
         if not pid or pid in seen:
             continue
-        booking = find_booking(cur, pid)
+        booking = find_booking_by_email(cur, pid)
         if not booking:
             invalid += 1
             continue
@@ -2595,6 +2597,8 @@ def list_allotments():
         )
         parent_map = {r[0]: r[1] for r in cur.fetchall() if r[1]}
 
+        cur.execute('SELECT "Email", "Payment ID" FROM Registrations WHERE "Email" IS NOT NULL')
+        email_ids = dict(cur.fetchall())
         cur.execute(
             'SELECT a."Hostel Name", a."Room Number", r."Hostel Type", r."Capacity", r."Password", '
             + ", ".join(f'a."{c}"' for c in MEM_COLS) +
@@ -2607,7 +2611,8 @@ def list_allotments():
             members = [m for m in row[5:] if m]
             counts = {}
             for m in members:
-                root_pid = parent_map.get(m, m)
+                member_pid = email_ids[m]
+                root_pid = parent_map.get(member_pid, member_pid)
                 counts[root_pid] = counts.get(root_pid, 0) + 1
             for pid, beds in counts.items():
                 rooms_by_pid.setdefault(pid, []).append({
@@ -2646,7 +2651,7 @@ def list_allotments():
         reg_map = {r[0]: r for r in cur.fetchall()}
 
         cur.execute(
-            'SELECT "Merged Into", "Payment ID", "Name", "Team Name", "Total Males", "Total Females" '
+            'SELECT "Merged Into", "Payment ID", "Name", "Team Name", "Total Males", "Total Females", "Email" '
             'FROM Registrations WHERE "Merged Into" = ANY(%s) ORDER BY "Payment ID"',
             (pids,),
         )
@@ -2654,6 +2659,7 @@ def list_allotments():
         for mrow in cur.fetchall():
             merged_map.setdefault(mrow[0], []).append({
                 "payment_id": mrow[1],
+                "email": normalize_email(mrow[6]),
                 "name": mrow[2],
                 "team": mrow[3],
                 "males": int(mrow[4] or 0),
@@ -2844,15 +2850,15 @@ def list_available_rooms():
 @app.post("/api/allotments/<raw_pid>/rooms")
 def update_allotment_rooms(raw_pid):
     """Reassign rooms for an already-allotted group via the website."""
-    pid = normalize_pid(raw_pid)
+    email = normalize_email(raw_pid)
     body = request.get_json(silent=True) or {}
     assignments = body.get("assignments") or []
     note = body.get("note")
     if note is not None:
         note = str(note).strip()
 
-    if not pid:
-        return jsonify(ok=False, error="Payment ID is required."), 400
+    if not email:
+        return jsonify(ok=False, error="registered email is required."), 400
 
     # Fail-closed Room eligibility validation (Bed/Capacity/Cleaning/Lock) before locking, capped at 8s.
     val_res = sheets_sync.validate_rooms_from_sheet(get_conn, max_age=3.0, total_timeout=8.0)
@@ -2867,10 +2873,11 @@ def update_allotment_rooms(raw_pid):
             g.dr_generation = val_res.get("generation")
             lock_for_allotment(cur)
 
-            booking = find_booking(cur, pid)
+            booking = find_booking_by_email(cur, email)
             if not booking:
                 conn.rollback()
-                return jsonify(ok=False, error=f"Booking '{pid}' not found."), 404
+                return jsonify(ok=False, error=f"Booking '{email}' not found."), 404
+            pid = booking["payment_id"]
             if booking["locked"]:
                 conn.rollback()
                 return jsonify(ok=False, error=f"Booking '{pid}' is merged into {booking['merged_into']['payment_id']}."), 400
@@ -2920,7 +2927,7 @@ def update_allotment_rooms(raw_pid):
             # Remove existing beds for pid and all merged members from Allocations
             # so any vacated rooms become immediately available ("unlocked") for new allocations.
             touched_rooms = set()
-            group_pid_list = list(group_pids_of(cur, pid))
+            group_pid_list = list(group_emails_of(cur, pid))
             group_pid_set = set(group_pid_list)
             cond = " OR ".join(f'"{c}" = ANY(%s)' for c in MEM_COLS)
             cur.execute(
@@ -3002,7 +3009,7 @@ def update_allotment_rooms(raw_pid):
                 except Exception:
                     pass
 
-    return run_endpoint_tx(_tx, f"update_allotment_rooms({pid})")
+    return run_endpoint_tx(_tx, f"update_allotment_rooms({email})")
 
 
 @app.get("/api/settings/fill-order")

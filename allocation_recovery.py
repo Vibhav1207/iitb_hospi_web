@@ -19,10 +19,32 @@ def owner(identity):
 def canonical(endpoint, body, normalize):
     if not isinstance(body, dict):
         raise ValueError("A JSON object is required")
-    # Desk QR wrappers canonicalize to the same Payment ID. Android's full
-    # allocation document is bound conservatively; list order remains meaningful.
-    value = {"payment_id": normalize(body.get("payment_id", ""))} if endpoint == "scan" else body
+    def normalized(value):
+        if isinstance(value, list):
+            return [normalized(item) for item in value]
+        if isinstance(value, dict):
+            return {key: (normalize(item) if key in ("email", "leader_email", "member_email", "code", "query")
+                          else normalized(item)) for key, item in value.items()}
+        return value
+    value = {"email": normalize(body.get("email", ""))} if endpoint == "scan" else normalized(body)
+    if endpoint != "scan":
+        leader = body.get("leader") or body
+        if isinstance(leader, dict):
+            value["email"] = normalize(leader.get("email") or leader.get("leader_email")
+                                              or leader.get("code") or leader.get("query") or "")
+        else:
+            value["email"] = normalize(leader)
+    if not value.get("email"):
+        raise ValueError("Registered email is required")
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), value
+
+
+
+def registration_id(cur, email):
+    """Store original registration keys in receipt metadata, never email aliases."""
+    cur.execute('SELECT "Payment ID" FROM public.registrations WHERE "Email"=%s', (email,))
+    row = cur.fetchone()
+    return row[0] if row else ""
 
 
 def lock(cur, key):
@@ -86,7 +108,7 @@ def coordinated(connect, identity, normalize, hydrate):
                     raise ValueError("Invalid request ID")
                 fingerprint, payload = canonical(request.endpoint, request.get_json(silent=True), normalize)
             except (ValueError, TypeError, AttributeError):
-                return jsonify(ok=False, error="Use a UUID request ID and a JSON allocation payload."), 400
+                return jsonify(ok=False, error="Use the existing request ID format and a valid registered email payload."), 400
             who = identity()
             if not who or who.get("role") not in ("admin", "operator"):
                 return jsonify(ok=False, error="Counter authorization required."), 403
@@ -142,7 +164,7 @@ def coordinated(connect, identity, normalize, hydrate):
                                             "(request_id,owner,endpoint,fingerprint,payment_id,counter_id,state,generation) "
                                             "VALUES (%s,%s,%s,%s,%s,%s,'PROCESSING',1)",
                                             (key, owner(who), request.endpoint, fingerprint,
-                                             payload.get("payment_id", ""), who.get("counter_id")))
+                                             registration_id(cur, payload["email"]), who.get("counter_id")))
                             if (not row and who.get("counter_id") in (1, 2, 3)
                                     and not (request.get_json(silent=True) or {}).get("display_intent")):
                                 cur.execute("INSERT INTO public.allocation_counter_intents(counter_id,request_id) VALUES (%s,%s) "
@@ -209,7 +231,7 @@ def coordinated(connect, identity, normalize, hydrate):
     return decorate
 
 
-def status(connect, who, key, hydrate):
+def status(connect, who, key, hydrate, normalize):
     try:
         key = str(uuid.UUID(key))
     except ValueError:
@@ -232,13 +254,13 @@ def status(connect, who, key, hydrate):
                         if cur.fetchone():
                             return jsonify(state="UNKNOWN", safe_retry=False, legacy=True, request_id=key)
                     if not row:
-                        payment_id = request.args.get("payment_id", "").strip()
+                        payment_id = normalize(request.args.get("email", ""))
                         if acquired and payment_id:
-                            fingerprint = hashlib.sha256(json.dumps({"payment_id":payment_id}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                            fingerprint = hashlib.sha256(json.dumps({"email":payment_id}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                             cur.execute("INSERT INTO public.allocation_requests "
                                         "(request_id,owner,endpoint,fingerprint,payment_id,counter_id,state,generation) "
                                         "VALUES (%s,%s,'scan',%s,%s,%s,'UNKNOWN',0)",
-                                        (key, owner(who), fingerprint, payment_id, who.get("counter_id")))
+                                        (key, owner(who), fingerprint, registration_id(cur, payment_id), who.get("counter_id")))
                         return jsonify(state="UNKNOWN", safe_retry=bool(acquired), request_id=key)
                     state = row[1]
                     if acquired and state == "PROCESSING":

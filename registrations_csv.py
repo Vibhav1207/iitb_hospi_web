@@ -1,6 +1,7 @@
 """Validate and import registration CSVs without changing allotment state."""
 
 import csv
+import hashlib
 import io
 import re
 from datetime import datetime, timezone
@@ -10,14 +11,14 @@ from decimal import Decimal, InvalidOperation
 MAX_CSV_BYTES = 5 * 1024 * 1024
 MAX_CSV_ROWS = 10_000
 HEADERS = (
-    "Payment ID", "Name", "Email", "Team Name", "Phone",
+    "Name", "Email", "Team Name", "Phone",
     "Total Males", "Total Females", "Ticket Type", "Amount",
     "Status", "Registered At",
 )
 SYSTEM_HEADERS = ("QR Generated", "Merged Into")
-REQUIRED_HEADERS = ("Payment ID", "Name", "Total Males", "Total Females")
+REQUIRED_HEADERS = ("Email", "Name", "Total Males", "Total Females")
 MAX_LENGTHS = {
-    "Payment ID": 50, "Name": 100, "Email": 150, "Team Name": 100,
+    "Name": 100, "Email": 150, "Team Name": 100,
     "Phone": 15, "Ticket Type": 50, "Status": 30,
 }
 
@@ -98,11 +99,14 @@ def parse_registration_csv(data):
             values = {name: str(raw.get(name) or "").strip() for name in HEADERS}
             if not any(values.values()):
                 continue
-            pid, name = values["Payment ID"], values["Name"]
+            values["Email"] = values["Email"].lower()
+            pid, name = values["Email"], values["Name"]
             if not pid:
-                errors.append(f"Row {row_number}: Payment ID is required.")
+                errors.append(f"Row {row_number}: Registered email is required.")
             elif pid in seen_ids:
-                errors.append(f"Row {row_number}: duplicate Payment ID {pid} in this CSV.")
+                errors.append(f"Row {row_number}: duplicate registered email {pid} in this CSV.")
+            if pid and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", pid):
+                errors.append(f"Row {row_number}: registered email is invalid.")
             seen_ids.add(pid)
             if not name:
                 errors.append(f"Row {row_number}: Name is required.")
@@ -131,8 +135,25 @@ def parse_registration_csv(data):
         raise CsvImportError(f"Could not read the CSV as UTF-8: {exc}.") from exc
 
 
+def registration_key_for_email(cur, email):
+    """Keep existing keys; assign a bounded internal key only for a new email."""
+    email = email.strip().lower()
+    cur.execute('SELECT "Payment ID" FROM public.registrations WHERE "Email" = %s', (email,))
+    existing = cur.fetchone()
+    if existing:
+        return existing[0]
+    key = "reg_" + hashlib.sha256(email.encode()).hexdigest()[:40]
+    cur.execute('SELECT "Email" FROM public.registrations WHERE "Payment ID" = %s', (key,))
+    collision = cur.fetchone()
+    if collision and collision[0] != email:
+        raise ValueError("Internal registration key collision; import cancelled")
+    return key
+
+
 def upsert_registrations(cur, records):
     """Add or update bookings, preserving QR/merge state and allotted headcounts."""
+    for row in records:
+        row["payment_id"] = registration_key_for_email(cur, row["email"])
     pids = [row["payment_id"] for row in records]
     cur.execute(
         'SELECT "Payment ID", "Total Males", "Total Females" FROM public.registrations '
@@ -159,9 +180,10 @@ def upsert_registrations(cur, records):
             }
         related = set().union(*related_by_root.values())
         cur.execute(
-            'SELECT DISTINCT member.payment_id FROM public.allocations a '
+            'SELECT DISTINCT r."Payment ID" FROM public.allocations a '
             'CROSS JOIN LATERAL unnest(ARRAY[a."Mem 1", a."Mem 2", a."Mem 3", a."Mem 4", a."Mem 5"]) '
-            'AS member(payment_id) WHERE member.payment_id = ANY(%s)',
+            'AS member(email) JOIN public.registrations r ON r."Email"=member.email '
+            'WHERE r."Payment ID" = ANY(%s)',
             (list(related),),
         )
         occupied = {row[0] for row in cur.fetchall()}
@@ -186,7 +208,7 @@ def upsert_registrations(cur, records):
         '("Payment ID", "Name", "Email", "Team Name", "Phone", "Total Males", '
         '"Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated") '
         'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, \'No\') '
-        'ON CONFLICT ("Payment ID") DO UPDATE SET '
+        'ON CONFLICT ("Email") DO UPDATE SET '
         '"Name" = EXCLUDED."Name", "Email" = EXCLUDED."Email", '
         '"Team Name" = EXCLUDED."Team Name", "Phone" = EXCLUDED."Phone", '
         '"Total Males" = EXCLUDED."Total Males", '

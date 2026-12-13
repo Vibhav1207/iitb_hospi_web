@@ -143,7 +143,7 @@ function drMonitor() {
 
         if (!data.census) throw Error('Missing verified room and group census');
         drReference('DR Rooms '+data.generation,['Hostel','Room','Gender','Beds','Ready'],data.census.rooms);
-        drReference('DR Groups '+data.generation,['Payment ID','Males','Females','Leader'],data.census.groups);
+        drReference('DR Groups '+data.generation,['Registered Email','Males','Females','Leader'],data.census.groups);
         props.setProperty('dr_only_ready',String(data.census.ready));
         var initial = data.base.map(function (r) {
           var row = r.slice(); while(row.length < 8) row.push(''); return row;
@@ -262,6 +262,7 @@ function drValidate(gen,rows) {
     limits.set(root,[counts[0]+Number(r[1]),counts[1]+Number(r[2])]);
   });
   rows.forEach(function(r) {
+    for (var slot=2; slot<7; slot++) r[slot] = String(r[slot] || '').trim().toLowerCase();
     var key = JSON.stringify([r[0],Number(r[1])]), room = rooms.get(key);
     var members = r.slice(2,7).filter(String);
     if (!room || seen.has(key)) throw Error('Unknown or duplicate room '+key);
@@ -271,7 +272,7 @@ function drValidate(gen,rows) {
     if (r[7] && (String(r[7]).trim().toUpperCase()!=='DELETE' || members.length))
       throw Error('DELETE requires an empty room row');
     members.forEach(function(pid) {
-      if (!leaders.has(pid)) throw Error('Unknown payment ID '+pid);
+      if (!leaders.has(pid)) throw Error('Unknown registered email '+pid);
       var leader = leaders.get(pid), counts = used.get(leader) || [0,0];
       counts[room[2]==='Boys' ? 0 : 1]++;
       used.set(leader,counts);

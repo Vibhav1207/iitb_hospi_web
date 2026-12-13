@@ -124,7 +124,7 @@
                   <path d="m21 21-4.3-4.3" />
                 </svg>
                 <input id="logSearch" aria-label="Search allotted groups"
-                  placeholder="Search by group name, leader, email, Payment ID, or room..." oninput="renderLogs()" />
+                  placeholder="Search by group name, leader, registered email, or room..." oninput="renderLogs()" />
               </div>
               <button class="secondary" type="button" onclick="loadAllotments()">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -161,7 +161,7 @@
             {% if is_admin %}
             <div class="tf-subpanel">
               <h3 class="tf-subhead" style="margin-top:0">Upload registrations CSV</h3>
-              <p class="muted" style="margin-top:0">Adds or updates bookings by Payment ID. Bookings absent from the
+              <p class="muted" style="margin-top:0">Adds or updates bookings by registered email. Bookings absent from the
                 file stay in the database. QR and merge state are kept.</p>
               <form id="registrationsUploadForm" class="row" enctype="multipart/form-data" style="flex-wrap:wrap"
                 onsubmit="uploadRegistrations(event)">
@@ -183,7 +183,7 @@
                 <path d="m21 21-4.3-4.3" />
               </svg>
               <input id="registrationsSearch" aria-label="Search registrations"
-                placeholder="Search Payment ID, name, email, or team..." oninput="searchRegistrations()" />
+                placeholder="Search registered email, name, or team..." oninput="searchRegistrations()" />
             </div>
             <div id="registrationsBody" class="muted">Loading registrations…</div>
             <div class="row" style="justify-content:space-between;margin-top:12px">
@@ -231,7 +231,7 @@
             <div class="tf-section-head">
               <div>
                 <h2 class="tf-heading">Desk QR Scanner</h2>
-                <div class="muted">Scan a leader QR or enter a Payment ID to allot rooms directly</div>
+                <div class="muted">Scan a leader QR or enter a registered email to allot rooms directly</div>
               </div>
             </div>
             <div class="tf-subpanel" id="scanCard">
@@ -243,9 +243,9 @@
                 <div id="reader"></div>
               </div>
               <p class="muted" style="text-align:center;margin-bottom:10px">Point camera at QR, or type / USB-scan
-                Payment ID:</p>
+                Registered email:</p>
               <div class="row" style="max-width:520px;margin:0 auto">
-                <input id="pid" placeholder="pay_live_0001" autocomplete="off" />
+                <input id="pid" placeholder="participant@example.com" autocomplete="off" />
                 <button type="button" onclick="submitId(document.getElementById('pid').value)">Allot</button>
               </div>
             </div>
@@ -401,14 +401,14 @@
         text => submitId(text), () => { }
       ).catch(() => {
         document.getElementById("reader").innerHTML =
-          '<p class="muted" style="text-align:center;padding:18px">Camera not available here – use the Payment ID box below.</p>';
+          '<p class="muted" style="text-align:center;padding:18px">Camera not available here – use the Registered email box below.</p>';
       });
     }
 
     const pendingKey = "hospi.pendingAllocations.v2:" + {{ recovery_owner | tojson }};
     let pendingAllocation = null, recoveryChecking = false;
     const recoveryResults = new Map(); // Password-bearing results stay in memory only.
-    const normalizePayment = value => (String(value).match(/pay_[A-Za-z0-9_.-]+/i) || [String(value).trim()])[0];
+    const normalizeEmail = value => String(value).trim().toLowerCase();
     function operations() {
       const list = [];
       for (let n = 0; n < localStorage.length; n++) {
@@ -496,7 +496,7 @@
             show(op.payment_id, {...result, live_version:null, live_counter_id:null}); busy = true;}
         }
         if (action === "escalate") alert("Contact the Hospitality organizer. Request: " + op.id +
-          "\nPayment ID: " + op.payment_id + "\nStatus: " + (recoveryStates.get(op.id)?.state || "UNKNOWN") +
+          "\nRegistered email: " + op.payment_id + "\nStatus: " + (recoveryStates.get(op.id)?.state || "UNKNOWN") +
           "\nDo not allot this booking under another request ID.");
         } catch (error) {
           alert("Recovery action needs attention: " + error.message);
@@ -506,7 +506,7 @@
     async function parkOperation(op) {
       const response = await fetch("/api/allocation-requests/"+encodeURIComponent(op.id)+"/park", {
         method:"POST", headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({payment_id:op.payment_id}), signal:AbortSignal.timeout(15000)});
+        body:JSON.stringify({email:op.payment_id}), signal:AbortSignal.timeout(15000)});
       if (!response.ok) throw new Error("Could not confirm parking with server");
     }
     async function checkOperation(op) {
@@ -519,7 +519,7 @@
     async function checkOperationImpl(op) {
       try {
         if (op.parked) await parkOperation(op);
-        const response = await fetch("/api/allocation-requests/"+encodeURIComponent(op.id)+"?payment_id="+encodeURIComponent(op.payment_id),
+        const response = await fetch("/api/allocation-requests/"+encodeURIComponent(op.id)+"?email="+encodeURIComponent(op.payment_id),
           {signal:AbortSignal.timeout(15000), cache:"no-store"});
         if (!response.ok) throw new Error(response.status === 403 ? "Sign in as the operator who started this request." :
           response.status === 401 ? "Session expired. Sign in again to recover this operation." :
@@ -558,7 +558,7 @@
         // handles a deliberately selected safe retry with the same payload.
         const response = await fetch("/api/scan", {method:"POST",
           headers:{"Content-Type":"application/json", "X-Request-ID":op.id},
-          body:JSON.stringify({payment_id:op.payment_id,
+          body:JSON.stringify({email:op.payment_id,
             ...(LOGGED_IN_COUNTER_ID ? {display_intent:op.id} : {})}), signal:AbortSignal.timeout(45000)});
         const result = await response.json();
         if (result.state === "PROCESSING") return;
@@ -581,9 +581,9 @@
       recoveryPanel();
     }
     async function resilientAllocation(id) {
-      const pid = normalizePayment(id);
+      const pid = normalizeEmail(id);
       const legacy = JSON.parse(localStorage.getItem("hospi.pendingAllocation.v1") || "null");
-      if (legacy && normalizePayment(legacy.payment_id) === pid) {
+      if (legacy && normalizeEmail(legacy.payment_id) === pid) {
         throw new Error("This booking has a pre-upgrade pending request (" + legacy.id +
           "). Ask the organizer to reconcile it before creating another allocation.");
       }
@@ -681,10 +681,10 @@
         const mergedCount = (b.merged_members || []).length;
         const totalPeople = (b.males || 0) + (b.females || 0);
         const groupNote = mergedCount ? ` · Group of ${totalPeople} (${1 + mergedCount} bookings merged)` : "";
-        html += `<div class="group-name mono">${esc(b.payment_id)}</div>
+        html += `<div class="group-name mono">${esc(b.email)}</div>
                  <div class="muted">${esc(b.name)}${b.team ? " · " + esc(b.team) : ""} · ${b.males} male, ${b.females} female${groupNote}</div>`;
         if (mergedCount) {
-          const mList = b.merged_members.map(m => `${esc(m.payment_id)} (${esc(m.name)}: ${m.males}M/${m.females}F)`).join(", ");
+          const mList = b.merged_members.map(m => `${esc(m.email)} (${esc(m.name)}: ${m.males}M/${m.females}F)`).join(", ");
           html += `<div class="muted" style="margin-top:4px">Merged QRs: ${mList}</div>`;
         }
       }
@@ -717,7 +717,7 @@
                  <thead><tr><th>Room</th><th>Beds used</th><th>Occupants</th></tr></thead><tbody>`;
         for (const r of d.rooms) {
           const occ = (r.occupants || []).map(o =>
-            `<div class="${o.payment_id === b.payment_id ? 'me' : ''}"><span class="mono">${esc(o.payment_id)}</span> × ${o.beds}
+            `<div class="${o.payment_id === b.payment_id ? 'me' : ''}"><span class="mono">${esc(o.email)}</span> × ${o.beds}
              <span class="muted">${esc(o.name || "")}${o.team ? " · " + esc(o.team) : ""}</span></div>`).join("");
           html += `<tr><td>${esc(r.hostel)} – ${esc(r.room)}</td><td>${r.members.length}/${r.cap}</td><td>${occ}</td></tr>`;
         }
@@ -1389,7 +1389,7 @@
       const btn = document.getElementById("saveRoomsBtn");
       btn.disabled = true;
       try {
-        const d = await fetchJson(`/api/allotments/${encodeURIComponent(editingAllotment.payment_id)}/rooms`, {
+        const d = await fetchJson(`/api/allotments/${encodeURIComponent(editingAllotment.email)}/rooms`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1612,7 +1612,7 @@
         const msg =
           warnManual +
           `This will:\n` +
-          `1. Sync light-green highlighting on "Registrations" for all ${preData.allotted_count} committed allotted Payment IDs (without reordering "Registrations").\n` +
+          `1. Sync light-green highlighting on "Registrations" for all ${preData.allotted_count} committed allotted registered emails (without reordering "Registrations").\n` +
           `2. Copy "Registrations" into "Manual" with allotted green rows at the top and pending non-green rows at the bottom.\n\n` +
           `IMPORTANT: Before starting emergency manual allotments, operators MUST stop automated allotments to prevent double-booking.\n\n` +
           `Proceed?`;

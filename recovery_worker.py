@@ -83,10 +83,12 @@ def tick(get_conn):
                         dr.conflict(cur,generation,"registration inputs",dr.baseline(cur,"registration_inputs"),reg_records,None)
                         return
                     actual = sheets.registration_image(reg_records)
-                    cur.execute('SELECT "Payment ID","QR Generated","Merged Into" FROM Registrations')
+                    cur.execute('SELECT r."Email",r."QR Generated",leader."Email" FROM Registrations r '
+                                'LEFT JOIN Registrations leader ON leader."Payment ID"=r."Merged Into" '
+                                'WHERE r."Email" IS NOT NULL')
                     expected = {p:[q or "",m or ""] for p,q,m in cur.fetchall()}
                     base = dr.baseline(cur,"registrations") or {}
-                    if len(actual) != len(reg_records) or set(expected) != set(actual):
+                    if len(actual) != sum(bool(row.get("Email")) for row in reg_records) or set(expected) != set(actual):
                         dr.conflict(cur,generation,"registration IDs",base,actual,expected)
                         return
                     changed = [p for p in actual if actual[p] != expected[p]]
@@ -100,7 +102,8 @@ def tick(get_conn):
                 if not pending and (observed != desired or summary != expected_summary or changed):
                     jobs = [("allocations",None),("allotted_rooms",None)]
                     if changed:
-                        jobs.append(("registrations",changed))
+                        cur.execute('SELECT "Payment ID" FROM Registrations WHERE "Email"=ANY(%s)', (changed,))
+                        jobs.append(("registrations",[row[0] for row in cur.fetchall()]))
                     sheets.enqueue_outbox_batch(cur,jobs)
                     pending = 1
                 if not pending:

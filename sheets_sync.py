@@ -8,11 +8,13 @@ Required environment variables (sync is a no-op if not set):
 """
 
 import json
+import re
 import logging
 import os
 import secrets
 import random
 import disaster_recovery as dr
+from registrations_csv import registration_key_for_email
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -26,7 +28,7 @@ log = logging.getLogger(__name__)
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
 REG_HEADERS = [
-    "Payment ID", "Name", "Email", "Team Name", "Phone",
+    "Name", "Email", "Team Name", "Phone",
     "Total Males", "Total Females", "Ticket Type", "Amount",
     "Status", "Registered At", "QR Generated", "Merged Into",
 ]
@@ -52,7 +54,7 @@ ALLOC_TAB_ALIASES = ["Allocations", "Allotments"]
 ALLOTTED_TAB = os.environ.get("ALLOTTED_SHEET_TAB", "Allotted Rooms").strip() or "Allotted Rooms"
 
 ALLOTTED_HEADERS = [
-    "Payment ID", "Group Name", "Leader Name", "Email",
+    "Registered Email", "Group Name", "Leader Name", "Email",
     "Total Males", "Total Females", "Total People",
     "Merged Members", "Allotted Rooms", "Room Passwords",
     "Note", "Allotted At", "Updated At",
@@ -905,6 +907,8 @@ def _rows_to_records(values):
     if not values or len(values) < 2:
         return []
     headers = [str(h).strip() for h in values[0]]
+    if "Name" in headers and "Total Males" in headers and "Email" not in headers:
+        raise ValueError("Registrations require an Email column")
     records = []
     for row in values[1:]:
         if not any(str(c).strip() for c in row):
@@ -913,7 +917,21 @@ def _rows_to_records(values):
         for i, h in enumerate(headers):
             if h:
                 rec[h] = row[i] if i < len(row) else ""
+        for field in ("Email", "Merged Into", *[f"Mem {n}" for n in range(1, 6)]):
+            if field in rec:
+                rec[field] = str(rec[field] or "").strip().lower()
         records.append(rec)
+    if "Email" in headers and "Name" in headers:
+        seen = set()
+        for rec in records:
+            email = rec.get("Email", "")
+            if not email:
+                continue  # Existing unallocated rows may have no registered email.
+            if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 150:
+                raise ValueError("Every registration requires a valid registered Email")
+            if email in seen:
+                raise ValueError("Duplicate registered email: " + email)
+            seen.add(email)
     return records
 
 
@@ -1280,11 +1298,12 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
         db_rooms[key] = [str(m).strip() if m else None for m in row[2:7]]
 
     cur.execute(
-        'SELECT "Payment ID", "Total Males", "Total Females", "Merged Into" FROM Registrations'
+        'SELECT r."Email", r."Total Males", r."Total Females", leader."Email", r."Payment ID", r."Merged Into" FROM Registrations r LEFT JOIN Registrations leader ON leader."Payment ID"=r."Merged Into"'
     )
     regs = {}
-    for pid, m, f, merged_into in cur.fetchall():
+    for pid, m, f, merged_into, internal_id, parent_id in cur.fetchall():
         regs[str(pid).strip()] = {
+            "internal_id": internal_id, "parent_id": parent_id,
             "males": max(0, int(m or 0)),
             "females": max(0, int(f or 0)),
             "merged_into": str(merged_into).strip() if merged_into else None,
@@ -1297,7 +1316,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
     for idx, rec in enumerate(records or [], start=2):
         hostel = str(rec.get("Hostel Name") or rec.get("Hostel") or "").strip()
         room_no = _to_int(rec.get("Room Number"), default=-1)
-        mems = [str(rec.get(f"Mem {i}") or "").strip() or None for i in range(1, 6)]
+        mems = [str(rec.get(f"Mem {i}") or "").strip().lower() or None for i in range(1, 6)]
         confirm = " ".join(
             str(rec.get(k) or "").strip().lower()
             for k in ("Confirm Delete", "Confirm", "Action")
@@ -1461,7 +1480,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
         old = old_locations.get(pid, [])
         if set(old) != set(new_keys):
             result["moved"].append({
-                "payment_id": pid,
+                "payment_id": regs[pid]["internal_id"],
                 "from": [f"{h} {r}" for h, r in old],
                 "to": ", ".join(f"{h} {r}" for h, r in new_keys) or None,
             })
@@ -1482,7 +1501,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
     leaders = set()
     for pid in (moved_pids | preserved | deleted_pids):
         info = regs.get(pid) or {}
-        leaders.add(info.get("merged_into") or pid)
+        leaders.add(info.get("parent_id") or info.get("internal_id"))
     result["affected_leaders"] = sorted(p for p in leaders if p)
     result["preserved"] = sorted(preserved)
     result["deleted"] = sorted(deleted_pids)
@@ -1533,8 +1552,8 @@ def _compute_full_rooms(cur):
 _last_reg_color_sig = None
 
 
-def _get_allotted_payment_ids(cur):
-    """Return set of all committed allotted Payment IDs, including merged group members."""
+def _get_allotted_emails(cur):
+    """Return set of all committed allotted registered emails, including merged group members."""
     cur.execute('SELECT "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" FROM Allocations')
     direct = set()
     for row in cur.fetchall():
@@ -1543,12 +1562,12 @@ def _get_allotted_payment_ids(cur):
                 direct.add(str(m).strip())
     if not direct:
         return set()
-    allotted = set(direct)
-    cur.execute('SELECT "Payment ID", "Merged Into" FROM Registrations WHERE "Merged Into" IS NOT NULL')
-    for pid, merged_into in cur.fetchall():
-        if pid and merged_into and str(merged_into).strip() in direct:
-            allotted.add(str(pid).strip())
-    return allotted
+    cur.execute('SELECT "Email", "Payment ID", "Merged Into" FROM Registrations')
+    registrations = cur.fetchall()
+    roots = {parent or pid for email, pid, parent in registrations if email in direct}
+    return direct | {email for email, pid, parent in registrations
+                     if email and (parent or pid) in roots}
+
 
 
 def _apply_row_colors_for_tab(ss, ws, values, row_is_green):
@@ -1611,14 +1630,14 @@ def _sync_registrations_green_colors(ss, allotted_pids, force=False):
             _last_reg_color_sig = sig
             return
         headers = [str(h).strip() for h in vals[0]]
-        if "Payment ID" not in headers:
+        if "Email" not in headers:
             return
-        pid_col = headers.index("Payment ID")
+        pid_col = headers.index("Email")
         row_flags = []
         for r_idx, row in enumerate(vals[1:], start=1):
             if not any(str(c).strip() for c in row):
                 continue
-            pid = str(row[pid_col]).strip() if len(row) > pid_col else ""
+            pid = str(row[pid_col]).strip().lower() if len(row) > pid_col else ""
             row_flags.append((r_idx, bool(pid and pid in allotted_pids)))
         _apply_row_colors_for_tab(ss, ws, vals, row_flags)
         _last_reg_color_sig = sig
@@ -1761,13 +1780,13 @@ def _normalized_allocation_map(rows):
         if isinstance(row, dict):
             hostel = str(row.get("Hostel Name") or "").strip()
             room_no = _to_int(row.get("Room Number"), default=-1)
-            mems = [str(row.get(f"Mem {i}") or "").strip() or None for i in range(1, 6)]
+            mems = [str(row.get(f"Mem {i}") or "").strip().lower() or None for i in range(1, 6)]
         else:
             if not row:
                 continue
             hostel = str(row[0] or "").strip()
             room_no = _to_int(row[1], default=-1)
-            mems = [str(m or "").strip() or None for m in list(row)[2:7]]
+            mems = [str(m or "").strip().lower() or None for m in list(row)[2:7]]
         if not hostel or room_no < 0:
             continue
         out[(hostel, room_no)] = tuple(m for m in mems if m)
@@ -1786,8 +1805,8 @@ def registration_input_digest(records):
 
 
 def registration_image(records):
-    return {str(r["Payment ID"]).strip(): [str(r.get(k) or "").strip() for k in ("QR Generated","Merged Into")]
-            for r in records if r.get("Payment ID")}
+    return {str(r["Email"]).strip().lower(): [str(r.get(k) or "").strip() for k in ("QR Generated","Merged Into")]
+            for r in records if r.get("Email")}
 
 
 def _read_allotments_version(get_conn):
@@ -1879,7 +1898,7 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
                     if current != dr.allocation_image(db_map) and current != dr.baseline(cur_v, "allocations"):
                         raise IncomingAllocationEditPending("Unreconciled spreadsheet allocation edit")
                 last_pushed = _pushed_allocation_version_get(cur_v)
-                allotted_pids = _get_allotted_payment_ids(cur_v)
+                allotted_pids = _get_allotted_emails(cur_v)
                 conn_v.rollback()
             finally:
                 if conn_v is not None:
@@ -1976,6 +1995,8 @@ def _build_allotted_rows(cur):
     )
     parent_map = {r[0]: r[1] for r in cur.fetchall() if r[1]}
 
+    cur.execute('SELECT "Email", "Payment ID" FROM Registrations WHERE "Email" IS NOT NULL')
+    email_ids = dict(cur.fetchall())
     cur.execute(
         'SELECT a."Hostel Name", a."Room Number", r."Hostel Type", r."Password", '
         'a."Mem 1", a."Mem 2", a."Mem 3", a."Mem 4", a."Mem 5" '
@@ -1988,7 +2009,8 @@ def _build_allotted_rows(cur):
         counts = {}
         for m in mems:
             if m:
-                root_pid = parent_map.get(m, m)
+                member_pid = email_ids[m]
+                root_pid = parent_map.get(member_pid, member_pid)
                 counts[root_pid] = counts.get(root_pid, 0) + 1
         for pid, beds in counts.items():
             by_pid.setdefault(pid, []).append({
@@ -2011,14 +2033,14 @@ def _build_allotted_rows(cur):
     reg_map = {r[0]: r for r in cur.fetchall()}
 
     cur.execute(
-        'SELECT "Merged Into", "Payment ID", "Name", "Total Males", "Total Females" '
+        'SELECT "Merged Into", "Payment ID", "Name", "Total Males", "Total Females", "Email" '
         'FROM Registrations WHERE "Merged Into" = ANY(%s) ORDER BY "Payment ID"',
         (pids,),
     )
     merged_map = {}
-    for leader_pid, m_pid, m_name, mm, mf in cur.fetchall():
+    for leader_pid, m_pid, m_name, mm, mf, member_email in cur.fetchall():
         merged_map.setdefault(leader_pid, []).append({
-            "payment_id": m_pid,
+            "email": member_email,
             "name": m_name,
             "males": int(mm or 0),
             "females": int(mf or 0),
@@ -2050,13 +2072,13 @@ def _build_allotted_rows(cur):
         merged = merged_map.get(pid, [])
         tot_m = own_m + sum(m["males"] for m in merged)
         tot_f = own_f + sum(m["females"] for m in merged)
-        merged_str = ", ".join(f"{m['name']} ({m['payment_id']})" for m in merged)
+        merged_str = ", ".join(f"{m['name']} ({m['email']})" for m in merged)
         rooms_list = by_pid[pid]
         rooms_str = ", ".join(f"{r['hostel']} - {r['room']} ({r['beds']} beds)" for r in rooms_list)
         pwds_str = ", ".join(f"{r['hostel']} {r['room']}: {r['password']}" for r in rooms_list if r["password"])
         linfo = log_map.get(pid, {})
         rows.append([
-            pid,
+            email,
             team_name,
             leader_name,
             email,
@@ -2195,8 +2217,9 @@ def _push_registrations_sync(get_conn, targets, claim_ctx=None):
         if registrations_from_csv(cur):
             return
         cur.execute(
-            'SELECT "Payment ID", "QR Generated", "Merged Into" '
-            'FROM Registrations WHERE "Payment ID" = ANY(%s)',
+            'SELECT r."Email", r."QR Generated", leader."Email" '
+            'FROM Registrations r LEFT JOIN Registrations leader ON leader."Payment ID"=r."Merged Into" '
+            'WHERE r."Payment ID" = ANY(%s)',
             (targets,),
         )
         db_map = {
@@ -2204,7 +2227,7 @@ def _push_registrations_sync(get_conn, targets, claim_ctx=None):
                 "QR Generated": "" if row[1] is None else str(row[1]),
                 "Merged Into": "" if row[2] is None else str(row[2]),
             }
-            for row in cur.fetchall()
+            for row in cur.fetchall() if row[0]
         }
     finally:
         if conn is not None:
@@ -2241,14 +2264,14 @@ def _push_registrations_sync(get_conn, targets, claim_ctx=None):
                     headers.append(col_name)
                     ws.update(rowcol_to_a1(1, len(headers)), [[col_name]])
 
-            pid_col = headers.index("Payment ID")
+            pid_col = headers.index("Email")
             qr_col = headers.index("QR Generated") + 1
             merge_col = headers.index("Merged Into") + 1
 
             updates = []
             for r_i, row in enumerate(all_vals[1:], start=2):
                 if len(row) > pid_col:
-                    pid = row[pid_col].strip()
+                    pid = row[pid_col].strip().lower()
                     if pid in db_map:
                         updates.append({
                             "range": rowcol_to_a1(r_i, qr_col),
@@ -2948,9 +2971,10 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
             return {"kind": "ignored", "changed": 0, "reason": "Registrations are managed by CSV upload."}
         changed = 0
         for r in recs:
-            pid = str(r.get("Payment ID", "")).strip()
-            if not pid:
+            email = str(r.get("Email", "")).strip().lower()
+            if not email:
                 continue
+            pid = registration_key_for_email(cur, email)
             m_cnt = _to_int(r.get("Total Males"))
             f_cnt = _to_int(r.get("Total Females"))
             if m_cnt < 0 or f_cnt < 0:
@@ -2959,7 +2983,7 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
                 'INSERT INTO Registrations ("Payment ID", "Name", "Email", "Team Name", "Phone", '
                 '"Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated") '
                 'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) '
-                'ON CONFLICT ("Payment ID") DO UPDATE SET '
+                'ON CONFLICT ("Email") DO UPDATE SET '
                 '"Name" = EXCLUDED."Name", "Email" = EXCLUDED."Email", "Team Name" = EXCLUDED."Team Name", '
                 '"Phone" = EXCLUDED."Phone", "Total Males" = EXCLUDED."Total Males", '
                 '"Total Females" = EXCLUDED."Total Females", "Ticket Type" = EXCLUDED."Ticket Type", '
@@ -2968,7 +2992,7 @@ def apply_webhook_rows(cur, tab_name, headers, rows, edited_at_ms=None):
                 (
                     pid,
                     str(r.get("Name", "")).strip() or pid,
-                    str(r.get("Email", "")).strip() or None,
+                    str(r.get("Email", "")).strip().lower() or None,
                     str(r.get("Team Name", "")).strip() or None,
                     str(r.get("Phone", "")).strip() or None,
                     m_cnt, f_cnt,
@@ -2997,7 +3021,7 @@ def fix_manual_registrations_sheet(get_conn, check_only=False):
     try:
         conn = get_conn()
         cur = conn.cursor()
-        allotted_pids = _get_allotted_payment_ids(cur)
+        allotted_pids = _get_allotted_emails(cur)
     finally:
         if conn is not None:
             try:
@@ -3034,15 +3058,15 @@ def fix_manual_registrations_sheet(get_conn, check_only=False):
 
         header = list(reg_vals[0])
         clean_hdr = [str(h).strip() for h in header]
-        if "Payment ID" not in clean_hdr:
-            raise RuntimeError("'Registrations' worksheet is missing 'Payment ID' header.")
-        pid_col = clean_hdr.index("Payment ID")
+        if "Email" not in clean_hdr:
+            raise RuntimeError("'Registrations' worksheet is missing 'Email' header.")
+        pid_col = clean_hdr.index("Email")
 
         data_rows = [list(r) for r in reg_vals[1:] if any(str(c).strip() for c in r)]
         green_rows = []
         pending_rows = []
         for row in data_rows:
-            pid = str(row[pid_col]).strip() if len(row) > pid_col else ""
+            pid = str(row[pid_col]).strip().lower() if len(row) > pid_col else ""
             if pid and pid in allotted_pids:
                 green_rows.append(row)
             else:
@@ -3063,8 +3087,8 @@ def fix_manual_registrations_sheet(get_conn, check_only=False):
         }
 
 
-def read_manual_payment_ids():
-    """Read non-empty Payment IDs from the existing Manual worksheet in order."""
+def read_manual_emails():
+    """Read non-empty registered emails from the existing Manual worksheet in order."""
     if not is_configured():
         raise RuntimeError("Google Sheets env vars (GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_JSON) are not set.")
     with _sheet_lock:
@@ -3080,12 +3104,12 @@ def read_manual_payment_ids():
     if not values:
         return []
     headers = [str(value).strip() for value in values[0]]
-    if "Payment ID" not in headers:
-        raise RuntimeError("'Manual' worksheet is missing 'Payment ID' header.")
-    pid_col = headers.index("Payment ID")
+    if "Email" not in headers:
+        raise RuntimeError("'Manual' worksheet is missing 'Email' header.")
+    pid_col = headers.index("Email")
     result, seen = [], set()
     for row in values[1:]:
-        pid = str(row[pid_col]).strip() if len(row) > pid_col else ""
+        pid = str(row[pid_col]).strip().lower() if len(row) > pid_col else ""
         if pid and pid not in seen:
             seen.add(pid)
             result.append(pid)
@@ -3110,13 +3134,14 @@ def sync_all_to_sheet(conn):
         reg_rows = []
         if not registrations_from_csv(cur):
             cur.execute(
-                'SELECT "Payment ID", "Name", "Email", "Team Name", "Phone", '
-                '"Total Males", "Total Females", "Ticket Type", "Amount", '
-                '"Status", "Registered At", "QR Generated", "Merged Into" '
-                'FROM Registrations ORDER BY "Payment ID"'
+                'SELECT r."Payment ID", r."Name", r."Email", r."Team Name", r."Phone", '
+                'r."Total Males", r."Total Females", r."Ticket Type", r."Amount", '
+                'r."Status", r."Registered At", r."QR Generated", leader."Email" '
+                'FROM Registrations r LEFT JOIN Registrations leader ON leader."Payment ID"=r."Merged Into" '
+                'ORDER BY r."Payment ID"'
             )
             reg_rows = [
-                [("" if v is None else str(v)) for v in row]
+                [("" if v is None else str(v)) for v in row[1:]]
                 for row in cur.fetchall()
             ]
             ws_reg = _get_or_create_tab(ss, "Registrations", REG_HEADERS)
@@ -3280,9 +3305,10 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
         merges = []
         skipped_invalid = 0
         for r in reg_records:
-            pid = str(r.get("Payment ID", "")).strip()
-            if not pid:
+            email = str(r.get("Email", "")).strip().lower()
+            if not email:
                 continue
+            pid = registration_key_for_email(cur, email)
             m_cnt = _to_int(r.get("Total Males"))
             f_cnt = _to_int(r.get("Total Females"))
             if m_cnt < 0 or f_cnt < 0:
@@ -3291,13 +3317,13 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
                 continue
             amt = _to_float(r.get("Amount"))
             reg_at = str(r.get("Registered At", "")).strip() or None
-            merged_into = str(r.get("Merged Into", "")).strip() or None
-            if merged_into and merged_into != pid:
-                merges.append((merged_into, pid))
+            merged_into = str(r.get("Merged Into", "")).strip().lower() or None
+            if merged_into and merged_into != email:
+                merges.append((registration_key_for_email(cur, merged_into), pid))
             reg_params.append((
                 pid,
                 str(r.get("Name", "")).strip() or pid,
-                str(r.get("Email", "")).strip() or None,
+                str(r.get("Email", "")).strip().lower() or None,
                 str(r.get("Team Name", "")).strip() or None,
                 str(r.get("Phone", "")).strip() or None,
                 m_cnt,
@@ -3308,13 +3334,18 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
                 reg_at,
                 str(r.get("QR Generated", "")).strip() or None,
             ))
+        imported_ids = {row[0] for row in reg_params}
+        cur.execute('SELECT "Payment ID" FROM Registrations')
+        known_ids = imported_ids | {row[0] for row in cur.fetchall()}
+        if any(leader not in known_ids for leader, _ in merges):
+            raise ValueError("Merged Into must reference an existing registered email")
         reg_count = len(reg_params)
         if reg_params:
             cur.executemany(
                 'INSERT INTO Registrations ("Payment ID", "Name", "Email", "Team Name", "Phone", '
                 '"Total Males", "Total Females", "Ticket Type", "Amount", "Status", "Registered At", "QR Generated") '
                 'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) '
-                'ON CONFLICT ("Payment ID") DO UPDATE SET '
+                'ON CONFLICT ("Email") DO UPDATE SET '
                 '"Name" = EXCLUDED."Name", "Email" = EXCLUDED."Email", "Team Name" = EXCLUDED."Team Name", '
                 '"Phone" = EXCLUDED."Phone", "Total Males" = EXCLUDED."Total Males", '
                 '"Total Females" = EXCLUDED."Total Females", "Ticket Type" = EXCLUDED."Ticket Type", '
@@ -3349,7 +3380,7 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
         if not sheet_registrations or outbox_changed_mid_pull:
             pass
         elif not protected_reg_pids and not pending_alloc_outbox:
-            cur.execute('UPDATE Registrations SET "Merged Into" = NULL')
+            cur.execute('UPDATE Registrations SET "Merged Into" = NULL WHERE "Email" IS NOT NULL')
             if merges:
                 cur.executemany(
                     'UPDATE Registrations SET "Merged Into" = %s WHERE "Payment ID" = %s',
@@ -3400,7 +3431,7 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
         alloc_count = 0
         stale_allocs = []
         if include_allocations and not dr.enabled() and not pending_alloc_outbox and not outbox_changed_mid_pull:
-            cur.execute('SELECT "Payment ID" FROM Registrations')
+            cur.execute('SELECT "Email" FROM Registrations WHERE "Email" IS NOT NULL')
             valid_pids = {r[0] for r in cur.fetchall()}
             cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
             valid_rooms = {(str(h).strip(), int(rn)) for h, rn in cur.fetchall()}
@@ -3412,13 +3443,13 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
                 room_no = _to_int(al.get("Room Number"), default=-1)
                 if not hostel or room_no < 0:
                     continue
-                mems = [str(al.get(f"Mem {i}", "")).strip() or None for i in range(1, 6)]
+                mems = [str(al.get(f"Mem {i}", "")).strip().lower() or None for i in range(1, 6)]
                 if not any(mems):
                     alloc_deletes.append((hostel, room_no))
                 elif (hostel, room_no) not in valid_rooms:
                     log.warning("Skipping sheet allocation for unknown room %s %s", hostel, room_no)
                 elif any(m and m not in valid_pids for m in mems):
-                    log.warning("Skipping sheet allocation for %s %s due to unknown Payment ID", hostel, room_no)
+                    log.warning("Skipping sheet allocation for %s %s due to unknown registered email", hostel, room_no)
                 else:
                     alloc_upserts.append((hostel, room_no, *mems))
 
@@ -3466,10 +3497,13 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
             cur.execute(
                 'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" FROM Allocations'
             )
+            cur_rows = cur.fetchall()
+            cur.execute('SELECT "Email", "Payment ID" FROM Registrations WHERE "Email" IS NOT NULL')
+            email_ids = dict(cur.fetchall())
             stale_allocs = [
-                (row[0], row[1]) for row in cur.fetchall()
+                (row[0], row[1]) for row in cur_rows
                 if (str(row[0]).strip(), int(row[1])) not in sheet_alloc_keys
-                and not any(m and str(m).strip() in recent_pids for m in row[2:])
+                and not any(m and email_ids.get(str(m).strip()) in recent_pids for m in row[2:])
             ]
             if stale_allocs:
                 cur.executemany(

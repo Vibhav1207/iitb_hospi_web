@@ -45,11 +45,11 @@
         </svg>
         <section class="sci-fi-frame">
           <h1 class="tf-heading" style="margin-bottom:6px">Check Your Hostel Room</h1>
-          <p class="muted" style="margin:0 0 14px">Enter your registered <b>Email</b> or <b>Payment ID</b> to view your allotted hostel, room number, and room password.</p>
+          <p class="muted" style="margin:0 0 14px">Enter your registered <b>Email</b> to view your allotted hostel, room number, and room password.</p>
           <div class="row search-row">
             <div class="search-box">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-              <input id="queryInput" placeholder="e.g. name@email.com or pay_live_0001" autocomplete="off" />
+              <input id="queryInput" placeholder="e.g. name@example.com" autocomplete="off" />
             </div>
             <button id="checkBtn" type="button" onclick="lookupRoom()">Check Room</button>
           </div>
@@ -104,10 +104,10 @@
         }
 
         html += `<div class="group-name">${esc(b.name)}${b.team ? " · " + esc(b.team) : ""}</div>
-                 <div class="muted"><span class="mono">${esc(b.payment_id)}</span> · ${b.males} male, ${b.females} female</div>`;
+                 <div class="muted"><span class="mono">${esc(b.email)}</span> · ${b.males} male, ${b.females} female</div>`;
 
         if (b.locked && b.merged_into) {
-          html += `<div class="muted" style="margin-top:6px">Merged into group leader: <b>${esc(b.merged_into.name)}</b> (<span class="mono">${esc(b.merged_into.payment_id)}</span>)</div>`;
+          html += `<div class="muted" style="margin-top:6px">Merged into group leader: <b>${esc(b.merged_into.name)}</b> (<span class="mono">${esc(b.merged_into.email)}</span>)</div>`;
         }
 
         if (d.members && d.members.length) {

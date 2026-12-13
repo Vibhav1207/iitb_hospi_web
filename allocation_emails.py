@@ -173,7 +173,7 @@ def _recovery_snapshot(cur, pid):
             FROM public.allocations a
             CROSS JOIN LATERAL unnest(ARRAY[a."Mem 1", a."Mem 2", a."Mem 3",
                                             a."Mem 4", a."Mem 5"]) AS bed(pid)
-            JOIN members m ON m.pid=bed.pid
+            JOIN members m ON lower(btrim(m."Email"))=bed.pid
             GROUP BY 1,2
         )
         SELECT lead."Name", lead."Team Name", lead."Email",

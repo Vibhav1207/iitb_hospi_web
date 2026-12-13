@@ -216,7 +216,7 @@ def group_errors(cur):
                  count(*) FILTER (WHERE room."Hostel Type"='Girls') AS girls
           FROM allocations a JOIN rooms room USING ("Hostel Name","Room Number")
           CROSS JOIN LATERAL unnest(ARRAY[a."Mem 1",a."Mem 2",a."Mem 3",a."Mem 4",a."Mem 5"]) AS member(pid)
-          JOIN registrations r ON r."Payment ID"=member.pid GROUP BY 1
+          JOIN registrations r ON lower(btrim(r."Email"))=member.pid GROUP BY 1
         ), groups AS (
           SELECT coalesce(nullif("Merged Into",''),"Payment ID") AS leader,
                  sum("Total Males") AS boys,sum("Total Females") AS girls
