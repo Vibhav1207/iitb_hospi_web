@@ -1019,11 +1019,15 @@ def _publish_counter_display(cur, counter_id, payment_id, booking, given):
         cur.execute("UPDATE public.allocation_counter_intents SET request_id=NULL, revision=revision+1, published_version=NULL WHERE counter_id=%s", (counter_id,))
     payload = _build_live_display_payload(booking, given)
     cur.execute(
-        "UPDATE public.counter_displays "
-        "SET state = 'ALLOTTED', payment_id = %s, payload_json = %s, "
-        "version = COALESCE(version, 1) + 1, updated_at = NOW() "
-        "WHERE counter_id = %s RETURNING version",
-        (payment_id, json.dumps(payload), int(counter_id)),
+        "INSERT INTO public.counter_displays "
+        "(counter_id, state, payment_id, payload_json, version, updated_at) "
+        "VALUES (%s, 'ALLOTTED', %s, %s, 2, NOW()) "
+        "ON CONFLICT (counter_id) DO UPDATE SET "
+        "state = EXCLUDED.state, payment_id = EXCLUDED.payment_id, "
+        "payload_json = EXCLUDED.payload_json, "
+        "version = COALESCE(counter_displays.version, 1) + 1, updated_at = NOW() "
+        "RETURNING version",
+        (int(counter_id), payment_id, json.dumps(payload)),
     )
     row = cur.fetchone()
     version = int(row[0]) if row else None
