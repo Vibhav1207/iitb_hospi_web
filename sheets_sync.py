@@ -8,6 +8,7 @@ Required environment variables (sync is a no-op if not set):
 """
 
 import json
+from room_ids import room_id, room_sort_key, room_pair_key
 import logging
 import os
 import secrets
@@ -909,6 +910,9 @@ def _rows_to_records(values):
     if not values or len(values) < 2:
         return []
     headers = [str(h).strip() for h in values[0]]
+    named_headers = [h for h in headers if h]
+    if len(named_headers) != len(set(named_headers)):
+        raise ValueError("Duplicate sheet headers; column mapping is ambiguous")
     records = []
     for row in values[1:]:
         if not any(str(c).strip() for c in row):
@@ -1031,6 +1035,8 @@ def read_room_records(ss, use_cache=False):
     ranges = [f"'{t}'!A:Z" for t in titles]
     res = ss.values_batch_get(ranges)
     value_ranges = res.get("valueRanges", [])
+    if len(value_ranges) != len(titles):
+        raise ValueError("Incomplete Master room snapshot; refusing stale-room reconciliation")
 
     by_key = {}
     for tab_name, vr in zip(titles, value_ranges):
@@ -1038,12 +1044,15 @@ def read_room_records(ss, use_cache=False):
             hostel = str(row.get("Hostel Name") or row.get("Hostel") or "").strip()
             if not hostel and tab_name.lower() not in ("rooms", "room", "all rooms"):
                 hostel = tab_name
-            room_no = _to_int(row.get("Room Number"), default=-1)
-            if not hostel or room_no < 0:
+            room_no = room_id(row.get("Room Number"))
+            if not hostel or not room_no:
                 continue
             row["Hostel Name"] = hostel
+            row["Room Number"] = room_no
+            if (hostel, room_no) in by_key:
+                raise ValueError(f"Duplicate Master room identifier: {hostel} / {room_no}")
             by_key[(hostel, room_no)] = row
-    return list(by_key.values())
+    return sorted(by_key.values(), key=lambda r: (r["Hostel Name"], room_sort_key(r["Room Number"])))
 
 
 def _room_tab_titles(ss):
@@ -1245,7 +1254,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
     )
     rooms = {}
     for row in cur.fetchall():
-        key = (str(row[0]).strip(), _to_int(row[1], default=-1))
+        key = (str(row[0]).strip(), room_id(row[1]))
         cap_raw = _to_int(row[3], default=0)
         bed_raw = _to_int(row[4], default=0)
         rooms[key] = {
@@ -1264,7 +1273,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
     )
     db_rooms = {}
     for row in cur.fetchall():
-        key = (str(row[0]).strip(), _to_int(row[1], default=-1))
+        key = (str(row[0]).strip(), room_id(row[1]))
         db_rooms[key] = [str(m).strip() if m else None for m in row[2:7]]
 
     cur.execute(
@@ -1284,15 +1293,15 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
     seen_room_keys = set()
     for idx, rec in enumerate(records or [], start=2):
         hostel = str(rec.get("Hostel Name") or rec.get("Hostel") or "").strip()
-        room_no = _to_int(rec.get("Room Number"), default=-1)
+        room_no = room_id(rec.get("Room Number"))
         mems = [str(rec.get(f"Mem {i}") or "").strip().lower() or None for i in range(1, 6)]
         confirm = " ".join(
             str(rec.get(k) or "").strip().lower()
             for k in ("Confirm Delete", "Confirm", "Action")
         ).strip()
-        if not hostel and room_no < 0 and not any(mems):
+        if not hostel and not room_no and not any(mems):
             continue
-        if not hostel or room_no < 0:
+        if not hostel or not room_no:
             errors.append({"row": idx, "error": "Hostel Name and Room Number are required"})
             continue
         key = (hostel, room_no)
@@ -1435,7 +1444,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
         result["statuses"] = [
             {"room": f"{h} {r}",
              "sync_status": "Pending transfer: original allocation kept"}
-            for h, r in sorted(pending_rooms)
+            for h, r in sorted(pending_rooms, key=room_pair_key)
         ]
         if edited_at_ms:
             _alloc_watermark_set(cur, edited_at_ms)
@@ -1448,7 +1457,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
             if pid:
                 old_locations.setdefault(pid, []).append(key)
     for pid in moved_pids:
-        new_keys = sorted(target_by_pid.get(pid) or [])
+        new_keys = sorted(target_by_pid.get(pid) or [], key=room_pair_key)
         old = old_locations.get(pid, [])
         if set(old) != set(new_keys):
             result["moved"].append({
@@ -1509,8 +1518,8 @@ def _compute_full_rooms(cur):
     full_rooms = set()
     for row in cur.fetchall():
         hostel = str(row[0] or "").strip()
-        room_no = _to_int(row[1], default=-1)
-        if not hostel or room_no < 0:
+        room_no = room_id(row[1])
+        if not hostel or not room_no:
             continue
         cap_raw = _to_int(row[2], default=0)
         bed_val = _to_int(row[3], default=0)
@@ -1657,8 +1666,8 @@ def _sync_room_full_colors(ss, full_rooms):
                 hostel = str(rec.get("Hostel Name") or rec.get("Hostel") or "").strip()
                 if not hostel and tab_name.lower() not in ("rooms", "room", "all rooms"):
                     hostel = tab_name
-                room_no = _to_int(rec.get("Room Number"), default=-1)
-                if not hostel or room_no < 0:
+                room_no = room_id(rec.get("Room Number"))
+                if not hostel or not room_no:
                     continue
                 row_states.append((r_idx, (hostel, room_no) in full_rooms))
 
@@ -1704,7 +1713,8 @@ def _read_allocation_state(get_conn):
             'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" '
             'FROM Allocations ORDER BY "Hostel Name", "Room Number"'
         )
-        rows = [[("" if v is None else v) for v in row] for row in cur.fetchall()]
+        rows = [[row[0], room_id(row[1]), *[("" if v is None else v) for v in row[2:]]]
+                for row in sorted(cur.fetchall(), key=room_pair_key)]
         cur.execute("SELECT version FROM public.sync_state WHERE key = 'allotments'")
         version_row = cur.fetchone()
         version = int(version_row[0]) if version_row else 1
@@ -1743,15 +1753,15 @@ def _normalized_allocation_map(rows):
     for row in rows or []:
         if isinstance(row, dict):
             hostel = str(row.get("Hostel Name") or "").strip()
-            room_no = _to_int(row.get("Room Number"), default=-1)
+            room_no = room_id(row.get("Room Number"))
             mems = [str(row.get(f"Mem {i}") or "").strip() or None for i in range(1, 6)]
         else:
             if not row:
                 continue
             hostel = str(row[0] or "").strip()
-            room_no = _to_int(row[1], default=-1)
+            room_no = room_id(row[1])
             mems = [str(m or "").strip() or None for m in list(row)[2:7]]
-        if not hostel or room_no < 0:
+        if not hostel or not room_no:
             continue
         out[(hostel, room_no)] = tuple(m for m in mems if m)
     return out
@@ -1864,10 +1874,10 @@ def _push_allocations_sync(get_conn, claim_ctx=None):
                 if not has_extra_cols:
                     while len(padded) < max(0, len(existing_vals) - 1):
                         padded.append([""] * len(ALLOC_HEADERS))
-                    ws.update("A1", [ALLOC_HEADERS] + padded, value_input_option="USER_ENTERED")
+                    ws.update("A1", [ALLOC_HEADERS] + padded, value_input_option="RAW")
                 else:
                     ws.clear()
-                    ws.update("A1", [ALLOC_HEADERS] + padded, value_input_option="USER_ENTERED")
+                    ws.update("A1", [ALLOC_HEADERS] + padded, value_input_option="RAW")
             except Exception:
                 _invalidate_ws_cache(ss, title)
                 raise
@@ -1951,7 +1961,7 @@ def _build_allotted_rows(cur):
         'ORDER BY a."Hostel Name", a."Room Number"'
     )
     by_pid = {}
-    for hostel, room_no, rtype, pwd, *mems in cur.fetchall():
+    for hostel, room_no, rtype, pwd, *mems in sorted(cur.fetchall(), key=room_pair_key):
         counts = {}
         for m in mems:
             if m:
@@ -1960,7 +1970,7 @@ def _build_allotted_rows(cur):
         for pid, beds in counts.items():
             by_pid.setdefault(pid, []).append({
                 "hostel": hostel,
-                "room": room_no,
+                "room": room_id(room_no),
                 "type": rtype,
                 "password": pwd or "",
                 "beds": beds,
@@ -2421,7 +2431,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         )
     existing = {}
     for row in cur.fetchall():
-        key = (str(row[0]).strip(), _to_int(row[1], default=-1))
+        key = (str(row[0]).strip(), room_id(row[1]))
         existing[key] = {
             "type": row[2],
             "cap": int(row[3]),
@@ -2450,7 +2460,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
                 'FROM Allocations'
             )
         for row in cur.fetchall():
-            key = (str(row[0]).strip(), _to_int(row[1], default=-1))
+            key = (str(row[0]).strip(), room_id(row[1]))
             cnt = sum(1 for m in row[2:] if m and str(m).strip())
             occupied[key] = occupied.get(key, 0) + cnt
     t_allocs = time.perf_counter()
@@ -2466,12 +2476,20 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
     errors = []
 
     zero_bed_rooms = []
+    snapshot_keys = {(str(rm.get("Hostel Name", "")).strip(), room_id(rm.get("Room Number")))
+                     for rm in room_records}
     for rm in room_records:
         hostel = str(rm.get("Hostel Name", "")).strip()
-        room_no = _to_int(rm.get("Room Number"), default=-1)
-        if not hostel or room_no < 0:
+        room_no = room_id(rm.get("Room Number"))
+        if not hostel or not room_no:
             continue
         prev = existing.get((hostel, room_no))
+        if prev is None and room_no.isascii() and room_no.isdecimal():
+            canonical = room_no.lstrip("0") or "0"
+            if (room_no != canonical and (hostel, canonical) in existing
+                    and (hostel, canonical) not in snapshot_keys):
+                raise ValueError(f"Room {hostel}/{room_no} conflicts with legacy label {canonical}; "
+                                 "review physical room identity before importing leading zeros")
         if edited_dt and prev and prev["sheet_updated_at"]:
             try:
                 prev_dt = prev["sheet_updated_at"]
@@ -2501,7 +2519,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
                     freeze_params.append((hostel, room_no, edited_dt))
                 statuses.append({
                     "hostel": hostel,
-                    "room": room_no,
+                    "room": room_id(room_no),
                     "sync_status": "Safe to edit",
                     "frozen": True,
                 })
@@ -2518,7 +2536,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
             changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, True, edited_dt))
             statuses.append({
                 "hostel": hostel,
-                "room": room_no,
+                "room": room_id(room_no),
                 "sync_status": "Safe to edit",
                 "frozen": True,
             })
@@ -2560,12 +2578,12 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
                     freeze_params.append((hostel, room_no, edited_dt))
                 statuses.append({
                     "hostel": hostel,
-                    "room": room_no,
+                    "room": room_id(room_no),
                     "sync_status": f"Error: {err_msg}",
                     "frozen": True,
                     "error": err_msg,
                 })
-                errors.append({"hostel": hostel, "room": room_no, "error": err_msg})
+                errors.append({"hostel": hostel, "room": room_id(room_no), "error": err_msg})
                 continue
 
         if prev is None and (
@@ -2594,7 +2612,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         if editing_flag is False:
             statuses.append({
                 "hostel": hostel,
-                "room": room_no,
+                "room": room_id(room_no),
                 "sync_status": "Synced",
                 "frozen": False,
             })
@@ -2811,17 +2829,18 @@ def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0):
                 before_hostels = {str(r[0]).strip() for r in cur.fetchall() if r[0]}
                 changed, _ = _upsert_room_records_diff(cur, room_records)
                 sheet_room_keys = {
-                    (str(rm.get("Hostel Name", "")).strip(), _to_int(rm.get("Room Number"), default=-1))
+                    (str(rm.get("Hostel Name", "")).strip(), room_id(rm.get("Room Number")))
                     for rm in room_records
-                    if str(rm.get("Hostel Name", "")).strip() and _to_int(rm.get("Room Number"), default=-1) >= 0
+                    if str(rm.get("Hostel Name", "")).strip() and bool(room_id(rm.get("Room Number")))
                 }
                 if sheet_room_keys:
                     cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
                     stale_rooms = [
                         (h, r) for h, r in cur.fetchall()
-                        if (str(h).strip(), int(r)) not in sheet_room_keys
+                        if (str(h).strip(), room_id(r)) not in sheet_room_keys
                     ]
                     if stale_rooms:
+                        log.warning("Master room snapshot omits %d DB rooms; cleanup preserves frozen/allocated rooms", len(stale_rooms))
                         cur.executemany(
                             'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
                             'AND COALESCE("edit_frozen", FALSE) = FALSE '
@@ -2837,7 +2856,7 @@ def discover_new_hostels_from_sheet(get_conn, force=False, min_interval=4.0):
                         else ("Boys" if str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower() in ("boys", "boy", "male", "m") else ""),
                     )
                     for rm in room_records
-                    if _to_int(rm.get("Room Number"), default=-1) >= 0
+                    if bool(room_id(rm.get("Room Number")))
                     and _to_int(str(rm.get("Capacity") or rm.get("Beds") or "").strip(), default=-1) >= 1
                 }
                 valid_pairs = {(h, t) for h, t in valid_pairs if h and t in ("Boys", "Girls")}
@@ -3026,6 +3045,31 @@ def refresh_rooms_from_sheet(get_conn, max_age=2.0, wait_seconds=2.0):
     return validate_rooms_from_sheet(get_conn, max_age=max_age, total_timeout=wait_seconds)
 
 
+def _write_room_export(ws, rows):
+    """Write owned columns in their actual header positions; keep custom columns/row order."""
+    existing = ws.get_all_values()
+    headers = [str(h).strip() for h in existing[0]] if existing else list(ROOM_HEADERS)
+    named_headers = [h for h in headers if h]
+    if "Room Number" not in headers or len(named_headers) != len(set(named_headers)):
+        raise ValueError("Room export requires unique named headers and Room Number")
+    if not existing:
+        ws.update("A1", [headers], value_input_option="RAW")
+    records = [{header: (row[i] if i < len(row) else "") for i, header in enumerate(headers)}
+               for row in existing[1:]]
+    pending = {(str(row[0]), room_id(row[1])): dict(zip(ROOM_HEADERS, row)) for row in rows}
+    output = []
+    for record in records:
+        key = (str(record.get("Hostel Name") or record.get("Hostel") or ws.title).strip(),
+               room_id(record.get("Room Number")))
+        output.append(pending.pop(key, {}))
+    output.extend(pending[key] for key in sorted(pending, key=room_pair_key))
+    if output:
+        updates = [{"range": rowcol_to_a1(2, col + 1) + ":" + rowcol_to_a1(len(output) + 1, col + 1),
+                    "values": [[row.get("Hostel Name" if header == "Hostel" else header, "")] for row in output]}
+                   for col, header in enumerate(headers) if header in ROOM_HEADERS or header == "Hostel"]
+        ws.batch_update(updates, value_input_option="RAW")
+
+
 def sync_all_to_sheet(conn):
     """Push DB state to Sheets, leaving CSV-managed registrations in PostgreSQL."""
     if not is_configured():
@@ -3059,8 +3103,8 @@ def sync_all_to_sheet(conn):
             'FROM Rooms ORDER BY "Hostel Name", "Room Number"'
         )
         room_rows = [
-            [("" if v is None else ("TRUE" if isinstance(v, bool) and v else ("FALSE" if isinstance(v, bool) else str(v)))) for v in row]
-            for row in cur.fetchall()
+            [("" if v is None else room_id(v) if i == 1 else v) for i, v in enumerate(row)]
+            for row in sorted(cur.fetchall(), key=room_pair_key)
         ]
         room_tabs = _room_tab_titles(ss)
         if room_tabs:
@@ -3075,15 +3119,10 @@ def sync_all_to_sheet(conn):
                 if not hrows:
                     continue
                 ws_hostel = _get_or_create_tab(ss, title, ROOM_HEADERS)
-                ws_hostel.clear()
-                ws_hostel.update(
-                    "A1", [ROOM_HEADERS] + hrows,
-                    value_input_option="USER_ENTERED",
-                )
+                _write_room_export(ws_hostel, hrows)
         else:
             ws_room = _get_or_create_tab(ss, "Rooms", ROOM_HEADERS)
-            ws_room.clear()
-            ws_room.update("A1", [ROOM_HEADERS] + room_rows, value_input_option="USER_ENTERED")
+            _write_room_export(ws_room, room_rows)
 
         # 3. Allocations -> Sheet4 (leaves mock 'Allocations' tab untouched)
         cur.execute(
@@ -3092,13 +3131,13 @@ def sync_all_to_sheet(conn):
         )
         alloc_rows = [
             [("" if v is None else str(v)) for v in row]
-            for row in cur.fetchall()
+            for row in sorted(cur.fetchall(), key=room_pair_key)
         ]
         title = _alloc_tab_title(ss)
         ws_alloc = _get_or_create_tab(ss, title, ALLOC_HEADERS)
         padded = [list(r) + [""] * max(0, len(ALLOC_HEADERS) - len(r)) for r in alloc_rows]
         ws_alloc.clear()
-        ws_alloc.update("A1", [ALLOC_HEADERS] + padded, value_input_option="USER_ENTERED")
+        ws_alloc.update("A1", [ALLOC_HEADERS] + padded, value_input_option="RAW")
 
         # 4. Allotted summary tab (Allotted Rooms)
         allotted_rows = _build_allotted_rows(cur)
@@ -3147,6 +3186,8 @@ def sync_all_from_sheet(conn, include_allocations=True):
         batch_tabs = (["Registrations"] if sheet_registrations else []) + [alloc_title] + [str(ws.title).strip() for ws in room_ws]
         batch_res = ss.values_batch_get([f"'{t}'!A:Z" for t in batch_tabs])
         vrs = batch_res.get("valueRanges", [])
+        if len(vrs) != len(batch_tabs):
+            raise ValueError("Incomplete Master snapshot; refusing stale-room reconciliation")
 
         alloc_index = 1 if sheet_registrations else 0
         reg_records = _rows_to_records(vrs[0].get("values", [])) if sheet_registrations and vrs else []
@@ -3158,10 +3199,13 @@ def sync_all_from_sheet(conn, include_allocations=True):
                 hostel = str(row.get("Hostel Name") or row.get("Hostel") or "").strip()
                 if not hostel and tab_name.lower() not in ("rooms", "room", "all rooms"):
                     hostel = tab_name
-                room_no = _to_int(row.get("Room Number"), default=-1)
-                if not hostel or room_no < 0:
+                room_no = room_id(row.get("Room Number"))
+                if not hostel or not room_no:
                     continue
                 row["Hostel Name"] = hostel
+                row["Room Number"] = room_no
+                if (hostel, room_no) in by_key:
+                    raise ValueError(f"Duplicate Master room identifier: {hostel} / {room_no}")
                 by_key[(hostel, room_no)] = row
         room_records = list(by_key.values())
 
@@ -3270,9 +3314,9 @@ def sync_all_from_sheet(conn, include_allocations=True):
         # A per-hostel tab may leave out Hostel Type / Capacity; keep the type already
         # known for that room instead of flipping it to Boys.
         sheet_room_keys = {
-            (str(rm.get("Hostel Name", "")).strip(), _to_int(rm.get("Room Number"), default=-1))
+            (str(rm.get("Hostel Name", "")).strip(), room_id(rm.get("Room Number")))
             for rm in room_records
-            if str(rm.get("Hostel Name", "")).strip() and _to_int(rm.get("Room Number"), default=-1) >= 0
+            if str(rm.get("Hostel Name", "")).strip() and bool(room_id(rm.get("Room Number")))
         }
         room_count = len(sheet_room_keys)
         if room_records:
@@ -3280,9 +3324,10 @@ def sync_all_from_sheet(conn, include_allocations=True):
             cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
             stale_rooms = [
                 (h, r) for h, r in cur.fetchall()
-                if (str(h).strip(), int(r)) not in sheet_room_keys
+                if (str(h).strip(), room_id(r)) not in sheet_room_keys
             ]
             if stale_rooms:
+                log.warning("Master room snapshot omits %d DB rooms; cleanup preserves frozen/allocated rooms", len(stale_rooms))
                 cur.executemany(
                     'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
                     'AND COALESCE("edit_frozen", FALSE) = FALSE '
@@ -3296,90 +3341,13 @@ def sync_all_from_sheet(conn, include_allocations=True):
         alloc_count = 0
         stale_allocs = []
         if include_allocations and not pending_alloc_outbox and not outbox_changed_mid_pull:
-            cur.execute('SELECT "Email" FROM Registrations')
-            valid_pids = {r[0] for r in cur.fetchall()}
-            cur.execute('SELECT "Hostel Name", "Room Number" FROM Rooms')
-            valid_rooms = {(str(h).strip(), int(rn)) for h, rn in cur.fetchall()}
-
-            alloc_deletes = []
-            alloc_upserts = []
-            for al in alloc_records:
-                hostel = str(al.get("Hostel Name", "")).strip()
-                room_no = _to_int(al.get("Room Number"), default=-1)
-                if not hostel or room_no < 0:
-                    continue
-                mems = [str(al.get(f"Mem {i}", "")).strip().lower() or None for i in range(1, 6)]
-                if not any(mems):
-                    alloc_deletes.append((hostel, room_no))
-                elif (hostel, room_no) not in valid_rooms:
-                    log.warning("Skipping sheet allocation for unknown room %s %s", hostel, room_no)
-                elif any(m and m not in valid_pids for m in mems):
-                    log.warning("Skipping sheet allocation for %s %s due to unknown registered email", hostel, room_no)
-                else:
-                    alloc_upserts.append((hostel, room_no, *mems))
-
-            if alloc_deletes:
-                cur.executemany(
-                    'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                    alloc_deletes,
-                )
-            alloc_count = len(alloc_upserts)
-            if alloc_upserts:
-                cur.executemany(
-                    'INSERT INTO Allocations ("Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5") '
-                    'VALUES (%s, %s, %s, %s, %s, %s, %s) '
-                    'ON CONFLICT ("Hostel Name", "Room Number") DO UPDATE SET '
-                    '"Mem 1" = EXCLUDED."Mem 1", "Mem 2" = EXCLUDED."Mem 2", "Mem 3" = EXCLUDED."Mem 3", '
-                    '"Mem 4" = EXCLUDED."Mem 4", "Mem 5" = EXCLUDED."Mem 5"',
-                    alloc_upserts,
-                )
-            sheet_alloc_keys = {(a[0], a[1]) for a in alloc_upserts}
-            recent_pids = set()
-            try:
-                cur.execute(
-                    'SELECT r."Email", l.updated_at FROM public.allotment_logs l JOIN Registrations r ON r."Payment ID" = l.payment_id'
-                )
-                cutoff = time.time() - 30.0
-                for lpid, uat in cur.fetchall():
-                    if not lpid or not uat:
-                        continue
-                    try:
-                        if hasattr(uat, "timestamp"):
-                            ts = uat.timestamp() if uat.tzinfo else uat.replace(tzinfo=__import__("datetime").timezone.utc).timestamp()
-                        else:
-                            dt_mod = __import__("datetime")
-                            s_uat = str(uat).strip().replace(" ", "T")
-                            if not (s_uat.endswith("Z") or "+" in s_uat[10:]):
-                                s_uat += "Z"
-                            ts = dt_mod.datetime.fromisoformat(s_uat.replace("Z", "+00:00")).timestamp()
-                        if ts >= cutoff:
-                            recent_pids.add(str(lpid).strip())
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-
-            cur.execute(
-                'SELECT "Hostel Name", "Room Number", "Mem 1", "Mem 2", "Mem 3", "Mem 4", "Mem 5" FROM Allocations'
-            )
-            stale_allocs = [
-                (row[0], row[1]) for row in cur.fetchall()
-                if (str(row[0]).strip(), int(row[1])) not in sheet_alloc_keys
-                and not any(m and str(m).strip() in recent_pids for m in row[2:])
-            ]
-            if stale_allocs:
-                cur.executemany(
-                    'DELETE FROM Allocations WHERE "Hostel Name" = %s AND "Room Number" = %s',
-                    stale_allocs,
-                )
-            if sheet_room_keys and stale_rooms:
-                cur.executemany(
-                    'DELETE FROM Rooms WHERE "Hostel Name" = %s AND "Room Number" = %s '
-                    'AND COALESCE("edit_frozen", FALSE) = FALSE '
-                    'AND NOT EXISTS (SELECT 1 FROM Allocations a '
-                    'WHERE a."Hostel Name" = Rooms."Hostel Name" AND a."Room Number" = Rooms."Room Number")',
-                    stale_rooms,
-                )
+            # Use the same checked transfer path as webhooks. Missing rows/cut-paste
+            # drafts must not delete committed occupancy or duplicate a moved member.
+            transfer = apply_allocation_sheet_snapshot(cur, alloc_records)
+            if transfer.get("ok"):
+                alloc_count = transfer.get("changed", 0)
+            else:
+                log.warning("Master allocation snapshot retained unchanged: %s", transfer.get("errors"))
 
     # Only bump allotments ETag when actual allocations/merges/stale changes occurred
     if alloc_count > 0 or stale_allocs or (not outbox_changed_mid_pull and merges):

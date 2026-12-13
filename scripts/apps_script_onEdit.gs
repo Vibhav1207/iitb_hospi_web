@@ -78,9 +78,10 @@ function onSheetEdit(e) {
     .getRange(1, 1, 1, lastCol)
     .getValues()[0];
 
-  var values = sheet
-    .getRange(startRow, 1, numRows, lastCol)
-    .getValues();
+  var roomTab = headers.some(function(h) { return String(h).trim() === "Room Number"; });
+  var rowRange = sheet.getRange(startRow, 1, numRows, lastCol);
+  // Display values preserve numeric-looking labels formatted with leading zeros.
+  var values = roomTab ? rowRange.getDisplayValues() : rowRange.getValues();
   var tReadEnd = Date.now();
 
   // Load webhook configuration

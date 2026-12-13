@@ -1,6 +1,7 @@
 """Durable, asynchronous WhatsApp allotment notices using Meta Cloud API (with provider adapter)."""
 
 import json
+from room_ids import room_id, room_sort_key
 import logging
 import math
 import os
@@ -383,13 +384,13 @@ def _recovery_snapshot(cur, pid):
         """,
         (pid, pid, pid),
     )
-    rows = cur.fetchall()
+    rows = sorted(cur.fetchall(), key=lambda r: (r[5], room_sort_key(r[6])))
     if not rows:
         return None, []
     name, team, phone, males, females = rows[0][:5]
     return (
         dict(payment_id=pid, name=name, team=team, phone=phone, males=males, females=females),
-        [dict(hostel=r[5], room=r[6], mine=r[7], password=r[8]) for r in rows],
+        [dict(hostel=r[5], room=room_id(r[6]), mine=r[7], password=r[8]) for r in rows],
     )
 
 

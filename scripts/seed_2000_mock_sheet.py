@@ -27,6 +27,7 @@ if WEB_DIR not in sys.path:
 
 from allocator import plan_gender
 import sheets_sync
+from room_ids import room_id
 
 
 def _build_registrations(start_idx, count, headers, seed):
@@ -180,9 +181,10 @@ def main():
                 htype = "Girls"
             elif t_val in ("boys", "boy", "male", "m"):
                 htype = "Boys"
-            rn = sheets_sync._to_int(rec.get("Room Number"), default=-1)
-            if rn > max_room:
-                max_room = rn
+            label = room_id(rec.get("Room Number"))
+            # This mock generator appends numeric labels only; never parse A001 as 1.
+            if label.isascii() and label.isdecimal():
+                max_room = max(max_room, int(label))
             cap = sheets_sync._to_int(rec.get("Capacity") or rec.get("Beds"), default=0)
             bed = sheets_sync._to_int(rec.get("Bed"), default=cap)
             existing_beds += max(0, min(cap, bed))
@@ -321,8 +323,8 @@ def _allot_mock_ids_in_sheet(ss, start_idx, count):
     already_allotted = set()
     for al in alloc_recs:
         h = str(al.get("Hostel Name", "")).strip()
-        rn = sheets_sync._to_int(al.get("Room Number"), default=-1)
-        if not h or rn < 0:
+        rn = room_id(al.get("Room Number"))
+        if not h or not rn:
             continue
         mems = [str(al.get(f"Mem {i}", "")).strip() or None for i in range(1, 6)]
         alloc_map[(h, rn)] = mems
@@ -335,8 +337,8 @@ def _allot_mock_ids_in_sheet(ss, start_idx, count):
     room_lookup = {}
     for idx, rm in enumerate(room_recs):
         h = str(rm.get("Hostel Name", "")).strip()
-        rn = sheets_sync._to_int(rm.get("Room Number"), default=-1)
-        if not h or rn < 0:
+        rn = room_id(rm.get("Room Number"))
+        if not h or not rn:
             continue
         htype = "Girls" if str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower().startswith("g") else "Boys"
         cap_raw = sheets_sync._to_int(rm.get("Capacity") or rm.get("Beds"), default=0)

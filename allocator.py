@@ -19,10 +19,11 @@ Rooms are always considered in fill order: hostel order, then room number.
 """
 
 from itertools import product
+from room_ids import room_sort_key
 
 
 def _sort_key(room):
-    return (room["horder"], not room.get("cleaning", True), room["room"])
+    return (room["horder"], not room.get("cleaning", True), room_sort_key(room["room"]))
 
 
 def _combo_candidates(empty_rooms, n, exact):
@@ -51,7 +52,7 @@ def _combo_candidates(empty_rooms, n, exact):
             sum(c for c, _ in used),   # fewest rooms
             len(hostels),              # fewest hostels -> group stays together
             hostels,                   # earliest hostels in fill order
-            [groups[k][0]["room"] for _, k in used],  # lowest room numbers
+            [room_sort_key(groups[k][0]["room"]) for _, k in used],  # lowest room numbers
         )
         if best_score is None or score < best_score:
             best_score = score

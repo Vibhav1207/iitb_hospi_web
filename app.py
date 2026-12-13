@@ -6,6 +6,7 @@ Run on Render: gunicorn app:app
 """
 
 import hashlib
+from room_ids import room_id, room_sort_key, room_pair_key, room_payload
 import hmac
 import csv
 import io
@@ -829,9 +830,10 @@ def rooms_of(cur, pid):
     out = []
     for row in cur.fetchall():
         members = [m for m in row[5:] if m]
-        out.append({"hostel": row[0], "room": row[1], "type": row[2], "cap": row[3],
+        out.append({"hostel": row[0], "room": room_id(row[1]), "type": row[2], "cap": row[3],
                     "password": row[4], "members": members,
                     "mine": sum(1 for m in members if m in pid_set)})
+    out.sort(key=lambda r: (r["hostel"], room_sort_key(r["room"])))
     return out
 
 
@@ -895,12 +897,13 @@ def load_rooms(cur, gender):
         cap = max(0, min(raw_cap, bed_val, len(MEM_COLS)))
         priority = 1 if bed_val >= raw_cap else 2
         rooms.append({
-            "hostel": row[0], "room": int(row[1]), "cap": cap, "password": row[3],
+            "hostel": row[0], "room": room_id(row[1]), "cap": cap, "password": row[3],
             "members": members, "free": max(cap - used, 0), "has_row": bool(row[9]),
             "cleaning": bool(row[10]), "lock_put": bool(row[11]),
             "priority": priority,
             "horder": order.index(row[0]) if row[0] in order else len(order),
         })
+    rooms.sort(key=lambda r: (r["horder"], r["hostel"], room_sort_key(r["room"])))
     return rooms
 
 
@@ -955,7 +958,7 @@ def occupant_details(cur, room_list):
 def member_list(room_list, pid, males, females):
     """'Male 1 -> Hostel 16A, Room 101' lines for this group."""
     lines, n = [], {"Boys": 0, "Girls": 0}
-    for r in sorted(room_list, key=lambda x: (x["type"] != "Boys", x["hostel"], x["room"])):
+    for r in sorted(room_list, key=lambda x: (x["type"] != "Boys", x["hostel"], room_sort_key(x["room"]))):
         for _ in range(r["mine"]):
             n[r["type"]] += 1
             label = ("Male " if r["type"] == "Boys" else "Female ") + str(n[r["type"]])
@@ -1179,7 +1182,7 @@ def _apply_allocation_transfer_tx(cur, snapshot, edited_at_ms, timer=None):
         observed = dr.allocation_image(observed_map)
         if base is None or len(original) != len(observed_map):
             return {"ok":False,"error":"Missing allocation baseline or ambiguous room identifiers."}
-        confirmed = {(r["Hostel Name"],int(r["Room Number"])) for r in original
+        confirmed = {(r["Hostel Name"],room_id(r["Room Number"])) for r in original
                      if str(r.get("Confirm Delete") or "").strip().upper()=="DELETE"}
         try:
             merged = dr.merge_allocations(base,current,observed,confirmed)
@@ -2090,7 +2093,7 @@ def _request_receipt(cur, payment_id):
     if fingerprint != previous:
         return jsonify(ok=False,error="Request ID was used for another allotment."),409
     if response:
-        return jsonify(response)
+        return jsonify(room_payload(response))
     return jsonify(ok=False,already=True,committed=True,payment_id=pid,rooms=rooms_of(cur,pid),
                    request_id=key,error="Previously committed; current rooms shown."),409
 
@@ -2672,7 +2675,7 @@ def list_allotments():
             'ORDER BY a."Hostel Name", a."Room Number"'
         )
         rooms_by_pid = {}
-        for row in cur.fetchall():
+        for row in sorted(cur.fetchall(), key=room_pair_key):
             members = [m for m in row[5:] if m]
             counts = {}
             for m in members:
@@ -2681,7 +2684,7 @@ def list_allotments():
             for pid, beds in counts.items():
                 rooms_by_pid.setdefault(pid, []).append({
                     "hostel": row[0],
-                    "room": int(row[1]),
+                    "room": room_id(row[1]),
                     "type": row[2],
                     "cap": int(row[3]),
                     "password": row[4],
@@ -2896,7 +2899,7 @@ def list_available_rooms():
                     "priority": r.get("priority", 1),
                     "occupants": r.get("occupants", []),
                 })
-        out.sort(key=lambda x: (x["type"] != "Boys", x["hostel"], x["room"]))
+        out.sort(key=lambda x: (x["type"] != "Boys", x["hostel"], room_sort_key(x["room"])))
         return jsonify(ok=True, rooms=out)
     except Exception as e:
         app.logger.exception("list_available_rooms failed")
@@ -2949,12 +2952,12 @@ def update_allotment_rooms(raw_pid):
             for item in assignments:
                 hostel = str(item.get("hostel") or "").strip()
                 try:
-                    room_no = int(item.get("room"))
+                    room_no = room_id(item.get("room"))
                     beds = int(item.get("beds") or 0)
                 except (TypeError, ValueError):
                     conn.rollback()
                     return jsonify(ok=False, error="Invalid room or bed count."), 400
-                if not hostel or beds <= 0:
+                if not hostel or not room_no or beds <= 0:
                     continue
                 key = (hostel, room_no)
                 req_map[key] = req_map.get(key, 0) + beds
@@ -3073,7 +3076,7 @@ def update_allotment_rooms(raw_pid):
                 except Exception:
                     pass
 
-    return run_endpoint_tx(_tx, f"update_allotment_rooms({pid})")
+    return run_endpoint_tx(_tx, f"update_allotment_rooms({email})")
 
 
 @app.get("/api/settings/fill-order")
@@ -3552,7 +3555,7 @@ def live_display_state_api(counter_id):
         allotment = None
         if effective_state == "ALLOTTED" and payload_json:
             try:
-                allotment = json.loads(payload_json)
+                allotment = room_payload(json.loads(payload_json))
             except Exception:
                 allotment = None
         resp = jsonify(
@@ -3787,7 +3790,7 @@ def recovery_monitor():
             return jsonify(error="Stale or incomplete manual checkpoint."), 409
         cur.execute("SELECT pg_advisory_xact_lock(hashtext('hospi_allot'))")
         s = dr.state(cur,"FOR UPDATE")
-        if s["generation"] != generation or _dr_db_image(cur) != sorted(base):
+        if s["generation"] != generation or _dr_db_image(cur) != dr.normalize_allocation_image(base):
             return jsonify(error="Manual authority no longer matches database."), 409
         # Keep the sealed input even if validation rejects it.
         rows = body["rows"]

@@ -77,8 +77,9 @@ function drSnapshot(gen, actor) {
   var rows = drRows(sheet);
   drValidate(gen,rows);
   rows.forEach(function (r) {
-    if (!r[0] || !/^\d+$/.test(r[1])) throw Error('Every manual row requires a hostel and numeric room');
-    var key = JSON.stringify([r[0],Number(r[1])]);
+    r[1] = String(r[1] == null ? '' : r[1]).trim();
+    if (!r[0] || !r[1]) throw Error('Every manual row requires a hostel and room identifier');
+    var key = JSON.stringify([r[0],String(r[1]).trim()]);
     if (current.has(key)) throw Error('Duplicate room '+key);
     current.set(key,JSON.stringify(r.slice(0,8)));
   });
@@ -146,14 +147,18 @@ function drMonitor() {
         drReference('DR Groups '+data.generation,['Payment ID','Males','Females','Leader'],data.census.groups);
         props.setProperty('dr_only_ready',String(data.census.ready));
         var initial = data.base.map(function (r) {
-          var row = r.slice(); while(row.length < 8) row.push(''); return row;
+          var row = r.slice(); row[1] = String(row[1]);
+          while(row.length < 8) row.push(''); return row;
         });
         var existing = drRows(sheet);
         if (existing.length && JSON.stringify(existing.map(function(r){return r.slice(0,8);})) !==
             JSON.stringify(initial.map(function(r){return r.map(String);})))
           throw Error('Existing manual inventory differs from the prepared database snapshot');
         drEnsureRows(sheet,initial.length+1);
-        if (initial.length && !existing.length) sheet.getRange(2,1,initial.length,8).setValues(initial);
+        if (initial.length && !existing.length) {
+          sheet.getRange(2,2,initial.length,1).setNumberFormat('@');
+          sheet.getRange(2,1,initial.length,8).setValues(initial);
+        }
         drSnapshot(data.generation,'database');
         props.setProperties({dr_generation:String(data.generation),dr_phase:'PREPARED'});
         drControl('Database fenced. Administrator must verify inventory and activate generation '+data.generation);
@@ -245,6 +250,7 @@ function drReference(name,headers,data) {
   var sheet = drTab(name,headers);
   if (data.length) {
     drEnsureRows(sheet,data.length+1);
+    if (headers[1] === 'Room') sheet.getRange(2,2,data.length,1).setNumberFormat('@');
     sheet.getRange(2,1,data.length,headers.length).setValues(data.map(function(r) {
       return r.map(function(v) {return v == null ? '' : v;});
     }));
@@ -254,19 +260,18 @@ function drReference(name,headers,data) {
 function drValidate(gen,rows) {
   var book = SpreadsheetApp.getActive();
   var rooms = new Map(), leaders = new Map(), limits = new Map(), used = new Map(), seen = new Set();
-  var ready = PropertiesService.getDocumentProperties().getProperty('dr_only_ready') !== 'false';
-  drRows(book.getSheetByName('DR Rooms '+gen)).forEach(function(r) {rooms.set(JSON.stringify([r[0],Number(r[1])]),r);});
+  drRows(book.getSheetByName('DR Rooms '+gen)).forEach(function(r) {rooms.set(JSON.stringify([r[0],String(r[1]).trim()]),r);});
   drRows(book.getSheetByName('DR Groups '+gen)).forEach(function(r) {
     var root = r[3] || r[0], counts = limits.get(root) || [0,0];
     leaders.set(r[0],root);
     limits.set(root,[counts[0]+Number(r[1]),counts[1]+Number(r[2])]);
   });
   rows.forEach(function(r) {
-    var key = JSON.stringify([r[0],Number(r[1])]), room = rooms.get(key);
+    var key = JSON.stringify([r[0],String(r[1]).trim()]), room = rooms.get(key);
     var members = r.slice(2,7).filter(String);
     if (!room || seen.has(key)) throw Error('Unknown or duplicate room '+key);
     seen.add(key);
-    if (members.length > Number(room[3]) || (members.length && ready && String(room[4]).toLowerCase()!=='true'))
+    if (members.length > Number(room[3]) || (members.length && String(room[4]).toLowerCase()!=='true'))
       throw Error('Ineligible or overbooked room '+key);
     if (r[7] && (String(r[7]).trim().toUpperCase()!=='DELETE' || members.length))
       throw Error('DELETE requires an empty room row');

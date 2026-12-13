@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 import hashlib
+from room_ids import room_id, room_sort_key, room_pair_key
 import json
 import os
 import random
@@ -116,7 +117,7 @@ def save(cur, kind, snapshot):
 def baseline(cur, kind):
     cur.execute("SELECT snapshot FROM public.dr_baseline WHERE kind=%s", (kind,))
     row = cur.fetchone()
-    return row[0] if row else None
+    return (normalize_allocation_image(row[0]) if kind == "allocations" else row[0]) if row else None
 
 
 def digest(rows):
@@ -125,14 +126,14 @@ def digest(rows):
 
 def rooms_digest(records):
     fields = ("Hostel Type","Type","Capacity","Beds","Bed","Lock Put","Cleaning","Password","Room Password")
-    return digest(sorted([r["Hostel Name"],int(r["Room Number"]),*[str(r.get(f,"")).strip() for f in fields]]
+    return digest(sorted([r["Hostel Name"],room_id(r["Room Number"]),*[str(r.get(f,"")).strip() for f in fields]]
                          for r in records))
 
 
 def verify_rooms(cur, records, errors):
     cur.execute('SELECT "Hostel Name","Room Number" FROM Rooms')
-    keys = set(cur.fetchall())
-    observed = {(r["Hostel Name"],int(r["Room Number"])) for r in records}
+    keys = {(h, room_id(n)) for h, n in cur.fetchall()}
+    observed = {(r["Hostel Name"],room_id(r["Room Number"])) for r in records}
     complete = bool(keys and keys == observed and not errors and len(records) == len(keys))
     lifetime = max(1,min(3600,int(os.getenv("DR_INVENTORY_TTL_SECONDS","300"))))
     if complete:
@@ -143,7 +144,12 @@ def verify_rooms(cur, records, errors):
 
 
 def allocation_image(records):
-    return sorted([[h,int(n),*members] for (h,n),members in records.items() if members])
+    return normalize_allocation_image([[h, n, *members] for (h,n),members in records.items() if members])
+
+
+def normalize_allocation_image(rows):
+    """Read historical integer room snapshots as strings without rewriting history."""
+    return sorted([[h, room_id(n), *members] for h, n, *members in (rows or [])], key=room_pair_key)
 
 
 def conflict(cur, generation, kind, base, observed, desired):
@@ -181,7 +187,7 @@ def merge_allocations(base, database, sheet, confirmed, prefer=None):
     """Compare bed counts by participant and room; preserve an unfinished cut."""
     def by_person(rows):
         result = defaultdict(Counter)
-        for hostel, number, *members in rows:
+        for hostel, number, *members in normalize_allocation_image(rows):
             for pid in members:
                 result[pid][(hostel,number)] += 1
         return result
@@ -203,7 +209,7 @@ def merge_allocations(base, database, sheet, confirmed, prefer=None):
             rooms[room].extend([pid] * count)
     if any(len(members)>5 for members in rooms.values()):
         raise ValueError("Merged allocation exceeds room slots")
-    return [[h,n,*members] for (h,n),members in sorted(rooms.items())]
+    return [[h,n,*members] for (h,n),members in sorted(rooms.items(), key=lambda item: room_pair_key(item[0]))]
 
 
 def group_errors(cur):

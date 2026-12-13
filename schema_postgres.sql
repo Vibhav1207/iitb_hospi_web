@@ -32,7 +32,7 @@ ALTER TABLE public.registrations
 
 CREATE TABLE public.rooms (
     "Hostel Name"  VARCHAR(50)  NOT NULL,
-    "Room Number"  INT          NOT NULL,
+    "Room Number"  TEXT         NOT NULL,
     "Hostel Type"  VARCHAR(10)  NOT NULL,
     "Capacity"     INT          NOT NULL,
     "Bed"          INT          NOT NULL,
@@ -44,7 +44,7 @@ CREATE TABLE public.rooms (
 
 CREATE TABLE public.allocations (
     "Hostel Name"  VARCHAR(50)  NOT NULL,
-    "Room Number"  INT          NOT NULL,
+    "Room Number"  TEXT         NOT NULL,
     "Mem 1"        VARCHAR(50)  NULL REFERENCES public.registrations("Payment ID"),
     "Mem 2"        VARCHAR(50)  NULL REFERENCES public.registrations("Payment ID"),
     "Mem 3"        VARCHAR(50)  NULL REFERENCES public.registrations("Payment ID"),

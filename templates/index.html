@@ -1391,7 +1391,7 @@
         const key = `${r.hostel}::${r.room}`;
         const effFree = r.free + (heldMap[key] || 0) - (assignedMap[key] || 0);
         if (effFree <= 0) continue;
-        opts.push(`<option value="${esc(key)}" data-free="${effFree}" data-type="${esc(r.type)}">Room ${esc(r.room)} (${effFree} free${r.password ? ` · pw: ${esc(r.password)}` : ""})</option>`);
+        opts.push(`<option value="${esc(JSON.stringify([r.hostel, String(r.room)]))}" data-free="${effFree}" data-type="${esc(r.type)}">Room ${esc(r.room)} (${effFree} free${r.password ? ` · pw: ${esc(r.password)}` : ""})</option>`);
       }
       sel.innerHTML = opts.length ? opts.join("") : '<option value="">No free rooms in this hostel</option>';
       syncEditDefaultBeds(curBoys, curGirls);
@@ -1419,8 +1419,8 @@
     function replaceWithSelectedRoom() {
       const key = document.getElementById("editRoomSelect").value;
       if (!key || !editingAllotment) return;
-      const [hostel, roomStr] = key.split("::");
-      const room = parseInt(roomStr, 10);
+      const [hostel, roomStr] = JSON.parse(key);
+      const room = String(roomStr);
       const meta = roomsCache.find(r => r.hostel === hostel && r.room === room);
       if (!meta) return;
       const need = meta.type === "Boys" ? editingAllotment.males : editingAllotment.females;
@@ -1443,8 +1443,8 @@
     function addRoomAssignment() {
       const key = document.getElementById("editRoomSelect").value;
       if (!key) return;
-      const [hostel, roomStr] = key.split("::");
-      const room = parseInt(roomStr, 10);
+      const [hostel, roomStr] = JSON.parse(key);
+      const room = String(roomStr);
       const beds = Math.max(1, parseInt(document.getElementById("editRoomBeds").value, 10) || 1);
       const meta = roomsCache.find(r => r.hostel === hostel && r.room === room);
       if (!meta) return;
@@ -1467,7 +1467,7 @@
       const origNote = (editingAllotment.note || "").trim();
       const currNote = document.getElementById("editNote").value.trim();
       const selKey = document.getElementById("editRoomSelect").value;
-      if (origSig === currSig && origNote === currNote && selKey && !editingAssignments.some(a => `${a.hostel}::${a.room}` === selKey)) {
+      if (origSig === currSig && origNote === currNote && selKey && !editingAssignments.some(a => JSON.stringify([a.hostel, String(a.room)]) === selKey)) {
         errEl.textContent = "Click '+ Add to List' or 'Replace All Rooms' to apply the selected room before clicking Save Changes.";
         errEl.style.display = "block";
         return;

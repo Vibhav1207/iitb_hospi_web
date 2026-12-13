@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from email.utils import formataddr
 import html
 import json
+from room_ids import room_id, room_sort_key
 import logging
 import math
 import os
@@ -257,6 +258,7 @@ def render_email(snapshot, include_passwords=True, test_mode=False, recipient=No
 <table role="presentation" width="100%"><tr><td>Total members<br><b>{total}</b></td><td style="color:#1d4ed8">Boys<br><b>{males}</b></td><td style="color:#be185d">Girls<br><b>{females}</b></td></tr></table>
 </td></tr></table><h2 style="font-size:20px">Your allotted rooms</h2>{room_block}
 <table role="presentation" width="100%" cellpadding="14" cellspacing="0" style="background:#fff8e8;color:#854d0e;font-size:13px;line-height:1.5"><tr><td><b>Important instructions</b><br>{e(instructions)}</td></tr></table>
+{guidelines_block}
 </td></tr><tr><td style="background:#21191f;color:#e4d5ba;text-align:center;padding:22px"><p>Hospitality Team · IIT Bombay</p><a href="mailto:{e(CONTACT_EMAIL)}" style="color:white">{e(CONTACT_EMAIL)}</a><p style="font-size:11px">AN AETHERIAL RENAISSANCE · 2026</p></td></tr>
 </table></td></tr></table></body></html>'''
     return subject, text_body, html_body
@@ -403,13 +405,13 @@ def _recovery_snapshot(cur, pid):
         """,
         (pid, pid, pid),
     )
-    rows = cur.fetchall()
+    rows = sorted(cur.fetchall(), key=lambda r: (r[5], room_sort_key(r[6])))
     if not rows:
         return None, []
     name, team, email, males, females = rows[0][:5]
     return (
         dict(payment_id=pid, name=name, team=team, email=email, males=males, females=females),
-        [dict(hostel=r[5], room=r[6], mine=r[7], type=r[8], password=r[9]) for r in rows],
+        [dict(hostel=r[5], room=room_id(r[6]), mine=r[7], type=r[8], password=r[9]) for r in rows],
     )
 
 
