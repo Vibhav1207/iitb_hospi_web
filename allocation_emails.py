@@ -221,9 +221,30 @@ def render_email(snapshot, include_passwords=True, test_mode=False, recipient=No
     if not tables:
         txt.append("No rooms attached to this snapshot.")
     instructions = "Keep your room passwords confidential and share them only with registered group members. Carry a valid government or college photo ID for check-in."
-    txt.extend(["", "IMPORTANT INSTRUCTIONS", instructions, "", "Hospitality Team · IIT Bombay", CONTACT_EMAIL, "AN AETHERIAL RENAISSANCE · 2026"])
+    guidelines = (
+        ("1. Room Lock Password", "Do not change the room lock password assigned by the Hospitality Team. Any participant found changing the assigned password will be fined."),
+        ("2. Room Safety", "Do not lock anyone inside the room from the outside under any circumstances. Ensure that all occupants can safely enter and exit the room at all times."),
+        ("3. Wristband Safety & Responsibility", "The wristbands provided during the accommodation allotment process are required for entry to the institute premises and various Techfest events. Participants are responsible for keeping their wristbands safe throughout the festival."),
+    )
+    txt.extend(["", "IMPORTANT INSTRUCTIONS", instructions, "", "IMPORTANT ACCOMMODATION GUIDELINES"])
+    for g_title, g_body in guidelines:
+        txt.extend([g_title, g_body, ""])
+    txt.extend(["Hospitality Team · IIT Bombay", CONTACT_EMAIL, "AN AETHERIAL RENAISSANCE · 2026"])
     text_body = "\n".join(txt) + "\n"
     room_block = "".join(tables) or "<p>No rooms attached to this snapshot.</p>"
+    guideline_rows = "".join(
+        f'<tr><td style="padding:8px 0 0;font-size:13px;line-height:1.5;color:#172033">'
+        f'<b style="color:#172033">{e(g_title)}</b><br>{e(g_body)}</td></tr>'
+        for g_title, g_body in guidelines
+    )
+    guidelines_block = (
+        '<table role="presentation" width="100%" cellpadding="14" cellspacing="0" '
+        'style="margin-top:14px;background:#f8fafc;border:1px solid #e2e8f0">'
+        '<tr><td><table role="presentation" width="100%" cellpadding="0" cellspacing="0">'
+        '<tr><td style="font-size:14px;font-weight:bold;color:#172033;padding-bottom:4px">'
+        'Important Accommodation Guidelines</td></tr>'
+        f'{guideline_rows}</table></td></tr></table>'
+    )
     html_body = f'''<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(subject)}</title></head>
 <body style="margin:0;background:#eef2f7;font-family:Arial,Helvetica,sans-serif;color:#172033">
 <table cellpadding="0" cellspacing="0" role="presentation" width="100%"><tr><td align="center" style="padding:16px 8px">
