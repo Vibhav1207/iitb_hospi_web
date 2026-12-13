@@ -712,7 +712,7 @@
             </div>
             <div class="room-hero-right">
               <div class="room-hero-hostel">${esc(r.hostel)}</div>
-              <div class="room-hero-beds">${esc(r.type ? r.type + " · " : "")}${r.mine} ${r.mine === 1 ? "bed" : "beds"}</div>
+              <div class="room-hero-beds">${esc(r.type ? r.type + " · " : "")}${r.mine} ${r.mine === 1 ? "person" : "people"}</div>
             </div>
           </div>`;
         }
@@ -1222,7 +1222,7 @@
 
       for (const a of list) {
         const pills = (a.rooms || []).map(r =>
-          `<span class="room-pill"><b>${esc(r.hostel)} – Room ${esc(r.room)}</b> (${r.mine} ${r.mine === 1 ? "bed" : "beds"})${r.password ? `<span class="pw-chip">PW: ${esc(r.password)}</span>` : ""}</span>`
+          `<span class="room-pill"><b>${esc(r.hostel)} – Room ${esc(r.room)}</b> (${r.mine} ${r.mine === 1 ? "person" : "people"})${r.password ? `<span class="pw-chip">PW: ${esc(r.password)}</span>` : ""}</span>`
         ).join("");
         const mergedList = a.merged_members || [];
         const mergedText = mergedList.length
