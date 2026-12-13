@@ -14,7 +14,7 @@ import os
 import secrets
 import random
 import disaster_recovery as dr
-from registrations_csv import registration_key_for_email
+from registrations_csv import registration_key_for_email, registration_keys_for_emails
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -3299,16 +3299,22 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
     if not sheet_registrations:
         reg_records = []
 
-    with conn.pipeline():
+    # These reads depend on their predecessors. An outer pipeline adds Flush-only
+    # fetches through the pooler; executemany() already batches the independent writes.
+    # Keep the existing outer transaction/hospi_allot lock until the commit below.
+    with conn.transaction():
         # 1. Upsert Registrations (first pass without Merged Into to satisfy FK order)
         reg_params = []
         merges = []
         skipped_invalid = 0
+        keys = registration_keys_for_emails(cur, [
+            str(r.get(field) or "") for r in reg_records for field in ("Email", "Merged Into")
+        ])
         for r in reg_records:
             email = str(r.get("Email", "")).strip().lower()
             if not email:
                 continue
-            pid = registration_key_for_email(cur, email)
+            pid = keys[email]
             m_cnt = _to_int(r.get("Total Males"))
             f_cnt = _to_int(r.get("Total Females"))
             if m_cnt < 0 or f_cnt < 0:
@@ -3319,7 +3325,7 @@ def sync_all_from_sheet(conn, include_allocations=True, room_max_age=0.0):
             reg_at = str(r.get("Registered At", "")).strip() or None
             merged_into = str(r.get("Merged Into", "")).strip().lower() or None
             if merged_into and merged_into != email:
-                merges.append((registration_key_for_email(cur, merged_into), pid))
+                merges.append((keys[merged_into], pid))
             reg_params.append((
                 pid,
                 str(r.get("Name", "")).strip() or pid,

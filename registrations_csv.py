@@ -150,6 +150,27 @@ def registration_key_for_email(cur, email):
     return key
 
 
+def registration_keys_for_emails(cur, emails):
+    """Resolve a snapshot in at most two queries on the caller's transaction."""
+    emails = sorted({email.strip().lower() for email in emails if email and email.strip()})
+    if not emails:
+        return {}
+    cur.execute('SELECT "Email", "Payment ID" FROM public.registrations WHERE "Email" = ANY(%s)', (emails,))
+    keys = dict(cur.fetchall())
+    new_keys = {email: "reg_" + hashlib.sha256(email.encode()).hexdigest()[:40]
+                for email in emails if email not in keys}
+    if new_keys:
+        cur.execute('SELECT "Payment ID", "Email" FROM public.registrations WHERE "Payment ID" = ANY(%s)',
+                    (list(new_keys.values()),))
+        occupied = dict(cur.fetchall())
+        if len(set(new_keys.values())) != len(new_keys) or any(
+            key in occupied and occupied[key] != email for email, key in new_keys.items()
+        ):
+            raise ValueError("Internal registration key collision; import cancelled")
+    keys.update(new_keys)
+    return keys
+
+
 def upsert_registrations(cur, records):
     """Add or update bookings, preserving QR/merge state and allotted headcounts."""
     for row in records:
