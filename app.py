@@ -881,10 +881,9 @@ def load_rooms(cur, gender):
         'ON a."Hostel Name" = r."Hostel Name" AND a."Room Number" = r."Room Number" '
         'WHERE r."Hostel Type" = %s'
     )
-    if only_ready:
-        sql += (
+    sql += (
             ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
-            'AND COALESCE(r."Bed", r."Capacity") > 0'
+            'AND COALESCE(r."Bed", 0) > 0'
         )
     cur.execute(sql, (gender,))
     rooms = []
@@ -892,7 +891,7 @@ def load_rooms(cur, gender):
         members = list(row[4:9])
         used = sum(1 for m in members if m)
         raw_cap = int(row[2])
-        bed_val = int(row[12]) if row[12] is not None else raw_cap
+        bed_val = int(row[12]) if row[12] is not None else 0
         cap = max(0, min(raw_cap, bed_val, len(MEM_COLS)))
         priority = 1 if bed_val >= raw_cap else 2
         rooms.append({
@@ -1487,14 +1486,13 @@ def stats():
             pass
         where_ready = (
             ' AND r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
-            'AND COALESCE(r."Bed", r."Capacity") > 0'
-            if only_ready else ""
+            'AND COALESCE(r."Bed", 0) > 0'
         )
         cap_expr = (
-            'CASE WHEN r."Capacity" <= COALESCE(r."Bed", r."Capacity") AND r."Capacity" <= 5 '
+            'CASE WHEN r."Capacity" <= COALESCE(r."Bed", 0) AND r."Capacity" <= 5 '
             'THEN (CASE WHEN r."Capacity" < 0 THEN 0 ELSE r."Capacity" END) '
-            'WHEN COALESCE(r."Bed", r."Capacity") <= 5 '
-            'THEN (CASE WHEN COALESCE(r."Bed", r."Capacity") < 0 THEN 0 ELSE COALESCE(r."Bed", r."Capacity") END) '
+            'WHEN COALESCE(r."Bed", 0) <= 5 '
+            'THEN (CASE WHEN COALESCE(r."Bed", 0) < 0 THEN 0 ELSE COALESCE(r."Bed", 0) END) '
             'ELSE 5 END'
         )
         used_expr = (
@@ -1504,7 +1502,7 @@ def stats():
             '+ CASE WHEN a."Mem 4" IS NOT NULL AND a."Mem 4" <> \'\' THEN 1 ELSE 0 END '
             '+ CASE WHEN a."Mem 5" IS NOT NULL AND a."Mem 5" <> \'\' THEN 1 ELSE 0 END)'
         )
-        prio_expr = '(CASE WHEN COALESCE(r."Bed", r."Capacity") >= r."Capacity" THEN 1 ELSE 2 END)'
+        prio_expr = '(CASE WHEN COALESCE(r."Bed", 0) >= r."Capacity" THEN 1 ELSE 2 END)'
         free_expr = '(CASE WHEN eff_cap > used_cnt THEN eff_cap - used_cnt ELSE 0 END)'
         cur.execute(
             f'SELECT htype, COALESCE(SUM(eff_cap), 0), '
@@ -2795,18 +2793,17 @@ def hostels_summary():
             pass
         eligible_cond = (
             '(r."Cleaning" = TRUE AND r."Lock Put" = TRUE '
-            'AND COALESCE(r."Bed", r."Capacity") > 0)'
-            if only_ready else '(1=1)'
+            'AND COALESCE(r."Bed", 0) > 0)'
         )
         cap_expr = (
-            'CASE WHEN r."Capacity" <= COALESCE(r."Bed", r."Capacity") AND r."Capacity" <= 5 '
+            'CASE WHEN r."Capacity" <= COALESCE(r."Bed", 0) AND r."Capacity" <= 5 '
             'THEN (CASE WHEN r."Capacity" < 0 THEN 0 ELSE r."Capacity" END) '
-            'WHEN COALESCE(r."Bed", r."Capacity") <= 5 '
-            'THEN (CASE WHEN COALESCE(r."Bed", r."Capacity") < 0 THEN 0 ELSE COALESCE(r."Bed", r."Capacity") END) '
+            'WHEN COALESCE(r."Bed", 0) <= 5 '
+            'THEN (CASE WHEN COALESCE(r."Bed", 0) < 0 THEN 0 ELSE COALESCE(r."Bed", 0) END) '
             'ELSE 5 END'
         )
         eff_cap_expr = f'(CASE WHEN {eligible_cond} THEN ({cap_expr}) ELSE 0 END)'
-        prio_expr = '(CASE WHEN COALESCE(r."Bed", r."Capacity") >= r."Capacity" THEN 1 ELSE 2 END)'
+        prio_expr = '(CASE WHEN COALESCE(r."Bed", 0) >= r."Capacity" THEN 1 ELSE 2 END)'
         used_expr = (
             '(CASE WHEN a."Mem 1" IS NOT NULL AND a."Mem 1" <> \'\' THEN 1 ELSE 0 END '
             '+ CASE WHEN a."Mem 2" IS NOT NULL AND a."Mem 2" <> \'\' THEN 1 ELSE 0 END '

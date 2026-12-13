@@ -1247,7 +1247,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
     for row in cur.fetchall():
         key = (str(row[0]).strip(), _to_int(row[1], default=-1))
         cap_raw = _to_int(row[3], default=0)
-        bed_raw = _to_int(row[4], default=cap_raw) if row[4] is not None else cap_raw
+        bed_raw = _to_int(row[4], default=0)
         rooms[key] = {
             "type": str(row[2] or "").strip(),
             "capacity": cap_raw,
@@ -1322,7 +1322,7 @@ def apply_allocation_sheet_snapshot(cur, records, edited_at_ms=None):
         if meta["frozen"]:
             errors.append({"room": f"{key[0]} {key[1]}", "error": "Room is frozen (Editing Mode)"})
             continue
-        if only_ready and (
+        if (
             not meta["cleaning"] or not meta["lock_put"]
             or meta["bed"] <= 0
         ):
@@ -1513,7 +1513,7 @@ def _compute_full_rooms(cur):
         if not hostel or room_no < 0:
             continue
         cap_raw = _to_int(row[2], default=0)
-        bed_val = _to_int(row[3], default=cap_raw) if row[3] is not None else cap_raw
+        bed_val = _to_int(row[3], default=0)
         eff_cap = max(0, min(cap_raw, bed_val, 5))
         used = sum(1 for m in row[4:9] if m)
         if eff_cap > 0 and used >= eff_cap:
@@ -2465,6 +2465,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
     statuses = []
     errors = []
 
+    zero_bed_rooms = []
     for rm in room_records:
         hostel = str(rm.get("Hostel Name", "")).strip()
         room_no = _to_int(rm.get("Room Number"), default=-1)
@@ -2481,6 +2482,12 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
                     continue
             except Exception:
                 pass
+
+        # Correct previously inferred Bed values even when editing safeguards
+        # retain the rest of an occupied/frozen room's configuration.
+        if prev and _to_int(rm.get("Bed"), default=0) <= 0 and prev["bed"] != 0:
+            zero_bed_rooms.append((hostel, room_no))
+            prev["bed"] = 0
 
         editing_flag = _get_editing_flag(rm)
         used_beds = occupied.get((hostel, room_no), 0)
@@ -2502,11 +2509,11 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
             # Brand-new room added with Editing = TRUE: insert as frozen so it is not allottable yet.
             cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
             cap = max(1, _to_int(cap_raw, default=1))
-            bed = max(0, _to_int(rm.get("Bed"), default=cap))
+            bed = max(0, _to_int(rm.get("Bed"), default=0))
             raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
             htype = "Girls" if raw_type in ("girls", "girl", "female", "f") else "Boys"
             pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
-            cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
+            cleaning = _to_bool(rm.get("Cleaning"))
             lock_put = _to_bool(rm.get("Lock Put"))
             changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, True, edited_dt))
             statuses.append({
@@ -2520,7 +2527,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         cap_raw = str(rm.get("Capacity") or rm.get("Beds") or "").strip()
         cap_parsed = _to_int(cap_raw, default=-1)
         bed_raw = rm.get("Bed")
-        bed_parsed = _to_int(bed_raw, default=cap_parsed) if str(bed_raw if bed_raw is not None else "").strip() != "" else cap_parsed
+        bed_parsed = _to_int(bed_raw, default=0)
 
         raw_type = str(rm.get("Hostel Type") or rm.get("Type") or "").strip().lower()
         type_err = None
@@ -2568,9 +2575,9 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
             continue
 
         cap = cap_parsed if cap_parsed >= 1 else 1
-        bed = bed_parsed if bed_parsed >= 0 else cap
+        bed = max(0, bed_parsed)
         pwd = str(rm.get("Password") or rm.get("Room Password") or "").strip() or None
-        cleaning = _to_bool(rm.get("Cleaning")) if "Cleaning" in rm else True
+        cleaning = _to_bool(rm.get("Cleaning"))
         lock_put = _to_bool(rm.get("Lock Put"))
         target_frozen = False if editing_flag is False else (prev["frozen"] if prev else False)
 
@@ -2594,6 +2601,14 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
         if unchanged:
             continue
         changed_params.append((hostel, room_no, htype, cap, bed, lock_put, pwd, cleaning, target_frozen, edited_dt))
+
+    if zero_bed_rooms:
+        cur.executemany(
+            'UPDATE Rooms SET "Bed" = 0, '
+            '"config_version" = COALESCE("config_version", 1) + 1 '
+            'WHERE "Hostel Name" = %s AND "Room Number" = %s',
+            zero_bed_rooms,
+        )
 
     if freeze_params:
         if edited_dt:
@@ -2642,7 +2657,7 @@ def _upsert_room_records_diff(cur, room_records, edited_at_ms=None, return_detai
                 [p[:-1] for p in changed_params],
             )
 
-    total_changed = len(changed_params) + len(freeze_params)
+    total_changed = len(changed_params) + len(freeze_params) + len(zero_bed_rooms)
     t_end = time.perf_counter()
     log.info(
         "TIMING_SYNC op=upsert_rooms rows=%d changed=%d rooms_ms=%.2f allocs_ms=%.2f write_ms=%.2f",
