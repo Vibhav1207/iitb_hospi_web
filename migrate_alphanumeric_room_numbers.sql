@@ -34,7 +34,7 @@ DO $$ DECLARE added integer; BEGIN
  END LOOP;
 END $$;
 
-DO $$ DECLARE r record; dependencies text; BEGIN
+DO $$ DECLARE rec_rel record; dependencies text; BEGIN
  IF (SELECT count(*) FROM room_id_columns WHERE relid IN ('public.rooms'::regclass,'public.allocations'::regclass)
      AND name='Room Number')<>2 THEN
    RAISE EXCEPTION 'Expected rooms and allocations Room Number columns';
@@ -44,10 +44,10 @@ DO $$ DECLARE r record; dependencies text; BEGIN
      RAISE EXCEPTION 'Resolve DR/manual sessions and return authority to NORMAL before migration';
    END IF;
  END IF;
- FOR r IN SELECT DISTINCT relid FROM room_id_columns ORDER BY relid LOOP
-   EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE',r.relid::regclass);
+ FOR rec_rel IN SELECT DISTINCT relid FROM room_id_columns ORDER BY relid LOOP
+   EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE',rec_rel.relid::regclass);
  END LOOP;
- IF EXISTS (SELECT FROM room_id_columns r JOIN pg_class c ON c.oid=r.relid
+ IF EXISTS (SELECT FROM room_id_columns ric JOIN pg_class c ON c.oid=ric.relid
             WHERE c.relkind<>'r' OR c.relispartition) THEN
    RAISE EXCEPTION 'Partitioned room tables require a separately reviewed migration';
  END IF;
@@ -56,32 +56,32 @@ DO $$ DECLARE r record; dependencies text; BEGIN
             AND original_type !~ '^character varying\([0-9]+\)$') THEN
    RAISE EXCEPTION 'Unexpected room column type; inspect saved catalog audit';
  END IF;
- IF EXISTS (SELECT FROM room_id_columns r JOIN pg_attribute a
-            ON a.attrelid=r.relid AND a.attnum=r.attnum
+ IF EXISTS (SELECT FROM room_id_columns ric JOIN pg_attribute a
+            ON a.attrelid=ric.relid AND a.attnum=ric.attnum
             WHERE a.attidentity<>'' OR a.attgenerated<>'' OR a.atthasdef) THEN
    RAISE EXCEPTION 'Room defaults/identity/generated expressions require explicit review';
  END IF;
  SELECT string_agg(DISTINCT v.oid::regclass::text,', ') INTO dependencies
- FROM room_id_columns r JOIN pg_depend d
- ON d.refclassid='pg_class'::regclass AND d.refobjid=r.relid AND d.refobjsubid=r.attnum
+ FROM room_id_columns ric JOIN pg_depend d
+ ON d.refclassid='pg_class'::regclass AND d.refobjid=ric.relid AND d.refobjsubid=ric.attnum
  JOIN pg_rewrite w ON d.classid='pg_rewrite'::regclass AND w.oid=d.objid
  JOIN pg_class v ON v.oid=w.ev_class AND v.relkind IN ('v','m');
  IF dependencies IS NOT NULL THEN
    RAISE EXCEPTION 'Dependent views/materialized views need a reviewed preservation plan: %',dependencies;
  END IF;
- IF EXISTS (SELECT FROM room_id_columns r JOIN pg_depend d
-            ON d.refclassid='pg_class'::regclass AND d.refobjid=r.relid AND d.refobjsubid=r.attnum
+ IF EXISTS (SELECT FROM room_id_columns ric JOIN pg_depend d
+            ON d.refclassid='pg_class'::regclass AND d.refobjid=ric.relid AND d.refobjsubid=ric.attnum
             WHERE d.classid='pg_proc'::regclass) THEN
    RAISE EXCEPTION 'Column-bound routines require a separately reviewed type/return contract';
  END IF;
- IF EXISTS (SELECT FROM room_id_columns r JOIN pg_depend d
-            ON d.refclassid='pg_class'::regclass AND d.refobjid=r.relid AND d.refobjsubid=r.attnum
+ IF EXISTS (SELECT FROM room_id_columns ric JOIN pg_depend d
+            ON d.refclassid='pg_class'::regclass AND d.refobjid=ric.relid AND d.refobjsubid=ric.attnum
             JOIN pg_constraint c ON d.classid='pg_constraint'::regclass AND c.oid=d.objid
             WHERE c.contype IN ('c','x')) THEN
    RAISE EXCEPTION 'Room check/exclusion constraints need review for numeric assumptions';
  END IF;
- IF EXISTS (SELECT FROM room_id_columns r JOIN pg_depend d
-            ON d.refclassid='pg_class'::regclass AND d.refobjid=r.relid AND d.refobjsubid=r.attnum
+ IF EXISTS (SELECT FROM room_id_columns ric JOIN pg_depend d
+            ON d.refclassid='pg_class'::regclass AND d.refobjid=ric.relid AND d.refobjsubid=ric.attnum
             JOIN pg_index i ON d.classid='pg_class'::regclass AND i.indexrelid=d.objid
             WHERE i.indexprs IS NOT NULL OR i.indpred IS NOT NULL) THEN
    RAISE EXCEPTION 'Room expression/partial indexes need explicit review';
@@ -107,41 +107,41 @@ CREATE TEMP TABLE room_index_names ON COMMIT DROP AS
 
 -- Compare every field of every row after canonicalizing only room-column types.
 -- Allocation member columns/positions, occupied beds and room attributes are covered.
-CREATE FUNCTION pg_temp.room_rows(relation oid) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE r record; expression text := 'to_jsonb(t)'; answer jsonb;
+CREATE FUNCTION pg_temp.room_rows(target_relid oid) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE rec_col record; expression text := 'to_jsonb(t)'; answer jsonb;
 BEGIN
- FOR r IN SELECT name FROM room_id_columns WHERE relid=relation ORDER BY attnum LOOP
-   expression := format('(%s || jsonb_build_object(%L,t.%I::text))',expression,r.name,r.name);
+ FOR rec_col IN SELECT name FROM room_id_columns WHERE relid=target_relid ORDER BY attnum LOOP
+   expression := format('(%s || jsonb_build_object(%L,t.%I::text))',expression,rec_col.name,rec_col.name);
  END LOOP;
  EXECUTE format('SELECT coalesce(jsonb_agg(data ORDER BY data::text),''[]''::jsonb) '
-                'FROM (SELECT %s AS data FROM %s t) s',expression,relation::regclass) INTO answer;
+                'FROM (SELECT %s AS data FROM %s t) s',expression,target_relid::regclass) INTO answer;
  RETURN answer;
 END $$;
 CREATE TEMP TABLE room_rows_before ON COMMIT DROP AS
- SELECT relid,pg_temp.room_rows(relid) AS rows FROM (SELECT DISTINCT relid FROM room_id_columns) r;
+ SELECT relid,pg_temp.room_rows(relid) AS rows FROM (SELECT DISTINCT relid FROM room_id_columns) distinct_rels;
 
-DO $$ DECLARE r record; BEGIN
- FOR r IN SELECT * FROM room_foreign_keys LOOP
-   EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I',r.conrelid::regclass,r.conname);
+DO $$ DECLARE rec_fk record; rec_col record; BEGIN
+ FOR rec_fk IN SELECT * FROM room_foreign_keys LOOP
+   EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I',rec_fk.conrelid::regclass,rec_fk.conname);
  END LOOP;
- FOR r IN SELECT * FROM room_id_columns ORDER BY relid,attnum LOOP
-   IF r.original_type<>'text' THEN
+ FOR rec_col IN SELECT * FROM room_id_columns ORDER BY relid,attnum LOOP
+   IF rec_col.original_type<>'text' THEN
      EXECUTE format('ALTER TABLE %s ALTER COLUMN %I TYPE text USING %I::text',
-                    r.relid::regclass,r.name,r.name);
+                    rec_col.relid::regclass,rec_col.name,rec_col.name);
    END IF;
  END LOOP;
 END $$;
 SET CONSTRAINTS ALL IMMEDIATE;
-DO $$ DECLARE r record; BEGIN
- FOR r IN SELECT * FROM room_foreign_keys LOOP
-   EXECUTE format('ALTER TABLE %s ADD CONSTRAINT %I %s',r.conrelid::regclass,r.conname,r.definition);
-   IF r.comment IS NOT NULL THEN
-     EXECUTE format('COMMENT ON CONSTRAINT %I ON %s IS %L',r.conname,r.conrelid::regclass,r.comment);
+DO $$ DECLARE rec_fk record; rec_before record; BEGIN
+ FOR rec_fk IN SELECT * FROM room_foreign_keys LOOP
+   EXECUTE format('ALTER TABLE %s ADD CONSTRAINT %I %s',rec_fk.conrelid::regclass,rec_fk.conname,rec_fk.definition);
+   IF rec_fk.comment IS NOT NULL THEN
+     EXECUTE format('COMMENT ON CONSTRAINT %I ON %s IS %L',rec_fk.conname,rec_fk.conrelid::regclass,rec_fk.comment);
    END IF;
  END LOOP;
- FOR r IN SELECT * FROM room_rows_before LOOP
-   IF r.rows IS DISTINCT FROM pg_temp.room_rows(r.relid) THEN
-     RAISE EXCEPTION 'Rows, room keys, member slots or bed occupancy changed in %',r.relid::regclass;
+ FOR rec_before IN SELECT * FROM room_rows_before LOOP
+   IF rec_before.rows IS DISTINCT FROM pg_temp.room_rows(rec_before.relid) THEN
+     RAISE EXCEPTION 'Rows, room keys, member slots or bed occupancy changed in %',rec_before.relid::regclass;
    END IF;
  END LOOP;
  IF EXISTS (SELECT FROM room_foreign_keys old WHERE NOT EXISTS (

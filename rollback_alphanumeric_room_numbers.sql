@@ -47,20 +47,20 @@ CREATE TEMP TABLE rollback_room_rows ON COMMIT DROP AS
  UNION ALL
  SELECT 'public.allocations'::regclass,
         coalesce(jsonb_agg(to_jsonb(a) ORDER BY to_jsonb(a)::text),'[]'::jsonb) FROM public.allocations a;
-DO $$ DECLARE r record; current_rows jsonb; BEGIN
- FOR r IN SELECT * FROM rollback_room_fks LOOP
-   EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I',r.conrelid::regclass,r.conname);
+DO $$ DECLARE rec_fk record; rec_row record; current_rows jsonb; BEGIN
+ FOR rec_fk IN SELECT * FROM rollback_room_fks LOOP
+   EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I',rec_fk.conrelid::regclass,rec_fk.conname);
  END LOOP;
  ALTER TABLE public.allocations ALTER COLUMN "Room Number" TYPE integer USING "Room Number"::integer;
  ALTER TABLE public.rooms ALTER COLUMN "Room Number" TYPE integer USING "Room Number"::integer;
- FOR r IN SELECT * FROM rollback_room_fks LOOP
-   EXECUTE format('ALTER TABLE %s ADD CONSTRAINT %I %s',r.conrelid::regclass,r.conname,r.definition);
+ FOR rec_fk IN SELECT * FROM rollback_room_fks LOOP
+   EXECUTE format('ALTER TABLE %s ADD CONSTRAINT %I %s',rec_fk.conrelid::regclass,rec_fk.conname,rec_fk.definition);
  END LOOP;
- FOR r IN SELECT * FROM rollback_room_rows LOOP
+ FOR rec_row IN SELECT * FROM rollback_room_rows LOOP
    EXECUTE format('SELECT coalesce(jsonb_agg(data ORDER BY data::text),''[]''::jsonb) FROM '
      '(SELECT to_jsonb(t)||jsonb_build_object(''Room Number'',t."Room Number"::text) AS data FROM %s t) s',
-     r.relation) INTO current_rows;
-   IF current_rows IS DISTINCT FROM r.data THEN RAISE EXCEPTION 'Rollback row/slot verification failed'; END IF;
+     rec_row.relation) INTO current_rows;
+   IF current_rows IS DISTINCT FROM rec_row.data THEN RAISE EXCEPTION 'Rollback row/slot verification failed'; END IF;
  END LOOP;
 END $$;
 DO $$ BEGIN
