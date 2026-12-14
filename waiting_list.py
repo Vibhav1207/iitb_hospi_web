@@ -15,53 +15,21 @@ _worker_lock = threading.Lock()
 _worker_started = False
 _wake_event = threading.Event()
 _ctx = {}
+_schema_ready = False
 
 
 def ensure_waiting_list_schema(cur):
-    """Idempotently ensure the waiting_list table and indexes exist."""
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS public.waiting_list (
-            payment_id TEXT PRIMARY KEY,
-            leader_email TEXT NOT NULL DEFAULT '',
-            leader_name TEXT NOT NULL DEFAULT '',
-            team_name TEXT,
-            phone TEXT,
-            original_males INTEGER NOT NULL CHECK (original_males >= 0),
-            original_females INTEGER NOT NULL CHECK (original_females >= 0),
-            allotted_males INTEGER NOT NULL DEFAULT 0 CHECK (allotted_males >= 0),
-            allotted_females INTEGER NOT NULL DEFAULT 0 CHECK (allotted_females >= 0),
-            remaining_males INTEGER NOT NULL DEFAULT 0 CHECK (remaining_males >= 0),
-            remaining_females INTEGER NOT NULL DEFAULT 0 CHECK (remaining_females >= 0),
-            status TEXT NOT NULL DEFAULT 'WAITING'
-                CHECK (status IN ('WAITING', 'PARTIALLY_ALLOTTED', 'FULLY_ALLOTTED')),
-            queue_seq BIGINT GENERATED ALWAYS AS IDENTITY,
-            queue_priority INTEGER NOT NULL DEFAULT 100,
-            source_counter_id INTEGER,
-            source_request_id TEXT,
-            note TEXT,
-            merged_pids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-            allocations_count INTEGER NOT NULL DEFAULT 0 CHECK (allocations_count >= 0),
-            last_email_signature TEXT,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            completed_at TIMESTAMPTZ,
-            CONSTRAINT waiting_list_counts_consistent CHECK (
-                allotted_males + remaining_males = original_males
-                AND allotted_females + remaining_females = original_females
-            )
+    """Read-only schema readiness check; DDL lives exclusively in migrate_waiting_list.sql."""
+    global _schema_ready
+    if _schema_ready:
+        return
+    cur.execute("SELECT to_regclass('public.waiting_list')")
+    row = cur.fetchone()
+    if not row or not row[0]:
+        raise RuntimeError(
+            "Missing required table public.waiting_list; apply migrate_waiting_list.sql first."
         )
-        """
-    )
-    cur.execute(
-        "CREATE INDEX IF NOT EXISTS idx_waiting_list_active_fifo "
-        "ON public.waiting_list (queue_priority, queue_seq, created_at) "
-        "WHERE (remaining_males > 0 OR remaining_females > 0)"
-    )
-    cur.execute(
-        "CREATE INDEX IF NOT EXISTS idx_waiting_list_email "
-        "ON public.waiting_list (LOWER(BTRIM(leader_email)))"
-    )
+    _schema_ready = True
 
 
 def has_active_waiting(cur):
