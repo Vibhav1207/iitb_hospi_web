@@ -432,33 +432,52 @@
 
     function renderAllotted(a) {
       const main = document.getElementById('liveMain');
+      const status = a.allotment_status || ((a.boys_waiting > 0 || a.girls_waiting > 0) ? ((a.boys_rooms?.length || a.girls_rooms?.length) ? 'PARTIALLY_ALLOTTED' : 'WAITING') : 'FULLY_ALLOTTED');
+      const boysWaiting = Number(a.boys_waiting || 0);
+      const girlsWaiting = Number(a.girls_waiting || 0);
+      const isWaitingOnly = status === 'WAITING';
+      const isPartial = status === 'PARTIALLY_ALLOTTED';
+      const topLabel = isWaitingOnly
+        ? 'PRIORITY WAITING LIST'
+        : (isPartial ? 'PARTIAL ALLOTMENT + WAITING' : 'ALLOTMENT SUCCESSFUL');
+      const topBg = isWaitingOnly ? 'background:#b45309;' : (isPartial ? 'background:#d97706;' : '');
+      const waitNote = (boysWaiting > 0 || girlsWaiting > 0)
+        ? `<div class="live-photo-wrap" style="margin-bottom:14px">
+             <div class="live-photo-banner" style="background:#fef3c7;border-color:#f59e0b;color:#78350f">
+               <span>Waiting List: ${boysWaiting > 0 ? `${boysWaiting} Boy(s) ` : ''}${girlsWaiting > 0 ? `${girlsWaiting} Girl(s) ` : ''}pending — remaining rooms will be allotted automatically.</span>
+             </div>
+           </div>`
+        : '';
+      const roomsHtml = isWaitingOnly
+        ? ''
+        : `${renderGenderBlock('BOYS', 'boys', ICONS.male, a.boys_rooms || [])}${renderGenderBlock('GIRLS', 'girls', ICONS.female, a.girls_rooms || [])}`;
       main.innerHTML = `
         <div class="live-panel-wrap">
-          <div class="live-top-tab">ALLOTMENT SUCCESSFUL</div>
+          <div class="live-top-tab" style="${topBg}">${topLabel}</div>
           <div class="live-panel">
             <div class="live-summary-bar">
               <h1 class="live-team-name">${esc(a.team_name || a.leader_name || 'Guest Group')}</h1>
               <div class="live-counts-row">
                 <div class="live-stat-item">
-                  <div class="live-stat-top">${ICONS.users} <span>${esc(a.total_participants)}</span></div>
-                  <div class="live-stat-label">Participants</div>
+                  <div class="live-stat-top">${ICONS.users} <span>${esc(isPartial ? `${a.allotted_participants ?? a.total_participants}/${a.total_participants}` : a.total_participants)}</span></div>
+                  <div class="live-stat-label">${isPartial ? 'Allotted / Total' : 'Participants'}</div>
                 </div>
                 <div class="live-stat-item">
                   <div class="live-stat-top">${ICONS.male} <span>${esc(a.total_boys)}</span></div>
-                  <div class="live-stat-label">Boys</div>
+                  <div class="live-stat-label">${boysWaiting > 0 ? `Boys (${boysWaiting} wait)` : 'Boys'}</div>
                 </div>
                 <div class="live-stat-item">
                   <div class="live-stat-top">${ICONS.female} <span>${esc(a.total_girls)}</span></div>
-                  <div class="live-stat-label">Girls</div>
+                  <div class="live-stat-label">${girlsWaiting > 0 ? `Girls (${girlsWaiting} wait)` : 'Girls'}</div>
                 </div>
               </div>
             </div>
-            ${renderGenderBlock('BOYS', 'boys', ICONS.male, a.boys_rooms || [])}
-            ${renderGenderBlock('GIRLS', 'girls', ICONS.female, a.girls_rooms || [])}
+            ${waitNote}
+            ${roomsHtml}
             <div class="live-photo-wrap">
               <div class="live-photo-banner">
                 ${ICONS.camera}
-                <span>Please take a photo of your allotment details.</span>
+                <span>Please take a photo of your ${isWaitingOnly ? 'waiting list confirmation' : 'allotment details'}.</span>
               </div>
             </div>
           </div>

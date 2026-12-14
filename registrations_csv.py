@@ -165,6 +165,15 @@ def upsert_registrations(cur, records):
             (list(related),),
         )
         occupied = {row[0] for row in cur.fetchall()}
+        cur.execute("SELECT to_regclass('public.waiting_list')")
+        has_wl = cur.fetchone()
+        if has_wl and has_wl[0]:
+            cur.execute(
+                'SELECT payment_id FROM public.waiting_list '
+                'WHERE payment_id = ANY(%s) AND (remaining_males > 0 OR remaining_females > 0)',
+                (list(related),),
+            )
+            occupied.update(row[0] for row in cur.fetchall())
         if occupied:
             blocked = sorted(
                 pid for pid in changed_counts

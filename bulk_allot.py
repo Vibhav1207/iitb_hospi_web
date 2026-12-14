@@ -57,24 +57,26 @@ def _worker_loop(get_conn, allocate_one):
             log.exception("Bulk allocation item failed job=%s", job_id)
         with get_conn() as conn, conn.cursor() as cur:
             status = result.get("status", "failed")
-            cur.execute("""
-                UPDATE public.bulk_allot_items
-                SET status=%s, participants=%s, history_id=%s, error=%s, updated_at=NOW()
-                WHERE job_id=%s AND payment_id=%s AND status='pending'
-            """, (status, int(result.get("participants", 0)), result.get("history_id"), result.get("error"), job_id, payment_id))
+            preserve_item = status in ("pending", "paused")
+            if not preserve_item:
+                cur.execute("""
+                    UPDATE public.bulk_allot_items
+                    SET status=%s, participants=%s, history_id=%s, error=%s, updated_at=NOW()
+                    WHERE job_id=%s AND payment_id=%s AND status='pending'
+                """, (status, int(result.get("participants", 0)), result.get("history_id"), result.get("error"), job_id, payment_id))
             cur.execute("""
                 UPDATE public.bulk_allot_jobs SET
-                  processed_groups=processed_groups+CASE WHEN %s='pending' THEN 0 ELSE 1 END,
+                  processed_groups=processed_groups+CASE WHEN %s THEN 0 ELSE 1 END,
                   allocated_groups=allocated_groups+CASE WHEN %s='allocated' THEN 1 ELSE 0 END,
                   allocated_participants=allocated_participants+%s,
                   capacity_groups=capacity_groups+CASE WHEN %s='capacity' THEN 1 ELSE 0 END,
                   invalid_groups=invalid_groups+CASE WHEN %s='invalid' THEN 1 ELSE 0 END,
                   updated_at=NOW(),
-                  status=CASE WHEN %s='pending' THEN 'paused' ELSE status END,
-                  last_error=CASE WHEN %s='pending' THEN %s ELSE last_error END
-                WHERE id=%s
-            """, (status, status, int(result.get("participants", 0)), status, status,
-                  status, status, result.get("error"), job_id))
+                  status=CASE WHEN %s THEN 'paused' ELSE status END,
+                  last_error=CASE WHEN %s THEN %s ELSE last_error END
+                WHERE id=%s AND status IN ('queued','running')
+            """, (preserve_item, status, int(result.get("participants", 0)), status, status,
+                  preserve_item, preserve_item, result.get("error"), job_id))
         # No fixed sleep: each item already uses bounded transactions and
         # the worker must drain a large backlog without starving progress.
 

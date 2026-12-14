@@ -30,9 +30,10 @@ from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash
 
-from allocator import plan_gender
+from allocator import plan_gender, plan_gender_partial
 import allocation_recovery
 import allocation_emails
+import waiting_list
 import allocation_whatsapp
 import bulk_allot
 from registrations_csv import CsvImportError, HEADERS as REG_CSV_HEADERS, MAX_CSV_BYTES, parse_registration_csv, upsert_registrations
@@ -687,51 +688,52 @@ def get_app_settings(cur):
     return {"fill_order": fill_order, "only_ready_rooms": only_ready}
 
 
-def upsert_allotment_log(cur, booking, rooms, note=None):
+def upsert_allotment_log(cur, booking, rooms, note=None, action="update"):
     """Insert or update the allotment log entry for a leader Payment ID."""
     ensure_allotment_logs_table(cur)
     group_name = booking.get("team") or booking.get("name") or booking["payment_id"]
     rooms_summary = ", ".join(
         f"{r['hostel']} - {r['room']} ({r['mine']} {'bed' if r['mine'] == 1 else 'beds'})"
-        for r in rooms
+        for r in (rooms or [])
     )
     merged_json = json.dumps(booking.get("merged_members") or [])
-    cur.execute(
-        """
-        INSERT INTO public.allotment_logs (
-            payment_id, group_name, leader_name, email,
-            total_males, total_females, merged_members, rooms_summary, note
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (payment_id) DO UPDATE SET
-            group_name = EXCLUDED.group_name,
-            leader_name = EXCLUDED.leader_name,
-            email = EXCLUDED.email,
-            total_males = EXCLUDED.total_males,
-            total_females = EXCLUDED.total_females,
-            merged_members = EXCLUDED.merged_members,
-            rooms_summary = EXCLUDED.rooms_summary,
-            note = COALESCE(EXCLUDED.note, public.allotment_logs.note),
-            updated_at = NOW()
-        """,
-        (
-            booking["payment_id"],
-            group_name,
-            booking.get("name") or "",
-            booking.get("email") or "",
-            int(booking.get("males") or 0),
-            int(booking.get("females") or 0),
-            merged_json,
-            rooms_summary,
-            note,
-        ),
-    )
+    if rooms:
+        cur.execute(
+            """
+            INSERT INTO public.allotment_logs (
+                payment_id, group_name, leader_name, email,
+                total_males, total_females, merged_members, rooms_summary, note
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (payment_id) DO UPDATE SET
+                group_name = EXCLUDED.group_name,
+                leader_name = EXCLUDED.leader_name,
+                email = EXCLUDED.email,
+                total_males = EXCLUDED.total_males,
+                total_females = EXCLUDED.total_females,
+                merged_members = EXCLUDED.merged_members,
+                rooms_summary = EXCLUDED.rooms_summary,
+                note = COALESCE(EXCLUDED.note, public.allotment_logs.note),
+                updated_at = NOW()
+            """,
+            (
+                booking["payment_id"],
+                group_name,
+                booking.get("name") or "",
+                booking.get("email") or "",
+                int(booking.get("males") or 0),
+                int(booking.get("females") or 0),
+                merged_json,
+                rooms_summary,
+                note,
+            ),
+        )
     cur.execute(
         """
         INSERT INTO public.allotment_history (payment_id, action, rooms_summary, note)
         VALUES (%s, %s, %s, %s)
         RETURNING id
         """,
-        (booking["payment_id"], "update", rooms_summary, note),
+        (booking["payment_id"], action, rooms_summary, note),
     )
     return cur.fetchone()[0]
 
@@ -838,15 +840,62 @@ def rooms_of(cur, pid):
 
 
 def write_group_plan(cur, plan, booking, gender):
-    """Distribute planned beds across the leader and each merged group using each group's own Payment ID."""
+    """Distribute planned beds across the leader and each merged group using remaining unallotted counts."""
     key = "males" if gender == "Boys" else "females"
     own_key = "own_males" if gender == "Boys" else "own_females"
-    shares = []
+    raw_shares = []
     if booking.get(own_key, 0) > 0:
-        shares.append([booking["payment_id"], booking[own_key]])
+        raw_shares.append([booking["payment_id"], booking[own_key]])
     for m in booking.get("merged_members") or []:
         if m.get(key, 0) > 0:
-            shares.append([m["payment_id"], m[key]])
+            raw_shares.append([m["payment_id"], m[key]])
+
+    # Subtract already-allotted beds of this gender so incremental waiting-list clearances
+    # preserve exact registration ownership across leader and merged members.
+    share_pids = [spid for spid, _ in raw_shares]
+    used_by_pid = {}
+    if share_pids:
+        cur.execute(
+            'SELECT "Payment ID", "Email" FROM Registrations WHERE "Payment ID" = ANY(%s)',
+            (share_pids,),
+        )
+        email_to_pids = {}
+        emails = []
+        for spid, em in cur.fetchall():
+            if em:
+                em_s = str(em).strip()
+                email_to_pids.setdefault(em_s, []).append(spid)
+                emails.append(em_s)
+        if emails:
+            cond = " OR ".join(f'a."{c}" = ANY(%s)' for c in MEM_COLS)
+            cur.execute(
+                'SELECT ' + ", ".join(f'a."{c}"' for c in MEM_COLS) +
+                ' FROM Allocations a JOIN Rooms r '
+                'ON r."Hostel Name" = a."Hostel Name" AND r."Room Number" = a."Room Number" '
+                f'WHERE r."Hostel Type" = %s AND ({cond})',
+                (gender, *[emails] * len(MEM_COLS)),
+            )
+            email_counts = {}
+            for row in cur.fetchall():
+                for m in row:
+                    if m and str(m).strip() in email_to_pids:
+                        ms = str(m).strip()
+                        email_counts[ms] = email_counts.get(ms, 0) + 1
+            for em_s, cnt in email_counts.items():
+                rem_cnt = cnt
+                for spid in email_to_pids.get(em_s, []):
+                    if rem_cnt <= 0:
+                        break
+                    cap_s = next((c for p, c in raw_shares if p == spid), 0)
+                    take_u = min(rem_cnt, cap_s)
+                    used_by_pid[spid] = used_by_pid.get(spid, 0) + take_u
+                    rem_cnt -= take_u
+
+    shares = []
+    for spid, total_s in raw_shares:
+        rem_s = max(0, total_s - used_by_pid.get(spid, 0))
+        if rem_s > 0:
+            shares.append([spid, rem_s])
 
     share_idx = 0
     for room, count in plan:
@@ -860,7 +909,7 @@ def write_group_plan(cur, plan, booking, gender):
             if shares[share_idx][1] == 0:
                 share_idx += 1
         if remaining > 0:
-            write_room(cur, room, booking["payment_id"], remaining)
+            raise ValueError("Planned beds exceed remaining unallotted registration shares.")
 
 
 def load_rooms(cur, gender):
@@ -977,10 +1026,12 @@ def index():
     return render_template("index.html", is_admin=get_auth_identity()["role"] == "admin", dr_enabled=dr.enabled(), recovery_owner=allocation_recovery.owner(get_auth_identity()))
 
 
-def _build_live_display_payload(booking, given):
+def _build_live_display_payload(booking, given, waiting=None):
     """Build sanitized display payload (no email, phone, payment_id, or unrelated occupants)."""
     boys_rooms = []
     girls_rooms = []
+    boys_allotted = 0
+    girls_allotted = 0
     for r in given or []:
         persons = int(r.get("mine", 0) or 0)
         if persons <= 0:
@@ -993,20 +1044,40 @@ def _build_live_display_payload(booking, given):
         }
         if r.get("type") == "Boys":
             boys_rooms.append(item)
+            boys_allotted += persons
         elif r.get("type") == "Girls":
             girls_rooms.append(item)
+            girls_allotted += persons
+    total_boys = int(booking.get("males", 0))
+    total_girls = int(booking.get("females", 0))
+    boys_waiting = int((waiting or {}).get("remaining_males") or 0)
+    girls_waiting = int((waiting or {}).get("remaining_females") or 0)
+    if waiting is not None:
+        allotment_status = str(waiting.get("status") or "FULLY_ALLOTTED")
+        if waiting.get("allotted_males") is not None:
+            boys_allotted = int(waiting.get("allotted_males") or 0)
+        if waiting.get("allotted_females") is not None:
+            girls_allotted = int(waiting.get("allotted_females") or 0)
+    else:
+        allotment_status = "FULLY_ALLOTTED"
     return {
         "team_name": str(booking.get("team") or booking.get("name") or "Guest Group"),
         "leader_name": str(booking.get("name") or ""),
-        "total_participants": int(booking.get("males", 0)) + int(booking.get("females", 0)),
-        "total_boys": int(booking.get("males", 0)),
-        "total_girls": int(booking.get("females", 0)),
+        "total_participants": total_boys + total_girls,
+        "total_boys": total_boys,
+        "total_girls": total_girls,
+        "allotted_participants": boys_allotted + girls_allotted,
+        "boys_allotted": boys_allotted,
+        "girls_allotted": girls_allotted,
+        "boys_waiting": boys_waiting,
+        "girls_waiting": girls_waiting,
+        "allotment_status": allotment_status,
         "boys_rooms": boys_rooms,
         "girls_rooms": girls_rooms,
     }
 
 
-def _publish_counter_display(cur, counter_id, payment_id, booking, given):
+def _publish_counter_display(cur, counter_id, payment_id, booking, given, waiting=None):
     """Atomically publish committed allotment details to counter_displays inside caller's tx."""
     if counter_id not in VALID_COUNTERS:
         return None
@@ -1019,7 +1090,7 @@ def _publish_counter_display(cur, counter_id, payment_id, booking, given):
         return None  # A parked/retried/older request must not replace newer display data.
     if not op:
         cur.execute("UPDATE public.allocation_counter_intents SET request_id=NULL, revision=revision+1, published_version=NULL WHERE counter_id=%s", (counter_id,))
-    payload = _build_live_display_payload(booking, given)
+    payload = _build_live_display_payload(booking, given, waiting=waiting)
     cur.execute(
         "INSERT INTO public.counter_displays "
         "(counter_id, state, payment_id, payload_json, version, updated_at) "
@@ -1056,14 +1127,22 @@ def _existing_display_details(cur, booking):
     pid = booking["merged_into"]["payment_id"] if booking["locked"] else booking["payment_id"]
     leader = find_booking(cur, pid) if pid != booking["payment_id"] else booking
     given = rooms_of(cur, pid) if leader else []
-    if not given:
+    wait_entry = waiting_list.get_waiting_entry(cur, pid) if leader else None
+    has_pending_wait = bool(wait_entry and (wait_entry["remaining_males"] > 0 or wait_entry["remaining_females"] > 0))
+    if not given and not has_pending_wait:
         return None
-    occupant_details(cur, given)
+    if given:
+        occupant_details(cur, given)
     counter = _operator_display_identity()["counter_id"]
-    version = _publish_counter_display(cur, counter, pid, leader, given)
-    result = dict(ok=True, already=True, allotted=True, booking=leader, rooms=given,
-                  members=member_list(given, pid, leader["males"], leader["females"]),
-                  live_counter_id=counter, live_version=version)
+    version = _publish_counter_display(cur, counter, pid, leader, given, waiting=wait_entry)
+    allotment_status = wait_entry["status"] if has_pending_wait else "FULLY_ALLOTTED"
+    result = dict(
+        ok=True, already=True, allotted=bool(given), allotment_status=allotment_status,
+        waiting=wait_entry, waiting_summary=waiting_list.active_waiting_summary(cur),
+        booking=leader, rooms=given,
+        members=member_list(given, pid, leader["males"], leader["females"]) if given else [],
+        live_counter_id=counter, live_version=version,
+    )
     if request.endpoint == "app_lookup":
         result["lookup_payment_id"] = booking["payment_id"]
     allocation_recovery.commit_result(cur, result, pid)
@@ -1137,6 +1216,36 @@ def live_display_intent():
         conn.close()
 
 
+def _sync_waiting_counter_display(cur, counter_id, payment_id, source_request_id, booking, given, waiting):
+    """Update original counter display on auto-clearance ONLY if still showing the same group and generation."""
+    if not counter_id or counter_id not in VALID_COUNTERS:
+        return None
+    cur.execute(
+        "SELECT state, payment_id FROM public.counter_displays WHERE counter_id = %s FOR UPDATE",
+        (int(counter_id),),
+    )
+    row = cur.fetchone()
+    if not row or row[0] != "ALLOTTED" or row[1] != payment_id:
+        return None
+    cur.execute(
+        "SELECT request_id FROM public.allocation_counter_intents WHERE counter_id = %s FOR UPDATE",
+        (int(counter_id),),
+    )
+    intent_row = cur.fetchone()
+    if intent_row and intent_row[0] and source_request_id and intent_row[0] != source_request_id:
+        return None
+    payload = _build_live_display_payload(booking, given, waiting=waiting)
+    cur.execute(
+        "UPDATE public.counter_displays SET payload_json = %s, "
+        "version = COALESCE(version, 1) + 1, updated_at = NOW() "
+        "WHERE counter_id = %s AND state = 'ALLOTTED' AND payment_id = %s "
+        "RETURNING version",
+        (json.dumps(payload), int(counter_id), payment_id),
+    )
+    ver_row = cur.fetchone()
+    return int(ver_row[0]) if ver_row else None
+
+
 def _sync_counter_display_on_room_change(cur, pid, booking, given):
     """If an allotment is currently displayed on any counter, update or clear it atomically."""
     pids = group_pids_of(cur, pid)
@@ -1149,8 +1258,10 @@ def _sync_counter_display_on_room_change(cur, pid, booking, given):
     cids = [int(r[0]) for r in cur.fetchall()]
     if not cids:
         return
-    if given:
-        payload_json = json.dumps(_build_live_display_payload(booking, given))
+    wait_entry = waiting_list.get_waiting_entry(cur, pid)
+    has_pending_wait = bool(wait_entry and (wait_entry["remaining_males"] > 0 or wait_entry["remaining_females"] > 0))
+    if given or has_pending_wait:
+        payload_json = json.dumps(_build_live_display_payload(booking, given, waiting=wait_entry))
         for cid in cids:
             cur.execute(
                 "UPDATE public.counter_displays SET payload_json = %s, "
@@ -1303,6 +1414,14 @@ def public_my_room():
 
         check_pid = booking["merged_into"]["payment_id"] if booking["locked"] else booking["payment_id"]
         given = rooms_of(cur, check_pid)
+        wait_entry = waiting_list.get_waiting_entry(cur, check_pid)
+        has_pending_wait = bool(wait_entry and (wait_entry["remaining_males"] > 0 or wait_entry["remaining_females"] > 0))
+        if has_pending_wait:
+            status = "PARTIALLY_ALLOTTED" if given else "WAITING"
+        elif given:
+            status = "FULLY_ALLOTTED"
+        else:
+            status = "NOT_ALLOTTED"
         allotted = bool(given)
         members = []
         if allotted:
@@ -1312,6 +1431,8 @@ def public_my_room():
         return jsonify(
             ok=True,
             allotted=allotted,
+            status=status,
+            waiting=wait_entry,
             booking={
                 "payment_id": booking["payment_id"],
                 "name": booking["name"],
@@ -1394,19 +1515,23 @@ def scan():
                           f"Scan {leader['payment_id']} instead.",
                 )
 
-            # Already allotted? -> error + room details + who is in them
+            # Already allotted or already in priority waiting list?
             existing = rooms_of(cur, pid)
-            if existing:
-                if _intentional_lookup():
+            existing_wait = waiting_list.get_waiting_entry(cur, pid)
+            if existing or (existing_wait and (existing_wait["remaining_males"] > 0 or existing_wait["remaining_females"] > 0)):
+                if _intentional_lookup() and (existing or (existing_wait and (existing_wait["remaining_males"] > 0 or existing_wait["remaining_females"] > 0))):
                     result = _existing_display_details(cur, booking)
                     conn.commit()
                     return _no_store_response(jsonify(result))
-                occupant_details(cur, existing)
+                if existing:
+                    occupant_details(cur, existing)
+                wait_summary = waiting_list.active_waiting_summary(cur)
                 conn.rollback()
                 return jsonify(ok=False, already=True,
-                               error="This QR is ALREADY allotted. No new rooms given.",
+                               error=("This QR is ALREADY in the priority waiting list." if not existing else "This QR is ALREADY allotted. No new rooms given."),
                                booking=booking, rooms=existing,
-                               members=member_list(existing, pid, booking["males"], booking["females"]))
+                               waiting=existing_wait, waiting_summary=wait_summary,
+                               members=member_list(existing, pid, booking["males"], booking["females"]) if existing else [])
 
             if booking["own_males"] < 0 or booking["own_females"] < 0 or any(
                 m["males"] < 0 or m["females"] < 0 for m in booking.get("merged_members") or []
@@ -1418,42 +1543,74 @@ def scan():
                 conn.rollback()
                 return jsonify(ok=False, error="Booking has 0 males and 0 females.", booking=booking)
 
-            # Plan boys and girls first; write nothing unless BOTH fit.
+            if waiting_list.has_active_waiting(cur):
+                wait_summary = waiting_list.active_waiting_summary(cur)
+                conn.rollback()
+                return jsonify(
+                    ok=False, waiting_paused=True, waiting_summary=wait_summary, booking=booking,
+                    error="New allotments paused. Clearing priority waiting list.",
+                ), 409
+
+            # Plan as many eligible beds as possible per gender; place remainder on waiting list.
             plans = []
             for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
                 if n == 0:
                     continue
-                p = plan_gender(load_rooms(cur, gender), n)
-                if p is None:
-                    conn.rollback()
-                    return jsonify(ok=False, booking=booking,
-                                   error=f"Not enough free {gender.lower()} beds for {n} people. Nothing was allotted.")
-                plans.append((gender, p))
+                p, feasible = plan_gender_partial(load_rooms(cur, gender), n)
+                if p and feasible > 0:
+                    plans.append((gender, p))
 
             for gender, p in plans:
                 write_group_plan(cur, p, booking, gender)
             given = rooms_of(cur, pid)
-            history_id = upsert_allotment_log(cur, booking, given)
-            allocation_emails.enqueue_safely(cur, booking, given, history_id)
-            allocation_whatsapp.enqueue_safely(cur, booking, given, history_id)
+            allot_m, allot_f = waiting_list.count_allotted_by_gender(given)
+            is_partial_or_waiting = (allot_m < booking["males"] or allot_f < booking["females"])
+            wait_entry = None
+            if is_partial_or_waiting:
+                wait_entry = waiting_list.upsert_waiting_entry(
+                    cur, booking, allot_m, allot_f, request_id=timer.req_id
+                )
+                history_id = upsert_allotment_log(
+                    cur, booking, given, note=wait_entry["status"],
+                    action="partial_allot" if given else "waitlist_join",
+                )
+                sig = waiting_list.state_signature(booking, given, wait_entry)
+                if allocation_emails.enqueue_safely(cur, booking, given, history_id, waiting=wait_entry, state_sig=sig):
+                    waiting_list.mark_email_signature(cur, pid, sig)
+            else:
+                history_id = upsert_allotment_log(cur, booking, given)
+                allocation_emails.enqueue_safely(cur, booking, given, history_id)
+                allocation_whatsapp.enqueue_safely(cur, booking, given, history_id)
+
             bump_allotments_version(cur)
             ident = getattr(g, "auth_identity", None) or get_auth_identity()
             live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
-            live_ver = _publish_counter_display(cur, live_cid, pid, booking, given) if live_cid else None
-            if sheets_sync.is_configured():
+            live_ver = _publish_counter_display(cur, live_cid, pid, booking, given, waiting=wait_entry) if live_cid else None
+            if sheets_sync.is_configured() and given:
                 sheets_sync.enqueue_outbox_batch(cur, [("allocations", None), ("allotted_rooms", None)])
             timer.mark("db_write")
-            occupant_details(cur, given)
+            if given:
+                occupant_details(cur, given)
             _save_scan_receipt(cur, booking, given, live_cid, live_ver)
+            wait_summary = waiting_list.active_waiting_summary(cur)
             conn.commit()
             timer.mark("commit")
             timer.log(200)
 
-            sheets_sync.wake_outbox_worker(get_conn)
+            if given:
+                sheets_sync.wake_outbox_worker(get_conn)
 
-            return jsonify(ok=True, booking=booking, rooms=given,
-                           members=member_list(given, pid, booking["males"], booking["females"]),
-                           live_counter_id=live_cid, live_version=live_ver)
+            return jsonify(
+                ok=True,
+                allotment_status=(wait_entry["status"] if wait_entry else "FULLY_ALLOTTED"),
+                waiting=wait_entry,
+                waiting_summary=wait_summary,
+                booking=booking,
+                rooms=given,
+                members=member_list(given, pid, booking["males"], booking["females"]) if given else [],
+                live_counter_id=live_cid,
+                live_version=live_ver,
+            )
         except Exception:
             if conn is not None:
                 try:
@@ -1531,6 +1688,7 @@ def stats():
             }
         if dr.enabled():
             out["recovery"] = dr.state(cur)
+        out["waiting"] = waiting_list.active_waiting_summary(cur)
         return jsonify(out)
     except Exception as e:
         app.logger.exception("stats failed")
@@ -1623,18 +1781,28 @@ def app_desk_logout():
 
 
 def _app_booking_payload(cur, booking):
-    """Return full app status for a booking (QR payload, group info, and allotment if done)."""
+    """Return full app status for a booking (QR payload, group info, and allotment/waiting if any)."""
     pid = booking["payment_id"]
     # If this user was merged into a leader, check if the leader's group has been allotted.
     check_pid = booking["merged_into"]["payment_id"] if booking["locked"] else pid
     given = rooms_of(cur, check_pid)
+    wait_entry = waiting_list.get_waiting_entry(cur, check_pid)
+    wait_summary = waiting_list.active_waiting_summary(cur)
     allotted = bool(given)
     members = []
     if allotted:
         occupant_details(cur, given)
         leader_booking = find_booking(cur, check_pid) if check_pid != pid else booking
         members = member_list(given, check_pid, leader_booking["males"], leader_booking["females"])
-    return jsonify(ok=True, booking=booking, allotted=allotted, rooms=given, members=members)
+    return jsonify(
+        ok=True,
+        booking=booking,
+        allotted=allotted,
+        rooms=given,
+        members=members,
+        waiting=wait_entry,
+        waiting_summary=wait_summary,
+    )
 
 
 @app.route("/api/app/login", methods=["POST", "OPTIONS"])
@@ -1738,6 +1906,10 @@ def app_merge():
             if rooms_of(cur, leader_pid):
                 conn.rollback()
                 return jsonify(ok=False, error="Your group is already allotted rooms; cannot add more members."), 400
+            leader_wait = waiting_list.get_waiting_entry(cur, leader_pid)
+            if leader_wait and (leader_wait["remaining_males"] > 0 or leader_wait["remaining_females"] > 0):
+                conn.rollback()
+                return jsonify(ok=False, error="Your group is in the priority waiting list; cannot merge additional members."), 400
 
             member = find_booking(cur, member_pid)
             if not member:
@@ -1752,6 +1924,10 @@ def app_merge():
             if rooms_of(cur, member_pid):
                 conn.rollback()
                 return jsonify(ok=False, error=f"QR '{member_pid}' is already allotted rooms and cannot be merged."), 400
+            member_wait = waiting_list.get_waiting_entry(cur, member_pid)
+            if member_wait and (member_wait["remaining_males"] > 0 or member_wait["remaining_females"] > 0):
+                conn.rollback()
+                return jsonify(ok=False, error=f"QR '{member_pid}' is in the priority waiting list and cannot be merged."), 400
 
             # Lock the friend's QR (and any sub-members they previously absorbed) under leader_pid.
             cur.execute(
@@ -1918,13 +2094,26 @@ def app_allot():
                 conn.rollback()
                 return receipt
             existing = rooms_of(cur, leader_pid)
-            if existing:
-                occupant_details(cur, existing)
+            existing_wait = waiting_list.get_waiting_entry(cur, leader_pid)
+            if existing or (existing_wait and (existing_wait["remaining_males"] > 0 or existing_wait["remaining_females"] > 0)):
+                if existing:
+                    occupant_details(cur, existing)
+                wait_summary = waiting_list.active_waiting_summary(cur)
                 conn.rollback()
                 return jsonify(
                     ok=False, already=True, booking=leader, rooms=existing,
-                    members=member_list(existing, leader_pid, leader["males"], leader["females"]),
-                    error=f"Leader '{leader_pid}' is ALREADY allotted rooms.",
+                    waiting=existing_wait, waiting_summary=wait_summary,
+                    members=member_list(existing, leader_pid, leader["males"], leader["females"]) if existing else [],
+                    error=(f"Leader '{leader_pid}' is ALREADY in the priority waiting list." if not existing else f"Leader '{leader_pid}' is ALREADY allotted rooms."),
+                ), 409
+
+            if waiting_list.has_active_waiting(cur):
+                wait_summary = waiting_list.active_waiting_summary(cur)
+                conn.rollback()
+                timer.log(409)
+                return jsonify(
+                    ok=False, waiting_paused=True, waiting_summary=wait_summary, booking=leader,
+                    error="New allotments paused. Clearing priority waiting list.",
                 ), 409
 
             # Merge any additional groups scanned/added by QR or email
@@ -1986,15 +2175,9 @@ def app_allot():
             for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
                 if n == 0:
                     continue
-                p = plan_gender(load_rooms(cur, gender), n)
-                if p is None:
-                    conn.rollback()
-                    timer.log(400)
-                    return jsonify(
-                        ok=False, booking=booking,
-                        error=f"Not enough free {gender.lower()} beds for {n} people. Nothing was allotted.",
-                    ), 400
-                plans.append((gender, p))
+                p, feasible = plan_gender_partial(load_rooms(cur, gender), n)
+                if p and feasible > 0:
+                    plans.append((gender, p))
             timer.mark("rooms_algo")
             timer.mark_stage("allocation_algorithm_ms", algorithm_started)
 
@@ -2003,23 +2186,41 @@ def app_allot():
                 write_group_plan(cur, p, booking, gender)
 
             given = rooms_of(cur, leader_pid)
-            occupant_details(cur, given)
-            history_id = upsert_allotment_log(cur, booking, given, note=note)
-            allocation_emails.enqueue_safely(cur, booking, given, history_id)
-            allocation_whatsapp.enqueue_safely(cur, booking, given, history_id)
-            bump_allotments_version(cur)
+            if given:
+                occupant_details(cur, given)
             ident = getattr(g, "auth_identity", None) or get_auth_identity()
             live_cid = ident["counter_id"] if ident and ident.get("counter_id") in VALID_COUNTERS else None
+            allot_m, allot_f = waiting_list.count_allotted_by_gender(given)
+            is_partial_or_waiting = (allot_m < booking["males"] or allot_f < booking["females"])
+            wait_entry = None
+            if is_partial_or_waiting:
+                wait_entry = waiting_list.upsert_waiting_entry(
+                    cur, booking, allot_m, allot_f,
+                    counter_id=live_cid, request_id=timer.req_id, note=note,
+                )
+                history_id = upsert_allotment_log(
+                    cur, booking, given, note=note or wait_entry["status"],
+                    action="partial_allot" if given else "waitlist_join",
+                )
+                sig = waiting_list.state_signature(booking, given, wait_entry)
+                if allocation_emails.enqueue_safely(cur, booking, given, history_id, waiting=wait_entry, state_sig=sig):
+                    waiting_list.mark_email_signature(cur, leader_pid, sig)
+            else:
+                history_id = upsert_allotment_log(cur, booking, given, note=note)
+                allocation_emails.enqueue_safely(cur, booking, given, history_id)
+                allocation_whatsapp.enqueue_safely(cur, booking, given, history_id)
+            bump_allotments_version(cur)
             display_started = time.perf_counter()
-            live_ver = _publish_counter_display(cur, live_cid, leader_pid, booking, given) if live_cid else None
-            live_publication_ms = round((time.perf_counter() - display_started) * 1000, 2) if live_cid else 0.0
+            live_ver = _publish_counter_display(cur, live_cid, leader_pid, booking, given, waiting=wait_entry) if live_cid else None
+            live_publication_ms = round((time.perf_counter() - display_started) * 1000, 2) if live_ver else 0.0
             enqueue_started = time.perf_counter()
-            if sheets_sync.is_configured():
+            if sheets_sync.is_configured() and (given or affected_pids):
                 outbox_jobs = []
                 if affected_pids:
                     outbox_jobs.append(("registrations", affected_pids))
-                outbox_jobs.append(("allocations", None))
-                outbox_jobs.append(("allotted_rooms", None))
+                if given:
+                    outbox_jobs.append(("allocations", None))
+                    outbox_jobs.append(("allotted_rooms", None))
                 sheets_sync.enqueue_outbox_batch(cur, outbox_jobs)
             outbox_enqueue_ms = time.perf_counter() - enqueue_started
             timer.mark("db_write")
@@ -2029,18 +2230,23 @@ def app_allot():
                 timer.stage_totals["database_writes_ms"] - live_publication_ms - outbox_enqueue_ms, 2)
             timer.stage_totals["sheet_outbox_enqueue_ms"] = round(outbox_enqueue_ms * 1000, 2)
             _save_scan_receipt(cur, booking, given, live_cid, live_ver)
+            wait_summary = waiting_list.active_waiting_summary(cur)
             commit_started = time.perf_counter()
             conn.commit()
             timer.mark_stage("commit_ms", commit_started)
             timer.mark("commit")
 
             timer.response_started = time.perf_counter()
-            sheets_sync.wake_outbox_worker(get_conn)
+            if given or affected_pids:
+                sheets_sync.wake_outbox_worker(get_conn)
             payload = dict(
                 ok=True,
+                allotment_status=(wait_entry["status"] if wait_entry else "FULLY_ALLOTTED"),
+                waiting=wait_entry,
+                waiting_summary=wait_summary,
                 booking=booking,
                 rooms=given,
-                members=member_list(given, leader_pid, booking["males"], booking["females"]),
+                members=member_list(given, leader_pid, booking["males"], booking["females"]) if given else [],
                 live_counter_id=live_cid,
                 live_version=live_ver,
                 request_id=timer.req_id,
@@ -2353,6 +2559,9 @@ def _bulk_allocate_one(get_conn, payment_id, mode, notifications="deferred"):
         if rooms_of(cur, payment_id):
             conn.rollback()
             return {"status": "existing", "participants": booking["males"] + booking["females"]}
+        if waiting_list.has_active_waiting(cur):
+            conn.rollback()
+            return {"status": "paused", "error": "waiting_list_active"}
         plans = []
         for gender, n in (("Boys", booking["males"]), ("Girls", booking["females"])):
             if n:
@@ -2493,6 +2702,13 @@ def start_bulk_allot():
             if isinstance(sync_result, dict) and sync_result.get("synced") is False:
                 return jsonify(ok=False, error=sync_result.get("reason") or "Verified inventory unavailable."), 503
         conn = get_conn(); cur = conn.cursor(); lock_for_allotment(cur)
+        if waiting_list.has_active_waiting(cur):
+            wait_summary = waiting_list.active_waiting_summary(cur)
+            conn.rollback()
+            return jsonify(
+                ok=False, waiting_paused=True, waiting_summary=wait_summary,
+                error="New allotments paused. Clearing priority waiting list.",
+            ), 409
         snapshot = _manual_bulk_snapshot(cur)
         payment_ids = snapshot["payment_ids"]
         if not payment_ids:
@@ -2634,7 +2850,13 @@ def bulk_allot_control():
     conn = None
     try:
         conn = get_conn(); cur = conn.cursor()
-        cur.execute("UPDATE public.bulk_allot_jobs SET status=%s, updated_at=NOW(), finished_at=CASE WHEN %s='cancelled' THEN NOW() ELSE finished_at END WHERE status IN ('queued','running','paused') RETURNING id", (target, target))
+        cur.execute(
+            "UPDATE public.bulk_allot_jobs SET status=%s, "
+            "last_error=CASE WHEN %s='paused' THEN 'manual_pause' ELSE last_error END, "
+            "updated_at=NOW(), finished_at=CASE WHEN %s='cancelled' THEN NOW() ELSE finished_at END "
+            "WHERE status IN ('queued','running','paused') RETURNING id",
+            (target, target, target),
+        )
         row = cur.fetchone(); conn.commit()
         return jsonify(ok=True, changed=bool(row), status=target)
     except Exception as exc:
@@ -3054,6 +3276,7 @@ def update_allotment_rooms(raw_pid):
             conn.commit()
 
             sheets_sync.wake_outbox_worker(get_conn)
+            waiting_list.wake_processor()
 
             occupant_details(cur, given)
             return jsonify(
@@ -3136,6 +3359,7 @@ def save_fill_order_api():
                 (json.dumps(new_order), "true" if only_ready else "false"),
             )
             conn.commit()
+            waiting_list.wake_processor()
             return jsonify(ok=True, fill_order=new_order, only_ready_rooms=only_ready)
         except Exception:
             if conn is not None:
@@ -3188,6 +3412,8 @@ def reset_allotments():
             ensure_allotment_logs_table(cur)
             cur.execute("DELETE FROM Allocations")
             cur.execute("DELETE FROM public.allotment_logs")
+            waiting_list.ensure_waiting_list_schema(cur)
+            cur.execute("DELETE FROM public.waiting_list")
             cur.execute(
                 'UPDATE Registrations SET "Merged Into" = NULL '
                 'WHERE "Merged Into" IS NOT NULL RETURNING "Payment ID"'
@@ -3360,6 +3586,7 @@ def webhook_sheets_edit():
                 timer.mark("commit")
                 if res.get("changed"):
                     sheets_sync.wake_outbox_worker(get_conn)
+                    waiting_list.wake_processor()
                 timer.log(200)
                 payload = {"ok": bool(res.get("ok", True))}
                 payload.update({k: v for k, v in res.items() if k != "ok"})
@@ -3375,6 +3602,8 @@ def webhook_sheets_edit():
             timer.mark("apply_rows")
             conn.commit()
             timer.mark("commit")
+            if res.get("kind") == "rooms" and res.get("changed", 0) > 0:
+                waiting_list.wake_processor()
             timer.log(200)
             return jsonify(ok=True, **res)
         except Exception:
@@ -3808,7 +4037,54 @@ def recovery_monitor():
         return jsonify(ok=True,mode="RECOVERING",generation=generation+1)
 
 
+@app.get("/api/waiting-list")
+def list_waiting_list_api():
+    """Return active waiting-list summary and FIFO entries with current room progress."""
+    include_completed = request.args.get("include_completed", "0").strip().lower() in ("1", "true", "yes")
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        summary = waiting_list.active_waiting_summary(cur)
+        entries = waiting_list.list_waiting_entries(cur, include_completed=include_completed, rooms_fn=rooms_of)
+        return jsonify(ok=True, summary=summary, entries=entries)
+    except Exception as exc:
+        app.logger.exception("list_waiting_list_api failed")
+        return jsonify(ok=False, error=f"Server error: {exc}"), 500
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@app.post("/api/waiting-list/process")
+def process_waiting_list_api():
+    """Admin-only manual trigger to run an immediate waiting-list clearance pass."""
+    ident = getattr(g, "auth_identity", None) or get_auth_identity()
+    if ident and ident.get("role") != "admin":
+        return jsonify(ok=False, error="Only administrators can manually trigger waiting-list processing."), 403
+    res = waiting_list.process_waiting_list(trigger="manual")
+    return jsonify(**res), (200 if res.get("ok") else 500)
+
+
 # Outside request handling. Dedicated deployments disable the embedded poller.
+waiting_list.register_runtime_hooks(
+    get_conn=get_conn,
+    lock_fn=lock_for_allotment,
+    find_booking_fn=find_booking,
+    load_rooms_fn=load_rooms,
+    rooms_of_fn=rooms_of,
+    write_group_plan_fn=write_group_plan,
+    upsert_log_fn=upsert_allotment_log,
+    bump_version_fn=bump_allotments_version,
+    enqueue_email_fn=allocation_emails.enqueue_safely,
+    sheets_sync_mod=sheets_sync,
+    sync_display_fn=_sync_waiting_counter_display,
+    resume_bulk_fn=lambda: bulk_allot.start(get_conn, _bulk_allocate_one),
+)
+waiting_list.start_waiting_worker()
 recovery_worker.start(get_conn)
 allocation_emails.start_embedded_worker()
 allocation_whatsapp.start_embedded_worker()

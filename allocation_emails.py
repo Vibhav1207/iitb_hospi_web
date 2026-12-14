@@ -136,20 +136,36 @@ def _gender_label(raw):
     return _one_line(raw) or "General"
 
 
-def build_snapshot(booking, rooms):
+def build_snapshot(booking, rooms, waiting=None):
     """Build a JSON-serializable, authoritative notification snapshot at commit time."""
     room_items = []
+    boys_allotted = 0
+    girls_allotted = 0
     for r in rooms or []:
         pwd = "" if r.get("password") is None else str(r.get("password"))
+        mine = int(r.get("mine") or 0)
+        g_lbl = _gender_label(r.get("type"))
+        if g_lbl == "Male":
+            boys_allotted += mine
+        elif g_lbl == "Female":
+            girls_allotted += mine
         room_items.append({
             "hostel": _one_line(r.get("hostel")),
             "room": "" if r.get("room") is None else str(r.get("room")).strip(),
-            "type": _gender_label(r.get("type")),
-            "mine": int(r.get("mine") or 0),
+            "type": g_lbl,
+            "mine": mine,
             "password": pwd,
         })
     males = int(booking.get("males") or 0)
     females = int(booking.get("females") or 0)
+    boys_waiting = int((waiting or {}).get("remaining_males") or 0)
+    girls_waiting = int((waiting or {}).get("remaining_females") or 0)
+    if waiting is not None:
+        allotment_status = str(waiting.get("status") or "FULLY_ALLOTTED")
+        boys_allotted = int(waiting.get("allotted_males") if waiting.get("allotted_males") is not None else boys_allotted)
+        girls_allotted = int(waiting.get("allotted_females") if waiting.get("allotted_females") is not None else girls_allotted)
+    else:
+        allotment_status = "FULLY_ALLOTTED"
     return {
         "payment_id": str(booking.get("payment_id") or "").strip(),
         "booking_id": str(booking.get("booking_id") or booking.get("payment_id") or "").strip(),
@@ -158,6 +174,11 @@ def build_snapshot(booking, rooms):
         "males": males,
         "females": females,
         "total_members": males + females,
+        "boys_allotted": boys_allotted,
+        "girls_allotted": girls_allotted,
+        "boys_waiting": boys_waiting,
+        "girls_waiting": girls_waiting,
+        "allotment_status": allotment_status,
         "rooms": room_items,
     }
 
@@ -170,7 +191,25 @@ def render_email(snapshot, include_passwords=True, test_mode=False, recipient=No
     males = int(snapshot.get("males") or 0)
     females = int(snapshot.get("females") or 0)
     total = int(snapshot.get("total_members") or (males + females))
-    subject = ("[TEST] " if test_mode else "") + SUBJECT
+    boys_waiting = int(snapshot.get("boys_waiting") or 0)
+    girls_waiting = int(snapshot.get("girls_waiting") or 0)
+    boys_allotted = int(snapshot.get("boys_allotted") if snapshot.get("boys_allotted") is not None else max(0, males - boys_waiting))
+    girls_allotted = int(snapshot.get("girls_allotted") if snapshot.get("girls_allotted") is not None else max(0, females - girls_waiting))
+    has_waiting = (boys_waiting > 0 or girls_waiting > 0)
+    has_allotted = bool(snapshot.get("rooms"))
+    if not has_waiting:
+        base_subject = SUBJECT
+        heading_title = "Accommodation Allotted"
+        intro_line = "Your accommodation for Techfest IIT Bombay 2026 has been successfully allotted. Please find your room allocation and access details below."
+    elif has_allotted:
+        base_subject = "Partial Accommodation Allotted & Waiting Status | Techfest IIT Bombay 2026"
+        heading_title = "Partial Accommodation Allotted"
+        intro_line = "Part of your group has been allotted accommodation, and the remaining members have been placed on our priority waiting list."
+    else:
+        base_subject = "Accommodation Waiting List Confirmation | Techfest IIT Bombay 2026"
+        heading_title = "Priority Waiting List Confirmation"
+        intro_line = "All eligible beds are currently occupied. Your group has been added to our priority waiting list and will be allotted automatically as soon as beds become available."
+    subject = ("[TEST] " if test_mode else "") + base_subject
     e = lambda value: html.escape(str(value if value is not None else ""))
     groups = {"Male": [], "Female": [], "General": []}
     for room in snapshot.get("rooms") or []:
@@ -185,10 +224,21 @@ def render_email(snapshot, include_passwords=True, test_mode=False, recipient=No
         value = room.get("password")
         return str(value) if value is not None and str(value) else "Collect at desk"
 
-    txt = ["ACCOMMODATION ALLOTTED", "Techfest IIT Bombay 2026", "", f"Dear {leader},", "",
-           "Your accommodation for Techfest IIT Bombay 2026 has been successfully allotted.", "",
+    waiting_lines = []
+    if has_waiting:
+        if males > 0:
+            waiting_lines.append(f"Boys' Accommodation: {boys_allotted} of {males} allotted — {boys_waiting} waiting.")
+        if females > 0:
+            waiting_lines.append(f"Girls' Accommodation: {girls_allotted} of {females} allotted — {girls_waiting} waiting.")
+        waiting_lines.append("Remaining waiting participants will be allotted accommodation automatically as soon as eligible beds become available. You do not need to scan your QR code again; an updated email will be sent automatically.")
+
+    txt = [heading_title.upper(), "Techfest IIT Bombay 2026", "", f"Dear {leader},", "",
+           intro_line, "",
            "BOOKING SUMMARY", f"Registered email: {registered}", f"Total members: {total}",
-           f"Boys: {males}", f"Girls: {females}", "", "YOUR ALLOTTED ROOMS"]
+           f"Boys: {males}", f"Girls: {females}"]
+    if waiting_lines:
+        txt.extend(["", "WAITING LIST STATUS", *waiting_lines])
+    txt.extend(["", "YOUR ALLOTTED ROOMS"])
     tables = []
     for gender, label, dark, light, pale in (
         ("Male", "Boys Accommodation", "#1d4ed8", "#dbeafe", "#eff6ff"),
@@ -220,7 +270,7 @@ def render_email(snapshot, include_passwords=True, test_mode=False, recipient=No
                       f'<tr style="background:{light}"><th>Hostel</th><th>Room No.</th><th>Members</th><th>Password</th></tr>'
                       + "".join(rows) + '</table>')
     if not tables:
-        txt.append("No rooms attached to this snapshot.")
+        txt.append("No rooms allotted yet." if has_waiting else "No rooms attached to this snapshot.")
     instructions = "Keep your room passwords confidential and share them only with registered group members. Carry a valid government or college photo ID for check-in."
     guidelines = (
         ("1. Room Lock Password", "Do not change the room lock password assigned by the Hospitality Team. Any participant found changing the assigned password will be fined."),
@@ -232,7 +282,16 @@ def render_email(snapshot, include_passwords=True, test_mode=False, recipient=No
         txt.extend([g_title, g_body, ""])
     txt.extend(["Hospitality Team · IIT Bombay", CONTACT_EMAIL, "AN AETHERIAL RENAISSANCE · 2026"])
     text_body = "\n".join(txt) + "\n"
-    room_block = "".join(tables) or "<p>No rooms attached to this snapshot.</p>"
+    room_block = "".join(tables) or ("<p>No rooms allotted yet — your group is in the priority waiting list.</p>" if has_waiting else "<p>No rooms attached to this snapshot.</p>")
+    waiting_html = ""
+    if waiting_lines:
+        w_items = "".join(f'<p style="margin:6px 0 0;font-size:13px;color:#78350f">{e(line)}</p>' for line in waiting_lines)
+        waiting_html = (
+            '<table role="presentation" width="100%" cellpadding="14" cellspacing="0" '
+            'style="margin-top:14px;background:#fef3c7;border:1px solid #f59e0b">'
+            '<tr><td><b style="color:#92400e;font-size:14px">Priority Waiting List Status</b>'
+            f'{w_items}</td></tr></table>'
+        )
     guideline_rows = "".join(
         f'<tr><td style="padding:8px 0 0;font-size:13px;line-height:1.5;color:#172033">'
         f'<b style="color:#172033">{e(g_title)}</b><br>{e(g_body)}</td></tr>'
@@ -251,12 +310,12 @@ def render_email(snapshot, include_passwords=True, test_mode=False, recipient=No
 <table cellpadding="0" cellspacing="0" role="presentation" width="100%"><tr><td align="center" style="padding:16px 8px">
 <table cellpadding="0" cellspacing="0" role="presentation" style="width:100%;max-width:600px;background:white" width="600">
 <tr><td style="padding:24px;font-size:15px;line-height:1.5">
-<h1 style="font-size:24px;margin:0 0 18px;color:#172033">Accommodation Allotted</h1>
-<p>Dear {e(leader)},</p><p>Your accommodation for Techfest IIT Bombay 2026 has been successfully allotted. Please find your room allocation and access details below.</p>
+<h1 style="font-size:24px;margin:0 0 18px;color:#172033">{e(heading_title)}</h1>
+<p>Dear {e(leader)},</p><p>{e(intro_line)}</p>
 <table role="presentation" width="100%" cellpadding="16" cellspacing="0" style="background:#f1f5f9"><tr><td>
 <small>BOOKING SUMMARY</small><p>Registered email<br><b style="overflow-wrap:anywhere">{e(registered)}</b></p>
 <table role="presentation" width="100%"><tr><td>Total members<br><b>{total}</b></td><td style="color:#1d4ed8">Boys<br><b>{males}</b></td><td style="color:#be185d">Girls<br><b>{females}</b></td></tr></table>
-</td></tr></table><h2 style="font-size:20px">Your allotted rooms</h2>{room_block}
+</td></tr></table>{waiting_html}<h2 style="font-size:20px">Your allotted rooms</h2>{room_block}
 <table role="presentation" width="100%" cellpadding="14" cellspacing="0" style="background:#fff8e8;color:#854d0e;font-size:13px;line-height:1.5"><tr><td><b>Important instructions</b><br>{e(instructions)}</td></tr></table>
 {guidelines_block}
 </td></tr><tr><td style="background:#21191f;color:#e4d5ba;text-align:center;padding:22px"><p>Hospitality Team · IIT Bombay</p><a href="mailto:{e(CONTACT_EMAIL)}" style="color:white">{e(CONTACT_EMAIL)}</a><p style="font-size:11px">AN AETHERIAL RENAISSANCE · 2026</p></td></tr>
@@ -279,13 +338,13 @@ def _bounded_savepoint(cur):
         )
 
 
-def enqueue_safely(cur, booking, rooms, history_id):
+def enqueue_safely(cur, booking, rooms, history_id, waiting=None, state_sig=None):
     """Persist durable email intent inside the allocation transaction without blocking or network I/O."""
     if not enabled():
-        return
+        return False
     try:
         with _bounded_savepoint(cur):
-            enqueue(cur, booking, rooms, history_id)
+            return bool(enqueue(cur, booking, rooms, history_id, waiting=waiting, state_sig=state_sig))
     except Exception as exc:
         try:
             with _bounded_savepoint(cur):
@@ -299,19 +358,21 @@ def enqueue_safely(cur, booking, rooms, history_id):
                 "Allocation email intent unavailable event=%s queue_error=%s marker_error=%s",
                 history_id, type(exc).__name__, type(marker_error).__name__,
             )
+            return False
         else:
             log.error(
                 "Allocation email enqueue recovery pending event=%s error=%s",
                 history_id, type(exc).__name__,
             )
+            return True
 
 
-def enqueue(cur, booking, rooms, history_id):
+def enqueue(cur, booking, rooms, history_id, waiting=None, state_sig=None):
     """Insert an email notification job into allocation_email_outbox without rendering HTML."""
     if not enabled():
         return False
     raw_email = str(booking.get("email") or "").strip()
-    snapshot = build_snapshot(booking, rooms)
+    snapshot = build_snapshot(booking, rooms, waiting=waiting)
     if not raw_email:
         status = "skipped_missing_email"
         last_error = "missing_email"
@@ -322,16 +383,32 @@ def enqueue(cur, booking, rooms, history_id):
         status = "pending"
         last_error = None
 
+    ev_key = f"allocation:{history_id}:{state_sig}" if state_sig else f"allocation:{history_id}"
+    if state_sig:
+        cur.execute(
+            "SELECT 1 FROM public.allocation_email_outbox "
+            "WHERE payment_id = %s AND event_key LIKE %s LIMIT 1",
+            (snapshot["payment_id"], f"%:{state_sig}"),
+        )
+        if cur.fetchone():
+            return True
+    subj = (
+        SUBJECT
+        if snapshot.get("allotment_status") == "FULLY_ALLOTTED"
+        else ("Partial Accommodation Allotted & Waiting Status | Techfest IIT Bombay 2026"
+              if snapshot.get("rooms")
+              else "Accommodation Waiting List Confirmation | Techfest IIT Bombay 2026")
+    )
     cur.execute(
         "INSERT INTO public.allocation_email_outbox "
         "(event_key, payment_id, recipient, subject, body, status, last_error, provider, payload_json) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, 'ses', %s::jsonb) "
         "ON CONFLICT (event_key) DO NOTHING",
         (
-            f"allocation:{history_id}",
+            ev_key,
             snapshot["payment_id"],
             raw_email,
-            SUBJECT,
+            subj,
             "",
             status,
             last_error,
@@ -358,21 +435,51 @@ def statuses(cur, roots):
             )
             latest = {}
             for pid, i, due in cur.fetchall():
-                latest[f"allocation:{i}"] = pid
+                latest[i] = pid
                 if due:
                     result[pid] = "recovery"
         if latest:
             with _bounded_savepoint(cur):
+                exact_keys = [f"allocation:{i}" for i in latest]
+                prefixes = [f"allocation:{i}:%" for i in latest]
                 cur.execute(
                     "SELECT event_key, status, last_error = 'superseded' "
-                    "FROM public.allocation_email_outbox WHERE event_key = ANY(%s)",
-                    (list(latest),),
+                    "FROM public.allocation_email_outbox "
+                    "WHERE event_key = ANY(%s) OR event_key LIKE ANY(%s)",
+                    (exact_keys, prefixes),
                 )
                 for key, status, stale in cur.fetchall():
-                    result[latest[key]] = "superseded" if stale else status
+                    parts = str(key or "").split(":")
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        hid = int(parts[1])
+                        if hid in latest:
+                            result[latest[hid]] = "superseded" if stale else status
     except Exception as exc:
         log.error("Allocation email status unavailable error=%s", type(exc).__name__)
     return result
+
+
+def _recovery_waiting(cur, pid):
+    """Load current waiting_list entry for pid if the table exists."""
+    cur.execute("SELECT to_regclass('public.waiting_list')")
+    row = cur.fetchone()
+    if not row or not row[0]:
+        return None
+    cur.execute(
+        "SELECT allotted_males, allotted_females, remaining_males, remaining_females, status "
+        "FROM public.waiting_list WHERE payment_id = %s",
+        (pid,),
+    )
+    w = cur.fetchone()
+    if not w:
+        return None
+    return {
+        "allotted_males": int(w[0] or 0),
+        "allotted_females": int(w[1] or 0),
+        "remaining_males": int(w[2] or 0),
+        "remaining_females": int(w[3] or 0),
+        "status": w[4],
+    }
 
 
 def _recovery_snapshot(cur, pid):
@@ -397,21 +504,23 @@ def _recovery_snapshot(cur, pid):
                o."Hostel Name", o."Room Number", o.beds,
                r."Hostel Type", r."Password"
         FROM members lead
-        CROSS JOIN occupied o
-        JOIN public.rooms r
+        LEFT JOIN occupied o ON TRUE
+        LEFT JOIN public.rooms r
           ON r."Hostel Name" = o."Hostel Name" AND r."Room Number" = o."Room Number"
         WHERE lead.pid = %s
-        ORDER BY 6, 7
+        ORDER BY 6 NULLS LAST, 7 NULLS LAST
         """,
         (pid, pid, pid),
     )
-    rows = sorted(cur.fetchall(), key=lambda r: (r[5], room_sort_key(r[6])))
+    rows = cur.fetchall()
     if not rows:
         return None, []
     name, team, email, males, females = rows[0][:5]
+    room_rows = [r for r in rows if r[5] is not None and r[6] is not None]
+    room_rows.sort(key=lambda r: (r[5], room_sort_key(r[6])))
     return (
         dict(payment_id=pid, name=name, team=team, email=email, males=males, females=females),
-        [dict(hostel=r[5], room=room_id(r[6]), mine=r[7], type=r[8], password=r[9]) for r in rows],
+        [dict(hostel=r[5], room=room_id(r[6]), mine=r[7], type=r[8], password=r[9]) for r in room_rows],
     )
 
 
@@ -423,13 +532,12 @@ def recover(get_conn, after_id=0):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT h.id, h.payment_id, m.key, l.payment_id IS NOT NULL
+            SELECT h.id, h.payment_id, m.key,
+                   NOT EXISTS (SELECT 1 FROM public.allotment_history newer
+                               WHERE newer.payment_id = h.payment_id AND newer.id > h.id) AS is_latest
             FROM public.app_settings m
             JOIN public.allotment_history h
               ON m.key = 'allocation_email_due:' || h.id AND m.value = h.payment_id
-            LEFT JOIN public.allotment_logs l ON l.payment_id = h.payment_id
-              AND NOT EXISTS (SELECT 1 FROM public.allotment_history newer
-                              WHERE newer.payment_id = h.payment_id AND newer.id > h.id)
             WHERE starts_with(m.key, 'allocation_email_due:') AND h.id > %s
             ORDER BY h.id LIMIT 50 FOR UPDATE OF m SKIP LOCKED
             """,
@@ -441,9 +549,18 @@ def recover(get_conn, after_id=0):
                 with conn.transaction():
                     if current:
                         booking, rooms = _recovery_snapshot(cur, pid)
-                        if booking and rooms:
-                            enqueue(cur, booking, rooms, i)
-                            recovered.append(i)
+                        wait_entry = _recovery_waiting(cur, pid) if booking else None
+                        has_waiting = bool(wait_entry and (wait_entry["remaining_males"] > 0 or wait_entry["remaining_females"] > 0))
+                        if booking and (rooms or has_waiting):
+                            sig = None
+                            if wait_entry is not None:
+                                import waiting_list
+                                sig = waiting_list.state_signature(booking, rooms, wait_entry)
+                            if enqueue(cur, booking, rooms, i, waiting=wait_entry, state_sig=sig):
+                                if sig and wait_entry is not None:
+                                    import waiting_list
+                                    waiting_list.mark_email_signature(cur, pid, sig)
+                                recovered.append(i)
                     cur.execute("DELETE FROM public.app_settings WHERE key = %s", (key,))
             except Exception as exc:
                 log.error("Allocation email recovery failed event=%s error=%s", i, type(exc).__name__)
@@ -622,16 +739,24 @@ def _current(cur, event_key, pid, attempt):
         if not cur.fetchone():
             raise Superseded()
         return
+    parts = str(event_key or "").split(":")
+    if len(parts) < 2 or parts[0] != "allocation" or not parts[1].isdigit():
+        raise Superseded()
+    history_id = int(parts[1])
     cur.execute(
         """
         SELECT 1 FROM public.allocation_email_outbox q
-        JOIN public.allotment_logs l ON l.payment_id = q.payment_id
         WHERE q.event_key = %s AND q.payment_id = %s AND q.status = 'sending' AND q.attempts = %s
-          AND q.event_key = 'allocation:' || (
-              SELECT max(id) FROM public.allotment_history WHERE payment_id = q.payment_id
-          )::text
+          AND (SELECT max(id) FROM public.allotment_history WHERE payment_id = q.payment_id) = %s
+          AND (
+              EXISTS (SELECT 1 FROM public.allotment_logs l WHERE l.payment_id = q.payment_id)
+              OR (
+                  to_regclass('public.waiting_list') IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM public.waiting_list w WHERE w.payment_id = q.payment_id)
+              )
+          )
         """,
-        (event_key, pid, attempt),
+        (event_key, pid, attempt, history_id),
     )
     if not cur.fetchone():
         raise Superseded()
@@ -660,9 +785,11 @@ def _deliver(get_conn, job):
             if not snapshot:
                 with get_conn() as conn, conn.cursor() as cur:
                     booking, rooms = _recovery_snapshot(cur, pid)
-                    if not booking or not rooms:
+                    wait_entry = _recovery_waiting(cur, pid) if booking else None
+                    has_waiting = bool(wait_entry and (wait_entry["remaining_males"] > 0 or wait_entry["remaining_females"] > 0))
+                    if not booking or (not rooms and not has_waiting):
                         raise Superseded()
-                    snapshot = build_snapshot(booking, rooms)
+                    snapshot = build_snapshot(booking, rooms, waiting=wait_entry)
             message_id = _send_via_ses(recipient, snapshot, key, check_current)
             status, error = "sent", None
             log.info(

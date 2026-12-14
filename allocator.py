@@ -211,3 +211,34 @@ def plan_gender(rooms, n):
         return None
     p1_part = [(r, r["free"]) for r in sorted(p1_rooms, key=_sort_key)]
     return p1_part + p2_plan
+
+
+def plan_gender_partial(rooms, n):
+    """
+    Plan as many eligible beds as possible up to `n` using the canonical
+    `plan_gender` rules.
+
+    Returns `(plan, feasible_count)`:
+    - `( [], 0 )` when `n <= 0`
+    - `( None, 0 )` when 0 eligible beds are available
+    - `( plan, feasible )` where `1 <= feasible <= n`
+    """
+    if n <= 0:
+        return [], 0
+    eligible = [
+        r for r in (rooms or [])
+        if r.get("free", 0) > 0 and r.get("cleaning", True) and r.get("lock_put", True)
+    ]
+    total_free = sum(r["free"] for r in eligible)
+    feasible = min(n, total_free)
+    if feasible <= 0:
+        return None, 0
+    plan = plan_gender(eligible, feasible)
+    if plan is not None:
+        return plan, feasible
+    # Defensive fallback if a smaller count fits
+    for k in range(feasible - 1, 0, -1):
+        plan = plan_gender(eligible, k)
+        if plan is not None:
+            return plan, k
+    return None, 0

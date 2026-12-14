@@ -1,14 +1,18 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Techfest IIT Bombay · My Hostel Room</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Rajdhani:wght@600;700&display=swap" rel="stylesheet" />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Rajdhani:wght@600;700&display=swap"
+    rel="stylesheet" />
   <link rel="stylesheet" href="/static/techfest.css" />
 </head>
+
 <body>
   <div class="tf-bg-art" aria-hidden="true">
     <svg class="tf-bg-lines" viewBox="0 0 1440 900" preserveAspectRatio="none">
@@ -45,10 +49,15 @@
         </svg>
         <section class="sci-fi-frame">
           <h1 class="tf-heading" style="margin-bottom:6px">Check Your Hostel Room</h1>
-          <p class="muted" style="margin:0 0 14px">Enter your registered <b>Email</b> or <b>Payment ID</b> to view your allotted hostel, room number, and room password.</p>
+          <p class="muted" style="margin:0 0 14px">Enter your registered <b>Email</b> or <b>Payment ID</b> to view your
+            allotted hostel, room number, and room password.</p>
           <div class="row search-row">
             <div class="search-box">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
               <input id="queryInput" placeholder="e.g. name@email.com or pay_live_0001" autocomplete="off" />
             </div>
             <button id="checkBtn" type="button" onclick="lookupRoom()">Check Room</button>
@@ -97,7 +106,12 @@
         html = `<div class="banner err">${esc(d.error || "Lookup failed.")}</div>`;
       } else {
         const b = d.booking;
-        if (d.allotted) {
+        const w = d.waiting;
+        if (d.status === "PARTIALLY_ALLOTTED" && w) {
+          html += `<div class="banner warn">Partially allotted (${w.allotted_males}M / ${w.allotted_females}F allotted · <b>${w.remaining_males}M / ${w.remaining_females}F waiting</b>). Remaining beds will be allotted automatically when available.</div>`;
+        } else if (d.status === "WAITING" && w) {
+          html += `<div class="banner warn">Waiting for accommodation (${w.remaining_males} Boys, ${w.remaining_females} Girls in priority waiting list). You will be notified automatically by email once allotted.</div>`;
+        } else if (d.allotted) {
           html += `<div class="banner ok">Your room has been allotted</div>`;
         } else {
           html += `<div class="banner warn">Rooms not allotted yet. Please check in at the Hospi Desk.</div>`;
@@ -134,4 +148,5 @@
     });
   </script>
 </body>
+
 </html>
